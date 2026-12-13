@@ -1,5 +1,4 @@
 <script lang="ts">
-    import { FormGroup, Input } from '@sveltestrap/sveltestrap'
     import {
         api,
         type LdapServerResponse,
@@ -7,11 +6,14 @@
         type Tls,
         TlsMode,
     } from 'admin/lib/api'
-    import AsyncButton from 'common/AsyncButton.svelte'
     import { stringifyError } from 'common/errors'
     import Loadable from 'common/Loadable.svelte'
     import { push } from 'svelte-spa-router'
+    import Button from 'ui/Button.svelte'
+    import ConfirmDialog from 'ui/ConfirmDialog.svelte'
+    import Input from 'ui/Input.svelte'
     import { defaultLdapPortForTlsMode, testLdapConnection } from './common'
+    import LdapAuthenticationField from './LdapAuthenticationField.svelte'
     import LdapConnectionFields from './LdapConnectionFields.svelte'
 
     interface Props {
@@ -34,6 +36,7 @@
     })
     let enabled = $state(true)
     let autoLinkSsoUsers = $state(false)
+    let authenticateUsers = $state(false)
     let description = $state('')
     let usernameAttribute = $state<LdapUsernameAttribute>(
         LdapUsernameAttribute.Cn,
@@ -44,11 +47,17 @@
     let testResult = $state<{ success: boolean; message: string } | null>(null)
     let isLoaded = $state(false)
 
-    // Auto-update port based on TLS mode (only after initial load)
+    // The port follows the TLS mode only when the mode is changed here. Loading the server
+    // must keep its stored port, which may well be custom (e.g. Global Catalog on 3268).
+    let portFollowsMode: TlsMode | undefined
     $effect(() => {
-        if (isLoaded) {
+        if (!isLoaded) {
+            return
+        }
+        if (portFollowsMode !== undefined && tls.mode !== portFollowsMode) {
             port = defaultLdapPortForTlsMode(tls.mode)
         }
+        portFollowsMode = tls.mode
     })
 
     async function load() {
@@ -63,6 +72,7 @@
         tls = { mode: result.tlsMode, verify: result.tlsVerify }
         enabled = result.enabled
         autoLinkSsoUsers = result.autoLinkSsoUsers
+        authenticateUsers = result.authenticateUsers
         description = result.description || ''
         sshKeyAttribute = result.sshKeyAttribute || 'sshPublicKey'
         uuidAttribute = result.uuidAttribute || ''
@@ -114,6 +124,7 @@
                     usernameAttribute,
                     sshKeyAttribute,
                     uuidAttribute,
+                    authenticateUsers,
                 },
             })
             await load()
@@ -123,11 +134,9 @@
         }
     }
 
-    async function remove() {
-        if (!confirm('Are you sure you want to delete this LDAP server?')) {
-            return
-        }
+    let removing = $state(false)
 
+    async function confirmRemove() {
         try {
             await api.deleteLdapServer({ id: params.id })
             push('/config/ldap-servers')
@@ -143,7 +152,7 @@
 </script>
 
 <Loadable promise={load()}>
-    <div class="container-max-md">
+    <div>
         <div class="page-summary-bar">
             <div>
                 <h1>{name}</h1>
@@ -152,13 +161,9 @@
         </div>
 
         <form onsubmit={(e) => { e.preventDefault(); save() }}>
-            <FormGroup floating label="Name">
-                <Input bind:value={name} required />
-            </FormGroup>
+            <Input label="Name" bind:value={name} required />
 
-            <FormGroup floating label="Description">
-                <Input bind:value={description} />
-            </FormGroup>
+            <Input label="Description" bind:value={description} />
 
             <LdapConnectionFields
                 bind:host
@@ -220,6 +225,8 @@
                 </div>
             </div>
 
+            <LdapAuthenticationField bind:authenticateUsers {tls} />
+
             {#if testResult}
                 <div
                     class="alert {testResult.success ? 'alert-success' : 'alert-danger'}"
@@ -236,32 +243,49 @@
             {/if}
 
             <div class="d-flex gap-2 mt-5">
-                <AsyncButton
+                <Button
                     type="button"
                     class="btn btn-secondary"
                     click={testConnection}
                 >
                     Test Connection
-                </AsyncButton>
-                <AsyncButton
-                    type="button"
-                    class="btn btn-info"
-                    click={importUsers}
-                >
+                </Button>
+                <Button type="button" class="btn btn-info" click={importUsers}>
                     Import users
-                </AsyncButton>
+                </Button>
                 <div class="me-auto"></div>
-                <AsyncButton type="button" class="btn btn-primary" click={save}>
+                <Button type="button" class="btn btn-primary" click={save}>
                     Save
-                </AsyncButton>
-                <AsyncButton
+                </Button>
+                <Button
                     type="button"
-                    class="btn btn-danger"
-                    click={remove}
+                    variant="destructive"
+                    onclick={() => (removing = true)}
                 >
                     Remove
-                </AsyncButton>
+                </Button>
             </div>
         </form>
     </div>
 </Loadable>
+
+<ConfirmDialog
+    bind:open={removing}
+    title="Delete this LDAP server?"
+    confirmLabel="Delete server"
+    onconfirm={confirmRemove}
+    oncancel={() => (removing = false)}
+>
+    <p>
+        Users linked to this directory stop being able to sign in through it.
+        Their Warpgate accounts remain, but the credentials that came from the
+        directory — including SSH keys loaded from it — are no longer available.
+    </p>
+    {#if server?.authenticateUsers}
+        <p>
+            While linked users sign in with their directory password, the
+            server cannot be deleted: turn that off and save first, or unlink
+            those users.
+        </p>
+    {/if}
+</ConfirmDialog>

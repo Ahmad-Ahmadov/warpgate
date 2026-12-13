@@ -1,31 +1,41 @@
 <script lang="ts">
-    import { Alert, Button, FormGroup, Input } from '@sveltestrap/sveltestrap'
     import AnalyticsConsentModal from 'admin/AnalyticsConsentModal.svelte'
     import {
         AnalyticsConsent,
         api,
         type MfaEnforcement,
         type OpenTargetsInNewTabMode,
+        type ParameterUpdate,
         type ParameterValues,
         type PasswordLoginMode,
+        PostQuantumService,
+        Protocol,
         type SshHostKeyVerificationMode,
         type TargetClickAction,
     } from 'admin/lib/api'
     import HelpText from 'admin/lib/HelpText.svelte'
+    import LogoInput from 'admin/lib/LogoInput.svelte'
     import PermissionGate from 'admin/lib/PermissionGate.svelte'
     import Section from 'admin/lib/Section.svelte'
     import SectionedForm from 'admin/lib/SectionedForm.svelte'
     import Subsection from 'admin/lib/Subsection.svelte'
-    import AsyncButton from 'common/AsyncButton.svelte'
     import DurationInput from 'common/DurationInput.svelte'
     import { stringifyError } from 'common/errors'
     import InfoBox from 'common/InfoBox.svelte'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import RateLimitInput from 'common/RateLimitInput.svelte'
     import StickyActionBar from 'common/StickyActionBar.svelte'
     import { api as gatewayApi } from 'gateway/lib/api'
     import { reloadServerInfo } from 'gateway/lib/store'
     import { link } from 'svelte-spa-router'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
+    import Checkbox from 'ui/Checkbox.svelte'
+    import Input from 'ui/Input.svelte'
+    import Textarea from 'ui/Textarea.svelte'
+    import PostQuantumPolicy from './parameters/PostQuantumPolicy.svelte'
+    import PostQuantumServices from './parameters/PostQuantumServices.svelte'
 
     let parameters: ParameterValues | undefined = $state()
     let hasSsoProviders = $state(false)
@@ -36,41 +46,75 @@
         if (!parameters) {
             return
         }
-        parameters.recordingsStorage =
-            kind === 'S3'
-                ? {
-                      kind: 'S3',
-                      bucket: '',
-                      region: 'us-east-1',
-                      pathStyle: false,
-                      prefix: '',
-                      credentials: { mode: 'Auto' },
-                  }
-                : { kind: 'Disk', path: './data/recordings' }
+        if (kind === 'S3') {
+            parameters.recordingsStorage = {
+                kind: 'S3',
+                bucket: '',
+                region: 'us-east-1',
+                pathStyle: false,
+                prefix: '',
+                credentials: { mode: 'Auto' },
+                serveThroughWarpgate: false,
+            }
+        } else if (kind === 'Azure') {
+            // Upstream #2678.
+            parameters.recordingsStorage = {
+                kind: 'Azure',
+                account: '',
+                container: '',
+                prefix: '',
+                credentials: { mode: 'ManagedIdentity' },
+                serveThroughWarpgate: false,
+            }
+        } else {
+            parameters.recordingsStorage = {
+                kind: 'Disk',
+                path: './data/recordings',
+            }
+        }
     }
 
     function setCredentialMode(mode: string): void {
-        if (parameters?.recordingsStorage.kind !== 'S3') {
-            return
+        const storage = parameters?.recordingsStorage
+        if (storage?.kind === 'S3') {
+            // Omit secretAccessKey so an untouched field keeps the stored secret.
+            storage.credentials =
+                mode === 'Static'
+                    ? { mode: 'Static', accessKeyId: '' }
+                    : { mode: 'Auto' }
+        } else if (storage?.kind === 'Azure') {
+            // Only a service principal carries anything to fill in; the other
+            // modes resolve their credential from the environment.
+            if (mode === 'ServicePrincipal') {
+                storage.credentials = {
+                    mode: 'ServicePrincipal',
+                    tenantId: '',
+                    clientId: '',
+                    clientSecret: '',
+                }
+            } else if (mode === 'WorkloadIdentity') {
+                storage.credentials = { mode: 'WorkloadIdentity' }
+            } else if (mode === 'DeveloperTools') {
+                storage.credentials = { mode: 'DeveloperTools' }
+            } else {
+                storage.credentials = { mode: 'ManagedIdentity' }
+            }
         }
-        // Omit secretAccessKey so an untouched field keeps the stored secret.
-        parameters.recordingsStorage.credentials =
-            mode === 'Static'
-                ? { mode: 'Static', accessKeyId: '' }
-                : { mode: 'Auto' }
     }
     let updateError: string | undefined = $state()
+    let pendingLogo: string | null | undefined = $state()
     let testResult: { success: boolean; error?: string } | undefined = $state()
 
     // Sends the edited config as-is; an untouched secret round-trips as
     // undefined and the server refills it from the stored value.
     async function testStorage(): Promise<void> {
-        if (parameters?.recordingsStorage.kind !== 'S3') {
+        const storage = parameters?.recordingsStorage
+        if (!storage || storage.kind === 'Disk') {
             return
         }
         testResult = undefined
         testResult = await api.testRecordingsStorage({
-            recordingsStorageConfig: parameters.recordingsStorage,
+            recordingsStorageConfig: storage,
         })
         if (!testResult.success) {
             throw new Error(testResult.error ?? 'Connection failed')
@@ -111,30 +155,97 @@
         }
     })
 
+    /**
+     * The parameters that this page edits. Nothing else is saved: the page's copy
+     * of the rest (GitOps settings, the credential policy, analytics) may be stale.
+     */
+    const EDITED_FIELDS: (keyof ParameterValues)[] = [
+        'adminApprovalGracePeriodSeconds',
+        'adminApprovalTimeoutSeconds',
+        'allowOwnCredentialManagement',
+        'banner',
+        'loginProtectionEnabled',
+        'loginProtectionRetentionSeconds',
+        'lpIpBaseBlockDurationSeconds',
+        'lpIpBlockDurationMultiplier',
+        'lpIpCooldownResetSeconds',
+        'lpIpMaxAttempts',
+        'lpIpMaxBlockDurationSeconds',
+        'lpIpTimeWindowSeconds',
+        'lpPreauthMaxConnections',
+        'lpPreauthMaxConnectionsPerSource',
+        'lpPreauthTimeoutSeconds',
+        'lpUserAutoUnlock',
+        'lpUserExemptAdmins',
+        'lpUserLockoutDurationSeconds',
+        'lpUserMaxAttempts',
+        'lpUserTimeWindowSeconds',
+        'maxApiTokenDurationSeconds',
+        'mfaEnforcement',
+        'mfaPolicyExemptSsoUsers',
+        'openTargetsInNewTab',
+        'passwordLoginMode',
+        'passwordPolicy',
+        'postQuantumOnlyClients',
+        'postQuantumOnlyServices',
+        'postQuantumOnlyTargets',
+        'rateLimitBytesPerSecond',
+        'recordDesktopKeyboardInput',
+        'recordScp',
+        'recordingsEnable',
+        'recordingsStorage',
+        'showSessionMenu',
+        'sshClientAuthKeyboardInteractive',
+        'sshClientAuthPassword',
+        'sshClientAuthPublickey',
+        'sshHostKeyVerification',
+        'sshPostQuantumHostKeyEnabled',
+        'targetClickAction',
+        'ticketAutoApproveExistingAccess',
+        'ticketMaxDurationSeconds',
+        'ticketMaxUses',
+        'ticketRequestShowAllTargets',
+        'ticketRequireDescription',
+        'ticketSelfServiceEnabled',
+        'webApprovalGracePeriodSeconds',
+        'webAuthMaxAgeSeconds',
+        'webClientsEnabled',
+    ]
+
+    // An untouched logo stays undefined and is left as stored.
+    async function saveLogo() {
+        if (pendingLogo === undefined || !parameters) {
+            return
+        }
+        if (pendingLogo === null) {
+            await api.deleteLogo()
+        } else {
+            await api.setLogo({ logoUpdate: { logo: pendingLogo } })
+        }
+        parameters.logoEtag = (await api.getParameters({})).logoEtag
+        pendingLogo = undefined
+    }
+
+    const streamedByPolicy = $derived(
+        !!parameters &&
+            (parameters.postQuantumOnlyClients.includes(Protocol.Http) ||
+                parameters.postQuantumOnlyServices.includes(
+                    PostQuantumService.RecordingStorage,
+                )),
+    )
+
     async function save() {
         if (!parameters) return
         updateError = undefined
         try {
-            // Cleared nullable fields must be sent as explicit null: undefined
-            // is dropped by JSON.stringify, so the server keeps the old value.
-            const parameterUpdate = {
-                ...parameters,
-                rateLimitBytesPerSecond:
-                    parameters.rateLimitBytesPerSecond ?? null,
-                ticketMaxDurationSeconds:
-                    parameters.ticketMaxDurationSeconds ?? null,
-                ticketMaxUses: parameters.ticketMaxUses ?? null,
-                maxApiTokenDurationSeconds:
-                    parameters.maxApiTokenDurationSeconds ?? null,
-                webAuthMaxAgeSeconds: parameters.webAuthMaxAgeSeconds ?? null,
-                webApprovalGracePeriodSeconds:
-                    parameters.webApprovalGracePeriodSeconds ?? null,
-                adminApprovalTimeoutSeconds:
-                    parameters.adminApprovalTimeoutSeconds ?? null,
-                adminApprovalGracePeriodSeconds:
-                    parameters.adminApprovalGracePeriodSeconds ?? null,
-            } as unknown as ParameterValues
+            const loaded = parameters
+            // A cleared nullable field is sent as an explicit null: undefined is
+            // dropped by JSON.stringify, and the server would keep the old value.
+            const parameterUpdate = Object.fromEntries(
+                EDITED_FIELDS.map(field => [field, loaded[field] ?? null]),
+            ) as unknown as ParameterUpdate
             await api.updateParameters({ parameterUpdate })
+            await saveLogo()
             await reloadServerInfo()
         } catch (err) {
             updateError = await stringifyError(err)
@@ -165,8 +276,8 @@
     }
 </script>
 
-<div class="container-max-md">
-    <div class="page-summary-bar">
+<div class="parameters">
+    <div class="wg-page-head">
         <h1>global parameters</h1>
     </div>
 
@@ -175,12 +286,20 @@
         message="You have no permission to edit global parameters."
     >
         {#if updateError}
-            <Alert
-                color="danger"
-                dismissible
-                onclose={() => { updateError = undefined }}
-                >{updateError}</Alert
-            >
+            <div class="notice">
+                <Callout tone="danger" title="Could not save">
+                    {updateError}
+                    {#snippet actions()}
+                        <Button
+                            size="compact"
+                            variant="ghost"
+                            onclick={() => (updateError = undefined)}
+                        >
+                            Dismiss
+                        </Button>
+                    {/snippet}
+                </Callout>
+            </div>
         {/if}
         <Loadable promise={initPromise}>
             {#snippet children(parameters)}
@@ -193,31 +312,22 @@
                     >
                         <SectionedForm>
                             <Section id="credentials" title="Credentials">
-                                <label
-                                    for="allowOwnCredentialManagement"
-                                    class="d-flex align-items-center"
-                                >
-                                    <Input
-                                        id="allowOwnCredentialManagement"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.allowOwnCredentialManagement}
-                                    />
-                                    <div>
-                                        Allow users to manage their own
-                                        credentials
-                                    </div>
-                                </label>
+                                <Checkbox
+                                    label="Allow users to manage their own credentials"
+                                    bind:checked={parameters.allowOwnCredentialManagement}
+                                />
                             </Section>
 
                             <Section
                                 id="password-policy"
                                 title="Password policy"
                             >
-                                <FormGroup
-                                    floating
-                                    label="Minimum length (0 = no requirement)"
-                                >
+                                <label class="wg-field-group">
+                                    <span class="wg-field-label"
+                                        >Minimum length (0 = no
+                                        requirement)</span
+                                    >
+
                                     <input
                                         type="number"
                                         min="0"
@@ -228,55 +338,23 @@
                                             parameters.passwordPolicy.minLength = Number.isNaN(v) ? 0 : Math.max(0, v)
                                         }}
                                     >
-                                </FormGroup>
-                                <label
-                                    for="requireUppercase"
-                                    class="d-flex align-items-center mb-2"
-                                >
-                                    <Input
-                                        id="requireUppercase"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.passwordPolicy.requireUppercase}
-                                    />
-                                    <div>Require uppercase letter</div>
                                 </label>
-                                <label
-                                    for="requireLowercase"
-                                    class="d-flex align-items-center mb-2"
-                                >
-                                    <Input
-                                        id="requireLowercase"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.passwordPolicy.requireLowercase}
-                                    />
-                                    <div>Require lowercase letter</div>
-                                </label>
-                                <label
-                                    for="requireDigits"
-                                    class="d-flex align-items-center mb-2"
-                                >
-                                    <Input
-                                        id="requireDigits"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.passwordPolicy.requireDigits}
-                                    />
-                                    <div>Require digit</div>
-                                </label>
-                                <label
-                                    for="requireSpecial"
-                                    class="d-flex align-items-center"
-                                >
-                                    <Input
-                                        id="requireSpecial"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.passwordPolicy.requireSpecial}
-                                    />
-                                    <div>Require special character</div>
-                                </label>
+                                <Checkbox
+                                    label="Require uppercase letter"
+                                    bind:checked={parameters.passwordPolicy.requireUppercase}
+                                />
+                                <Checkbox
+                                    label="Require lowercase letter"
+                                    bind:checked={parameters.passwordPolicy.requireLowercase}
+                                />
+                                <Checkbox
+                                    label="Require digit"
+                                    bind:checked={parameters.passwordPolicy.requireDigits}
+                                />
+                                <Checkbox
+                                    label="Require special character"
+                                    bind:checked={parameters.passwordPolicy.requireSpecial}
+                                />
                             </Section>
 
                             <Section id="traffic" title="Traffic">
@@ -293,45 +371,18 @@
                                 <Subsection
                                     title="Allowed authentication methods"
                                 >
-                                    <label
-                                        for="sshClientAuthPublickey"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="sshClientAuthPublickey"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.sshClientAuthPublickey}
-                                        />
-                                        <div>Public key authentication</div>
-                                    </label>
-                                    <label
-                                        for="sshClientAuthPassword"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="sshClientAuthPassword"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.sshClientAuthPassword}
-                                        />
-                                        <div>Password authentication</div>
-                                    </label>
-                                    <label
-                                        for="sshClientAuthKeyboardInteractive"
-                                        class="d-flex align-items-center"
-                                    >
-                                        <Input
-                                            id="sshClientAuthKeyboardInteractive"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.sshClientAuthKeyboardInteractive}
-                                        />
-                                        <div>
-                                            Keyboard-interactive authentication
-                                            (OTP, 2FA prompts)
-                                        </div>
-                                    </label>
+                                    <Checkbox
+                                        label="Public key authentication"
+                                        bind:checked={parameters.sshClientAuthPublickey}
+                                    />
+                                    <Checkbox
+                                        label="Password authentication"
+                                        bind:checked={parameters.sshClientAuthPassword}
+                                    />
+                                    <Checkbox
+                                        label="Keyboard-interactive authentication (OTP, 2FA prompts)"
+                                        bind:checked={parameters.sshClientAuthKeyboardInteractive}
+                                    />
                                     <HelpText>
                                         Controls which authentication methods
                                         are offered to SSH clients. Disabling
@@ -340,11 +391,28 @@
                                     </HelpText>
                                 </Subsection>
 
+                                <Subsection title="Host keys">
+                                    <Checkbox
+                                        label="Offer the ML-DSA-44 + Ed25519 (post-quantum) host key"
+                                        bind:checked={parameters.sshPostQuantumHostKeyEnabled}
+                                    />
+                                    <HelpText>
+                                        If the ML-DSA key has not been
+                                        previously enabled, clients that already
+                                        trust Warpgate might report
+                                        "unknown/changed host key" once you
+                                        enable it. OpenSSH already knows to
+                                        prefer the known key type and will
+                                        handle this gracefully.
+                                    </HelpText>
+                                </Subsection>
+
                                 <Subsection title="Target host keys">
-                                    <FormGroup
-                                        floating
-                                        label="Unknown host key handling"
-                                    >
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Unknown host key handling</span
+                                        >
+
                                         <select
                                             id="sshHostKeyVerification"
                                             class="form-select"
@@ -364,25 +432,15 @@
                                                 Don't check host keys at all
                                             </option>
                                         </select>
-                                    </FormGroup>
+                                    </label>
                                 </Subsection>
 
                                 <Subsection title="Quirks">
                                     {#if parameters.recordingsEnable}
-                                        <label
-                                            for="recordScp"
-                                            class="d-flex align-items-center mt-2"
-                                        >
-                                            <Input
-                                                id="recordScp"
-                                                class="mb-0 me-2"
-                                                type="switch"
-                                                bind:checked={parameters.recordScp}
-                                            />
-                                            <div>
-                                                Record legacy SCP transfers
-                                            </div>
-                                        </label>
+                                        <Checkbox
+                                            label="Record legacy SCP transfers"
+                                            bind:checked={parameters.recordScp}
+                                        />
                                         <HelpText>
                                             Legacy SCP works over an exec
                                             channel and would be normally
@@ -399,18 +457,10 @@
                                 bodyTitle="Self-service tickets"
                                 title="Tickets"
                             >
-                                <label
-                                    for="ticketSelfServiceEnabled"
-                                    class="d-flex align-items-center mb-2"
-                                >
-                                    <Input
-                                        id="ticketSelfServiceEnabled"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.ticketSelfServiceEnabled}
-                                    />
-                                    <div>Allow users to request tickets</div>
-                                </label>
+                                <Checkbox
+                                    label="Allow users to request tickets"
+                                    bind:checked={parameters.ticketSelfServiceEnabled}
+                                />
                                 <InfoBox class="mt-3 mb-3">
                                     When enabled, authenticated users can
                                     request user-tied, time-limited access
@@ -419,53 +469,20 @@
                                 </InfoBox>
 
                                 {#if parameters.ticketSelfServiceEnabled}
-                                    <label
-                                        for="ticketAutoApproveExistingAccess"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="ticketAutoApproveExistingAccess"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.ticketAutoApproveExistingAccess}
-                                        />
-                                        <div>
-                                            Auto-approve when user already has
-                                            role-based access
-                                        </div>
-                                    </label>
+                                    <Checkbox
+                                        label="Auto-approve when user already has role-based access"
+                                        bind:checked={parameters.ticketAutoApproveExistingAccess}
+                                    />
 
-                                    <label
-                                        for="ticketRequireDescription"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="ticketRequireDescription"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.ticketRequireDescription}
-                                        />
-                                        <div>
-                                            Require description on ticket
-                                            requests
-                                        </div>
-                                    </label>
+                                    <Checkbox
+                                        label="Require description on ticket requests"
+                                        bind:checked={parameters.ticketRequireDescription}
+                                    />
 
-                                    <label
-                                        for="ticketRequestShowAllTargets"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="ticketRequestShowAllTargets"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.ticketRequestShowAllTargets}
-                                        />
-                                        <div>
-                                            Show all targets in ticket request
-                                            form
-                                        </div>
-                                    </label>
+                                    <Checkbox
+                                        label="Show all targets in ticket request form"
+                                        bind:checked={parameters.ticketRequestShowAllTargets}
+                                    />
                                     <HelpText>
                                         When disabled, users only see targets
                                         they already have role-based access to.
@@ -483,10 +500,12 @@
                                             2h30m.
                                         </HelpText>
 
-                                        <FormGroup
-                                            floating
-                                            label="Max uses per ticket (blank = unlimited)"
-                                        >
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Max uses per ticket (blank =
+                                                unlimited)</span
+                                            >
+
                                             <input
                                                 type="number"
                                                 min="1"
@@ -497,7 +516,7 @@
                                                     parameters.ticketMaxUses = Number.isNaN(v) ? undefined : v
                                                 }}
                                             >
-                                        </FormGroup>
+                                        </label>
                                     </Subsection>
                                 {/if}
                             </Section>
@@ -511,21 +530,17 @@
                             </Section>
 
                             <Section id="ui" title="UI">
-                                <label
-                                    for="webClientsEnabled"
-                                    class="d-flex align-items-center"
-                                >
-                                    <Input
-                                        id="webClientsEnabled"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.webClientsEnabled}
+                                <Subsection title="Logo">
+                                    <LogoInput
+                                        etag={parameters.logoEtag}
+                                        bind:value={pendingLogo}
                                     />
-                                    <div>
-                                        Enable in-browser clients (SSH terminal,
-                                        RDP/VNC desktop)
-                                    </div>
-                                </label>
+                                </Subsection>
+
+                                <Checkbox
+                                    label="Enable in-browser clients (SSH terminal, RDP/VNC desktop)"
+                                    bind:checked={parameters.webClientsEnabled}
+                                />
                                 <HelpText>
                                     Lets users open SSH, RDP and VNC targets
                                     directly in the browser from the portal.
@@ -533,10 +548,11 @@
                                     instructions are shown.
                                 </HelpText>
 
-                                <FormGroup
-                                    floating
-                                    label="SSH target click action"
-                                >
+                                <label class="wg-field-group">
+                                    <span class="wg-field-label"
+                                        >SSH target click action</span
+                                    >
+
                                     <select
                                         id="targetClickAction"
                                         class="form-select"
@@ -550,9 +566,13 @@
                                             Show connection instructions
                                         </option>
                                     </select>
-                                </FormGroup>
+                                </label>
 
-                                <FormGroup floating label="Open targets in">
+                                <label class="wg-field-group">
+                                    <span class="wg-field-label"
+                                        >Open targets in</span
+                                    >
+
                                     <select
                                         id="openTargetsInNewTab"
                                         class="form-select"
@@ -572,20 +592,12 @@
                                             Always the same tab
                                         </option>
                                     </select>
-                                </FormGroup>
-
-                                <label
-                                    for="showSessionMenu"
-                                    class="d-flex align-items-center"
-                                >
-                                    <Input
-                                        id="showSessionMenu"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.showSessionMenu}
-                                    />
-                                    <div>Show HTTP session menu</div>
                                 </label>
+
+                                <Checkbox
+                                    label="Show HTTP session menu"
+                                    bind:checked={parameters.showSessionMenu}
+                                />
                                 <HelpText>
                                     Warpgate can inject a session menu into HTTP
                                     sessions, allowing users to log out or
@@ -595,7 +607,11 @@
 
                             <Section id="login" title="Login">
                                 {#if hasSsoProviders}
-                                    <FormGroup floating label="Password login">
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Password login</span
+                                        >
+
                                         <select
                                             id="passwordLoginMode"
                                             class="form-select"
@@ -612,7 +628,7 @@
                                                 Disabled (SSO only)
                                             </option>
                                         </select>
-                                    </FormGroup>
+                                    </label>
                                     <HelpText>
                                         Minimized hides the username and
                                         password fields behind a link, with the
@@ -651,7 +667,7 @@
                                     cache approvals.
                                 </HelpText>
 
-                                <FormGroup>
+                                <div class="wg-field-group">
                                     <label class="mb-2" for="mfaEnforcement">
                                         MFA enforcement
                                     </label>
@@ -671,11 +687,9 @@
                                             a second factor)
                                         </option>
                                     </select>
-                                </FormGroup>
+                                </div>
 
-                                <Input
-                                    class="mb-0 me-2"
-                                    type="switch"
+                                <Checkbox
                                     label="Exempt SSO users from MFA enforcement"
                                     bind:checked={parameters.mfaPolicyExemptSsoUsers}
                                 />
@@ -684,17 +698,16 @@
                                     SSO provider
                                 </HelpText>
 
-                                <FormGroup>
-                                    <label class="mb-2" for="banner">
-                                        Login banner
-                                    </label>
-                                    <Input
+                                <div class="wg-field-group">
+                                    <Textarea
                                         id="banner"
-                                        type="textarea"
+                                        label="Login banner"
                                         rows={4}
+                                        mono={false}
+                                        spellcheck
                                         bind:value={parameters.banner}
                                     />
-                                </FormGroup>
+                                </div>
                                 <HelpText class="mt-3 mb-3">
                                     Optional message shown to users when they
                                     connect to a target: during SSH
@@ -709,6 +722,11 @@
                                 id="session-approvals"
                                 title="Session approvals"
                             >
+                                <OnboardingHint>
+                                    These are the just-in-time session approvals
+                                    for targets where they are explicitly enabled
+                                </OnboardingHint>
+
                                 <DurationInput
                                     label="Approval timeout"
                                     seconds={parameters.adminApprovalTimeoutSeconds}
@@ -739,18 +757,10 @@
                                 title="Login protection"
                             >
                                 <!-- Master toggle -->
-                                <label
-                                    for="loginProtectionEnabled"
-                                    class="d-flex align-items-center"
-                                >
-                                    <Input
-                                        id="loginProtectionEnabled"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.loginProtectionEnabled}
-                                    />
-                                    <div>Enable brute-force protection</div>
-                                </label>
+                                <Checkbox
+                                    label="Enable brute-force protection"
+                                    bind:checked={parameters.loginProtectionEnabled}
+                                />
                                 <HelpText>
                                     Rate-limits IPs and locks accounts after
                                     repeated failed logins. When disabled, all
@@ -759,19 +769,21 @@
                                 </HelpText>
 
                                 {#if lpCapWarning}
-                                    <Alert color="warning" class="mb-2"
-                                        >{lpCapWarning}</Alert
-                                    >
+                                    <Callout tone="warning">
+                                        {lpCapWarning}
+                                    </Callout>
                                 {/if}
 
                                 {#if parameters.loginProtectionEnabled}
                                     <Subsection title="IP rate-limit">
                                         <div class="row g-2 mb-2">
                                             <div class="col-sm-6">
-                                                <FormGroup
-                                                    floating
-                                                    label="Max failures before IP block"
-                                                >
+                                                <label class="wg-field-group">
+                                                    <span class="wg-field-label"
+                                                        >Max failures before IP
+                                                        block</span
+                                                    >
+
                                                     <input
                                                         type="number"
                                                         min="1"
@@ -782,7 +794,7 @@
                                                         value={parameters.lpIpMaxAttempts}
                                                         onchange={e => { parameters.lpIpMaxAttempts = e.currentTarget.valueAsNumber }}
                                                     >
-                                                </FormGroup>
+                                                </label>
                                             </div>
                                             <div class="col-sm-6">
                                                 <DurationInput
@@ -799,10 +811,12 @@
                                                 />
                                             </div>
                                             <div class="col-6">
-                                                <FormGroup
-                                                    floating
-                                                    label="Backoff multiplier"
-                                                >
+                                                <label class="wg-field-group">
+                                                    <span class="wg-field-label"
+                                                        >Backoff
+                                                        multiplier</span
+                                                    >
+
                                                     <input
                                                         type="number"
                                                         min="1.0"
@@ -814,7 +828,7 @@
                                                         value={parameters.lpIpBlockDurationMultiplier}
                                                         onchange={e => { parameters.lpIpBlockDurationMultiplier = e.currentTarget.valueAsNumber }}
                                                     >
-                                                </FormGroup>
+                                                </label>
                                             </div>
                                             <div class="col-6">
                                                 <DurationInput
@@ -847,10 +861,15 @@
                                         <Subsection title="User lockout">
                                             <div class="row g-2 mb-2">
                                                 <div class="col-sm-6">
-                                                    <FormGroup
-                                                        floating
-                                                        label="Max failures before lockout"
+                                                    <label
+                                                        class="wg-field-group"
                                                     >
+                                                        <span
+                                                            class="wg-field-label"
+                                                            >Max failures before
+                                                            lockout</span
+                                                        >
+
                                                         <input
                                                             type="number"
                                                             min="1"
@@ -861,7 +880,7 @@
                                                             value={parameters.lpUserMaxAttempts}
                                                             onchange={e => { parameters.lpUserMaxAttempts = e.currentTarget.valueAsNumber }}
                                                         >
-                                                    </FormGroup>
+                                                    </label>
                                                 </div>
                                                 <div class="col-sm-6">
                                                     <DurationInput
@@ -871,21 +890,10 @@
                                                     />
                                                 </div>
                                             </div>
-                                            <label
-                                                for="lpUserAutoUnlock"
-                                                class="d-flex align-items-center mb-2"
-                                            >
-                                                <Input
-                                                    id="lpUserAutoUnlock"
-                                                    class="mb-0 me-2"
-                                                    type="switch"
-                                                    disabled={!parameters.loginProtectionEnabled}
-                                                    bind:checked={parameters.lpUserAutoUnlock}
-                                                />
-                                                <div>
-                                                    Auto-unlock after timeout
-                                                </div>
-                                            </label>
+                                            <Checkbox
+                                                label="Auto-unlock after timeout"
+                                                bind:checked={parameters.lpUserAutoUnlock}
+                                            />
                                             {#if parameters.lpUserAutoUnlock}
                                                 <DurationInput
                                                     label="Auto-unlock delay"
@@ -897,21 +905,10 @@
                                         </Subsection>
 
                                         <Subsection title="Lockout protection">
-                                            <label
-                                                for="lpUserExemptAdmins"
-                                                class="d-flex align-items-center mb-2"
-                                            >
-                                                <Input
-                                                    id="lpUserExemptAdmins"
-                                                    class="mb-0 me-2"
-                                                    type="switch"
-                                                    disabled={!parameters.loginProtectionEnabled}
-                                                    bind:checked={parameters.lpUserExemptAdmins}
-                                                />
-                                                <div>
-                                                    Exempt admins from lockout
-                                                </div>
-                                            </label>
+                                            <Checkbox
+                                                label="Exempt admins from lockout"
+                                                bind:checked={parameters.lpUserExemptAdmins}
+                                            />
                                             <HelpText class="mb-3">
                                                 Recommended: keeps an attacker
                                                 from locking out an admin
@@ -945,35 +942,70 @@
                                 {/if}
                             </Section>
 
+                            <Section
+                                id="unauthenticated"
+                                title="Unauthenticated connections"
+                            >
+                                <div class="row g-2 mb-2">
+                                    <div class="col-sm-6">
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Max. each protocol</span
+                                            >
+
+                                            <input
+                                                type="number"
+                                                min="1"
+                                                max="100000"
+                                                required
+                                                class="form-control"
+                                                bind:value={parameters.lpPreauthMaxConnections}
+                                            >
+                                        </label>
+                                    </div>
+                                    <div class="col-sm-6">
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Max. per source IP</span
+                                            >
+
+                                            <input
+                                                type="number"
+                                                min="1"
+                                                max="100000"
+                                                required
+                                                class="form-control"
+                                                bind:value={parameters.lpPreauthMaxConnectionsPerSource}
+                                            >
+                                        </label>
+                                    </div>
+                                </div>
+                                <DurationInput
+                                    label="Max. time to authenticate"
+                                    seconds={parameters.lpPreauthTimeoutSeconds}
+                                    onChange={v => { if (v != null) { parameters.lpPreauthTimeoutSeconds = v } }}
+                                    class="mb-2"
+                                />
+                                <HelpText>
+                                    Applies to native protocol listeners. Once
+                                    maximum unauthenticated connections are
+                                    reached, the oldest unauthenticated
+                                    connection is closed. Once the maximum per
+                                    IP is reached, new connections are refused.
+                                </HelpText>
+                            </Section>
+
                             <Section id="recordings" title="Session recordings">
-                                <label
-                                    for="recordingsEnable"
-                                    class="d-flex align-items-center mb-2"
-                                >
-                                    <Input
-                                        id="recordingsEnable"
-                                        class="mb-0 me-2"
-                                        type="switch"
-                                        bind:checked={parameters.recordingsEnable}
-                                    />
-                                    <div>Record sessions</div>
-                                </label>
+                                <Checkbox
+                                    label="Record sessions"
+                                    bind:checked={parameters.recordingsEnable}
+                                />
 
                                 {#if parameters.recordingsEnable}
-                                    <label
-                                        for="recordDesktopKeyboardInput"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="recordDesktopKeyboardInput"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={parameters.recordDesktopKeyboardInput}
-                                        />
-                                        <div>
-                                            Record remote desktop keyboard input
-                                        </div>
-                                    </label>
+                                    <Checkbox
+                                        label="Record remote desktop keyboard input"
+                                        bind:checked={parameters.recordDesktopKeyboardInput}
+                                    />
                                     <HelpText>
                                         Disable if recording passwords typed in
                                         by users in various applications is a
@@ -981,7 +1013,11 @@
                                     </HelpText>
                                 {/if}
 
-                                <FormGroup floating label="Storage backend">
+                                <label class="wg-field-group">
+                                    <span class="wg-field-label"
+                                        >Storage backend</span
+                                    >
+
                                     <select
                                         id="recordingsStorage"
                                         class="form-select"
@@ -992,8 +1028,11 @@
                                         <option value="S3">
                                             S3 / S3-compatible
                                         </option>
+                                        <option value="Azure">
+                                            Azure Blob Storage
+                                        </option>
                                     </select>
-                                </FormGroup>
+                                </label>
 
                                 <HelpText>
                                     Changing the storage location applies to new
@@ -1003,29 +1042,36 @@
 
                                 {#if parameters.recordingsStorage.kind === 'Disk'}
                                     {@const disk = parameters.recordingsStorage}
-                                    <FormGroup floating label="Recordings path">
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Recordings path</span
+                                        >
+
                                         <input
                                             type="text"
                                             class="form-control"
                                             bind:value={disk.path}
                                         >
-                                    </FormGroup>
+                                    </label>
                                 {:else if parameters.recordingsStorage.kind === 'S3'}
                                     {@const s3 = parameters.recordingsStorage}
-                                    <FormGroup floating label="Bucket">
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Bucket</span
+                                        >
+
                                         <input
                                             type="text"
                                             class="form-control"
                                             required
                                             bind:value={s3.bucket}
                                         >
-                                    </FormGroup>
-                                    <HelpText>
-                                        The bucket needs a CORS policy allowing
-                                        this origin to issue GET requests with a
-                                        Range header.
-                                    </HelpText>
-                                    <FormGroup floating label="Region">
+                                    </label>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Region</span
+                                        >
+
                                         <input
                                             type="text"
                                             class="form-control"
@@ -1033,11 +1079,12 @@
                                             required
                                             bind:value={s3.region}
                                         >
-                                    </FormGroup>
-                                    <FormGroup
-                                        floating
-                                        label="Endpoint (blank = AWS)"
-                                    >
+                                    </label>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Endpoint (blank = AWS)</span
+                                        >
+
                                         <input
                                             type="text"
                                             class="form-control"
@@ -1045,32 +1092,32 @@
                                             value={s3.endpoint ?? ''}
                                             oninput={e => s3.endpoint = e.currentTarget.value || undefined}
                                         >
-                                    </FormGroup>
-                                    <FormGroup floating label="Key prefix">
+                                    </label>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Key prefix</span
+                                        >
+
                                         <input
                                             type="text"
                                             class="form-control"
                                             bind:value={s3.prefix}
                                         >
-                                    </FormGroup>
-                                    <label
-                                        for="recordingsS3PathStyle"
-                                        class="d-flex align-items-center mb-2"
-                                    >
-                                        <Input
-                                            id="recordingsS3PathStyle"
-                                            class="mb-0 me-2"
-                                            type="switch"
-                                            bind:checked={s3.pathStyle}
-                                        />
-                                        <div>Path-style addressing</div>
                                     </label>
+                                    <Checkbox
+                                        label="Path-style addressing"
+                                        bind:checked={s3.pathStyle}
+                                    />
                                     <HelpText>
                                         Most S3-compatible services (e.g. MinIO,
                                         RustFS) require path-style addressing.
                                     </HelpText>
 
-                                    <FormGroup floating label="Credentials">
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Credentials</span
+                                        >
+
                                         <select
                                             id="recordingsS3CredentialMode"
                                             class="form-select"
@@ -1085,25 +1132,27 @@
                                                 Access key
                                             </option>
                                         </select>
-                                    </FormGroup>
+                                    </label>
 
                                     {#if s3.credentials.mode === 'Static'}
                                         {@const creds = s3.credentials}
-                                        <FormGroup
-                                            floating
-                                            label="Access key ID"
-                                        >
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Access key ID</span
+                                            >
+
                                             <input
                                                 type="text"
                                                 class="form-control"
                                                 autocomplete="off"
                                                 bind:value={creds.accessKeyId}
                                             >
-                                        </FormGroup>
-                                        <FormGroup
-                                            floating
-                                            label="Secret access key"
-                                        >
+                                        </label>
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Secret access key</span
+                                            >
+
                                             <input
                                                 type="password"
                                                 class="form-control"
@@ -1111,27 +1160,270 @@
                                                 placeholder="********"
                                                 bind:value={creds.secretAccessKey}
                                             >
-                                        </FormGroup>
+                                        </label>
                                     {/if}
+                                {:else if parameters.recordingsStorage.kind === 'Azure'}
+                                    <!-- Upstream #2678. -->
+                                    {@const azure = parameters.recordingsStorage}
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Storage account</span
+                                        >
 
-                                    <AsyncButton
+                                        <input
+                                            type="text"
+                                            class="form-control"
+                                            placeholder="mywarpgatestorage"
+                                            required
+                                            pattern={'[a-z0-9]{3,24}'}
+                                            bind:value={azure.account}
+                                        >
+                                    </label>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Container</span
+                                        >
+
+                                        <input
+                                            type="text"
+                                            class="form-control"
+                                            required
+                                            pattern={'[a-z0-9-]{3,63}'}
+                                            bind:value={azure.container}
+                                        >
+                                    </label>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Endpoint (blank = public Azure)</span
+                                        >
+
+                                        <input
+                                            type="text"
+                                            class="form-control"
+                                            placeholder="https://myaccount.blob.core.windows.net"
+                                            pattern="https://[a-z0-9.\-]+\.blob\.(core\.windows\.net|core\.usgovcloudapi\.net|core\.chinacloudapi\.cn|storage\.azure\.net)/?"
+                                            value={azure.endpoint ?? ''}
+                                            oninput={e =>
+                                                (azure.endpoint =
+                                                    e.currentTarget.value ||
+                                                    undefined)}
+                                        >
+                                    </label>
+                                    <HelpText>Set this for sovereign clouds.</HelpText>
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Blob prefix</span
+                                        >
+
+                                        <input
+                                            type="text"
+                                            class="form-control"
+                                            bind:value={azure.prefix}
+                                        >
+                                    </label>
+
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Credentials</span
+                                        >
+
+                                        <select
+                                            id="recordingsAzureCredentialMode"
+                                            class="form-select"
+                                            value={azure.credentials.mode}
+                                            onchange={e => setCredentialMode(e.currentTarget.value)}
+                                        >
+                                            <option value="ManagedIdentity">
+                                                Managed identity
+                                            </option>
+                                            <option value="WorkloadIdentity">
+                                                Workload identity (AKS)
+                                            </option>
+                                            <option value="ServicePrincipal">
+                                                Service principal
+                                            </option>
+                                            <option value="DeveloperTools">
+                                                Azure CLI (development)
+                                            </option>
+                                        </select>
+                                    </label>
+                                    <HelpText>
+                                        A storage account key cannot be used:
+                                        the Azure SDK authenticates with Entra
+                                        ID only.
+                                    </HelpText>
+
+                                    {#if azure.credentials.mode === 'ManagedIdentity'}
+                                        {@const creds = azure.credentials}
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Client ID (blank =
+                                                system-assigned)</span
+                                            >
+
+                                            <input
+                                                type="text"
+                                                class="form-control"
+                                                autocomplete="off"
+                                                value={creds.clientId ?? ''}
+                                                oninput={e =>
+                                                    (creds.clientId =
+                                                        e.currentTarget.value ||
+                                                        undefined)}
+                                            >
+                                        </label>
+                                        <HelpText>
+                                            Set this only for a user-assigned
+                                            identity.
+                                        </HelpText>
+                                    {:else if azure.credentials.mode === 'WorkloadIdentity'}
+                                        <HelpText>
+                                            Taken from the pod environment:
+                                            AZURE_TENANT_ID, AZURE_CLIENT_ID and
+                                            AZURE_FEDERATED_TOKEN_FILE.
+                                        </HelpText>
+                                    {:else if azure.credentials.mode === 'ServicePrincipal'}
+                                        {@const creds = azure.credentials}
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Tenant ID</span
+                                            >
+
+                                            <input
+                                                type="text"
+                                                class="form-control"
+                                                autocomplete="off"
+                                                required
+                                                bind:value={creds.tenantId}
+                                            >
+                                        </label>
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Client ID</span
+                                            >
+
+                                            <input
+                                                type="text"
+                                                class="form-control"
+                                                autocomplete="off"
+                                                required
+                                                bind:value={creds.clientId}
+                                            >
+                                        </label>
+                                        <label class="wg-field-group">
+                                            <span class="wg-field-label"
+                                                >Client secret</span
+                                            >
+
+                                            <input
+                                                type="password"
+                                                class="form-control"
+                                                autocomplete="off"
+                                                placeholder="********"
+                                                bind:value={creds.clientSecret}
+                                            >
+                                        </label>
+                                    {:else}
+                                        <HelpText>
+                                            Uses the Azure CLI sign-in of the
+                                            user running Warpgate. For
+                                            development only.
+                                        </HelpText>
+                                    {/if}
+                                {/if}
+
+                                {#if parameters.recordingsStorage.kind !== 'Disk'}
+                                    {@const remote = parameters.recordingsStorage}
+                                    <!-- Upstream #2678: S3 and Azure alike. -->
+                                    <label class="wg-field-group">
+                                        <span class="wg-field-label"
+                                            >Local scratch directory</span
+                                        >
+
+                                        <input
+                                            type="text"
+                                            class="form-control"
+                                            placeholder="data/recordings-scratch"
+                                            value={remote.scratchPath ?? ''}
+                                            oninput={e =>
+                                                (remote.scratchPath =
+                                                    e.currentTarget.value ||
+                                                    undefined)}
+                                        >
+                                    </label>
+                                    <HelpText>
+                                        Recordings are buffered here before
+                                        upload. Relative paths resolve against
+                                        the config file's directory, which the
+                                        Warpgate user must be able to write to.
+                                    </HelpText>
+                                    <Checkbox
+                                        label="Serve recordings through Warpgate"
+                                        bind:checked={remote.serveThroughWarpgate}
+                                    />
+                                    <HelpText>
+                                        {#if streamedByPolicy}
+                                            Playback is always streamed by
+                                            Warpgate since post-quantum
+                                            enforcement is currently active for
+                                            HTTP or recording storage and
+                                            Warpgate cannot guarantee
+                                            post-quantum key exchange via
+                                            presigned URLs.
+                                        {:else if remote.serveThroughWarpgate}
+                                            Playback is streamed by Warpgate, so
+                                            the browser never needs to reach the
+                                            storage directly. Works behind a
+                                            private endpoint.
+                                        {:else}
+                                            Playback redirects the browser to a
+                                            signed URL, which is cheaper but
+                                            needs the storage to be reachable
+                                            from the browser and to carry a CORS
+                                            policy allowing this origin to issue
+                                            GET requests with a Range header.
+                                        {/if}
+                                    </HelpText>
+
+                                    <Button
                                         type="button"
-                                        color="secondary"
+                                        variant="secondary"
                                         click={testStorage}
                                     >
                                         Test connection
-                                    </AsyncButton>
+                                    </Button>
                                     {#if testResult}
-                                        <Alert
-                                            color={testResult.success ? 'success' : 'danger'}
-                                            class="mt-2 mb-0"
+                                        <Callout
+                                            tone={testResult.success
+                                                ? 'success'
+                                                : 'danger'}
                                         >
                                             {testResult.success
                                                 ? 'Connection successful'
                                                 : testResult.error}
-                                        </Alert>
+                                        </Callout>
                                     {/if}
                                 {/if}
+                            </Section>
+
+                            <Section
+                                id="post-quantum"
+                                title="Cryptography"
+                                bodyTitle="Post-quantum crypto enforcement"
+                            >
+                                <p>
+                                    Warpgate can enforce strict PQ-only
+                                    cryptography separately in any of these
+                                    directions:
+                                </p>
+                                <PostQuantumPolicy
+                                    bind:clients={parameters.postQuantumOnlyClients}
+                                    bind:targets={parameters.postQuantumOnlyTargets}
+                                    sshPostQuantumHostKey={parameters.sshPostQuantumHostKeyEnabled}
+                                />
+                                <PostQuantumServices
+                                    bind:services={parameters.postQuantumOnlyServices}
+                                />
                             </Section>
 
                             <Section
@@ -1145,7 +1437,7 @@
                                     </div>
                                     <Button
                                         class="ms-auto"
-                                        color="secondary"
+                                        variant="secondary"
                                         onclick={() => analyticsModalOpen = true}
                                     >
                                         Change
@@ -1155,14 +1447,14 @@
                         </SectionedForm>
 
                         <StickyActionBar>
-                            <AsyncButton
+                            <Button
                                 type="button"
                                 class="btn btn-primary"
                                 disabled={!formValid}
                                 click={save}
                             >
                                 Save
-                            </AsyncButton>
+                            </Button>
                         </StickyActionBar>
                     </form>
                 {/if}
@@ -1179,3 +1471,44 @@
         />
     {/if}
 </div>
+
+<style>
+    /* Room for SectionedForm's section list beside a 48rem form: 12rem, a
+       2rem gap, 48rem. Below its 56rem switch point the list becomes a strip
+       above the form. Left-aligned like every other screen; this used to be
+       a centred 48rem column (`container-max-md`), which left a wide empty
+       margin on the left of large screens. */
+    .parameters {
+        max-width: 62rem;
+    }
+
+    /* The save-error callout. This screen had no <style> block at all, which
+       is why the class resolved to nothing. */
+    .notice {
+        margin-bottom: var(--wg-space-lg);
+    }
+
+    /*
+     * Each section, and each subsection's body, is a flat run of controls
+     * with nothing spacing them: two selects in a row touched. Space them as
+     * .wg-field-stack does. A description (HelpText) stays close under the
+     * control it describes and carries the space after itself, and a run of
+     * checkboxes reads as one group.
+     */
+    .parameters :global(.sectioned-form-section > :not(h4)),
+    .parameters :global(.subsection > p > *) {
+        margin-bottom: var(--wg-space-lg);
+    }
+
+    .parameters :global(.sectioned-form-section > :has(+ .help-text)),
+    .parameters :global(.subsection > p > :has(+ .help-text)) {
+        margin-bottom: 0;
+    }
+
+    .parameters
+        :global(.sectioned-form-section > .wg-check-wrap:has(+ .wg-check-wrap)),
+    .parameters
+        :global(.subsection > p > .wg-check-wrap:has(+ .wg-check-wrap)) {
+        margin-bottom: var(--wg-space-sm);
+    }
+</style>

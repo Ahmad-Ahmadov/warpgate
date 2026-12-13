@@ -9,22 +9,29 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 use warpgate_common::{LogFormat, WarpgateConfig};
-use warpgate_core::logging::{
-    make_database_logger_layer, make_json_console_logger_layer, make_socket_logger_layer,
-};
+#[cfg(unix)]
+use warpgate_core::logging::make_socket_logger_layer;
+use warpgate_core::logging::{make_database_logger_layer, make_json_console_logger_layer};
 
 use crate::Cli;
 
 pub async fn init_logging(config: Option<&WarpgateConfig>, cli: &Cli) -> Result<()> {
     if std::env::var("RUST_LOG").is_err() {
+        // IronRDP warns about dropped graphics updates and protocol trouble on target
+        // connections. `ironrdp_server` is held to errors because its bitmap encoder warns
+        // about every frame that takes longer than 10 ms, except for the one line per native
+        // RDP activation that says which graphics the viewer negotiated; its per-update
+        // timings are at debug and trace under the same target.
+        const IRONRDP: &str = "ironrdp=warn,ironrdp_server=error,ironrdp_server::graphics=info";
+        let filter = match cli.debug {
+            0 => format!("audit=info,warpgate=info,{IRONRDP}"),
+            1 => format!("audit=info,warpgate=debug,{IRONRDP}"),
+            2 => format!("audit=info,warpgate=debug,russh=debug,{IRONRDP}"),
+            _ => "debug".to_owned(),
+        };
         #[allow(unsafe_code)]
         unsafe {
-            match cli.debug {
-                0 => std::env::set_var("RUST_LOG", "audit=info,warpgate=info"),
-                1 => std::env::set_var("RUST_LOG", "audit=info,warpgate=debug"),
-                2 => std::env::set_var("RUST_LOG", "audit=info,warpgate=debug,russh=debug"),
-                _ => std::env::set_var("RUST_LOG", "debug"),
-            }
+            std::env::set_var("RUST_LOG", filter);
         }
     }
 
@@ -43,14 +50,21 @@ pub async fn init_logging(config: Option<&WarpgateConfig>, cli: &Cli) -> Result<
 
     let registry = tracing_subscriber::registry();
 
-    // #[cfg(all(debug_assertions, feature = "tokio-console"))]
-    // let console_layer = console_subscriber::spawn();
-    // #[cfg(all(debug_assertions, feature = "tokio-console"))]
-    // let registry = registry.with(console_layer);
-
+    #[cfg(unix)]
     let socket_layer = match config {
         Some(config) => Some(make_socket_logger_layer(config).await),
         None => None,
+    };
+    // Log forwarding uses a Unix datagram socket. Ignoring `log.send_to`
+    // would silently drop those logs
+    #[cfg(windows)]
+    let socket_layer = {
+        if config.is_some_and(|config| config.store.log.send_to.is_some()) {
+            anyhow::bail!(
+                "log.send_to is not supported on Windows (log forwarding uses a Unix datagram socket); remove it from the config"
+            );
+        }
+        None::<tracing_subscriber::layer::Identity>
     };
 
     // Create JSON console layer (only active when format is JSON)
@@ -67,6 +81,7 @@ pub async fn init_logging(config: Option<&WarpgateConfig>, cli: &Cli) -> Result<
             let env_filter = env_filter.clone();
             || {
                 tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
                     .with_ansi(enable_colors)
                     .with_timer(OffsetTime::new(
                         offset,
@@ -85,6 +100,7 @@ pub async fn init_logging(config: Option<&WarpgateConfig>, cli: &Cli) -> Result<
     let text_layer_interactive =
         (log_format == LogFormat::Text && console::user_attended()).then(|| {
             tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
                 .compact()
                 .with_ansi(enable_colors)
                 .with_target(false)

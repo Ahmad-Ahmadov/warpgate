@@ -1,4 +1,16 @@
 <script lang="ts" module>
+    import Button from 'ui/Button.svelte'
+    import Modal from 'ui/Modal.svelte'
+    // Bundled font first, then the browser's generic monospace font.
+    const DEFAULT_FONT_STACK = 'monospace-fallback, monospace'
+
+    // Turns a user-entered font name into a single quoted CSS family name,
+    // so names with spaces or digits ("JetBrainsMono Nerd Font Mono") work.
+    function quoteFontFamily(name: string): string {
+        const bare = name.trim().replace(/^(["'])(.*)\1$/, '$2')
+        return `"${bare.replace(/["\\]/g, '\\$&')}"`
+    }
+
     export const THEME = {
         foreground: '#cacaca',
         background: '#171717',
@@ -24,12 +36,6 @@
     }
 </script>
 <script lang="ts">
-    import {
-        Button,
-        Modal,
-        ModalBody,
-        ModalFooter,
-    } from '@sveltestrap/sveltestrap'
     import { FitAddon } from '@xterm/addon-fit'
     import { Unicode11Addon } from '@xterm/addon-unicode11'
     import { Terminal } from '@xterm/xterm'
@@ -221,6 +227,7 @@
     interface Props {
         active: boolean
         fontSize: number
+        fontFamily: string
         readOnly: boolean
         onInput: (data: Uint8Array) => void
         onResize: (cols: number, rows: number) => void
@@ -230,6 +237,7 @@
     let {
         active,
         fontSize,
+        fontFamily,
         readOnly,
         onInput,
         onResize,
@@ -260,7 +268,7 @@
             brightCyan: THEME.colors[14],
             brightWhite: THEME.colors[15],
         },
-        fontFamily: 'monospace-fallback, monospace',
+        fontFamily: DEFAULT_FONT_STACK,
     })
 
     const fitAddon = new FitAddon()
@@ -281,6 +289,9 @@
 
     $effect(() => {
         terminal.options.fontSize = fontSize
+        terminal.options.fontFamily = fontFamily
+            ? `${quoteFontFamily(fontFamily)}, ${DEFAULT_FONT_STACK}`
+            : DEFAULT_FONT_STACK
         fitAddon.fit()
         onResize(terminal.cols, terminal.rows)
     })
@@ -337,26 +348,20 @@
     use:mountTerminal
 ></div>
 
-<Modal isOpen={zmodem.confirmPending} backdrop="static" keyboard={false}>
-    <ModalBody>
-        The remote side wants to start a ZMODEM file transfer. Accept?
-    </ModalBody>
-    <ModalFooter>
-        <Button
-            color="secondary"
-            class="modal-button"
-            onclick={() => zmodem.resolveConfirm(false)}
-        >
-            Reject
-        </Button>
-        <Button
-            color="primary"
-            class="modal-button"
-            onclick={() => zmodem.resolveConfirm(true)}
-        >
+<Modal
+    open={zmodem.confirmPending}
+    title="File transfer requested"
+    size="sm"
+    dismissable={false}
+>
+    The remote side wants to start a ZMODEM file transfer. Accept?
+
+    {#snippet footer()}
+        <Button onclick={() => zmodem.resolveConfirm(false)}>Reject</Button>
+        <Button variant="primary" onclick={() => zmodem.resolveConfirm(true)}>
             Accept
         </Button>
-    </ModalFooter>
+    {/snippet}
 </Modal>
 
 <style lang="scss">

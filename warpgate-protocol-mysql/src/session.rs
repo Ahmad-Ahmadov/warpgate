@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use bytes::{Buf, Bytes, BytesMut};
 use rand::RngExt;
-use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tracing::{error, info, info_span, trace, warn};
 use url::Url;
-use warpgate_common::auth::AuthSelector;
+use warpgate_common::auth::{AuthSelector, redacted_selector};
 use warpgate_common::helpers::rng::get_crypto_rng;
-use warpgate_common::{Protocol, Secret, TargetMySqlOptions, UserSessionId};
+use warpgate_common::{
+    PostQuantumService, Protocol, Secret, TargetMySqlOptions, UserSessionId, WarpgateError,
+};
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthOkPermit, DbAuthTransport, Services, WarpgateServerHandle,
@@ -25,7 +26,7 @@ use warpgate_database_protocols::mysql::protocol::connect::{
 };
 use warpgate_database_protocols::mysql::protocol::response::{ErrPacket, OkPacket, Status};
 use warpgate_database_protocols::mysql::protocol::text::Query;
-use warpgate_tls::ServerTlsStream;
+use warpgate_tls::{PostQuantumPreferringServerConfig, ServerTlsStream};
 
 use crate::client::{ConnectionOptions, MySqlClient};
 use crate::error::MySqlError;
@@ -38,7 +39,7 @@ pub struct MySqlSession<S: AsyncRead + AsyncWrite + Send + Unpin> {
     challenge: [u8; 20],
     username: Option<String>,
     database: Option<String>,
-    tls_config: Arc<ServerConfig>,
+    tls_config: PostQuantumPreferringServerConfig,
     server_handle: Arc<Mutex<WarpgateServerHandle>>,
     id: UserSessionId,
     services: Services,
@@ -99,7 +100,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
         services: Services,
         stream: S,
-        tls_config: ServerConfig,
+        tls_config: PostQuantumPreferringServerConfig,
         remote_address: SocketAddr,
     ) -> Self {
         let id = server_handle.lock().await.user_session_id();
@@ -124,7 +125,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 | Capabilities::SECURE_CONNECTION
                 | Capabilities::SSL,
             challenge: get_crypto_rng().random(),
-            tls_config: Arc::new(tls_config),
+            tls_config,
             username: None,
             database: None,
             server_handle,
@@ -173,8 +174,11 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             let resp = HandshakeResponse::decode_with(payload, &mut self.capabilities)
                 .map_err(MySqlError::decode)?;
 
-            trace!(?resp, "Handshake response");
-            info!(capabilities=?self.capabilities, username=%resp.username, "User handshake");
+            // `resp` carries the raw username (possibly a ticket secret) and the
+            // auth response (cleartext under mysql_clear_password), so only the
+            // harmless fields are traced.
+            trace!(database=?resp.database, auth_plugin=?resp.auth_plugin, "Handshake response");
+            info!(capabilities=?self.capabilities, username=%redacted_selector(&resp.username), "User handshake");
 
             if self.capabilities.contains(Capabilities::SSL) {
                 if self.stream.is_tls() {
@@ -274,6 +278,22 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
             .register_approved_target_session(approved)
             .await?;
 
+        // The database account is the one Access Control authorized for the user (the only
+        // one, or the one named after the target: `user#target#account`), decided now.
+        let admitted =
+            match warpgate_core::access_control::admit_account(&self.services.db, admitted).await {
+                Ok((admitted, _)) => admitted,
+                Err(error) => {
+                    warn!(%error, "No account to sign in to the target with");
+                    let message = match &error {
+                        WarpgateError::InvalidRequest(message) => message.clone(),
+                        _ => "Warpgate access denied".to_owned(),
+                    };
+                    self.send_error(1045, &message).await?;
+                    return Ok(());
+                }
+            };
+
         self.run_authorized_inner(handshake, admitted).await
     }
 
@@ -283,7 +303,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
         admitted: AdmittedTarget<TargetMySqlOptions>,
     ) -> Result<(), MySqlError> {
         self.database = handshake.database.clone();
-        self.username = Some(handshake.username);
+        self.username = Some(redacted_selector(&handshake.username).to_owned());
         if let Some(ref database) = handshake.database {
             info!("Selected database: {database}");
         }
@@ -296,6 +316,10 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 max_packet_size: handshake.max_packet_size,
                 capabilities: self.capabilities,
             },
+            &*self.services.secret_backends,
+            self.services
+                .service_crypto_level(PostQuantumService::Aws)
+                .await?,
         )
         .await
         {

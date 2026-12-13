@@ -13,7 +13,7 @@
 //!
 use std::time::Duration;
 
-use sea_orm::sea_query::Condition;
+use sea_orm::sea_query::{Condition, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use warpgate_common::WarpgateError;
@@ -25,17 +25,20 @@ use crate::auth_state_store::TIMEOUT;
 use crate::helpers::i64_seconds_to_duration;
 
 mod gate;
+mod policy;
 mod self_approval;
 mod subject;
 mod wait;
 
 pub use gate::*;
+use policy::Spent;
+pub(crate) use policy::{Requirement, requirement_for};
 pub(crate) use self_approval::*;
 use subject::*;
 pub use wait::*;
 
 #[cfg(all(test, feature = "sqlite"))]
-mod tests;
+pub(crate) mod tests;
 
 /// A decision delivered to the waiting side
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -80,6 +83,15 @@ pub(crate) async fn approval_is_remembered(
     Ok(rows
         .into_iter()
         .any(|row| row.match_digest.as_deref() == Some(digest.as_str())))
+}
+
+pub(crate) async fn web_approval_grace_period(
+    db: &DatabaseConnection,
+) -> Result<Option<Duration>, WarpgateError> {
+    Ok(Parameters::Entity::get(db)
+        .await?
+        .web_approval_grace_period_seconds
+        .and_then(i64_seconds_to_duration))
 }
 
 pub(crate) async fn admin_approval_timeout(

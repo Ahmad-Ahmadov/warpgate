@@ -1,9 +1,13 @@
+use std::fmt;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use warpgate_core::rdp_account::{Zeroize as _, Zeroizing};
 use warpgate_core::{
     DesktopEvent, DesktopInput, DesktopRect, DesktopState, MAX_CLIPBOARD_BYTES, Scancode,
     truncate_clipboard_contents_in_place,
 };
+use warpgate_web_clients_common::{LiveSessionPhase, SessionPhase};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct WsRect {
@@ -58,6 +62,55 @@ pub enum ClientMessage {
         width: u16,
         height: u16,
     },
+    /// The account to sign in to the target as and its password, answering a
+    /// [`ServerMessage::SignIn`]. Never input: it goes to the sign-in waiting for it, never
+    /// to the target or the recording.
+    SignIn {
+        #[serde(default)]
+        account: Option<String>,
+        password: SignInPassword,
+    },
+}
+
+/// A password the browser sent for the account to sign in to the target as. Never printed,
+/// and wiped when dropped.
+#[derive(Deserialize, Default)]
+#[serde(transparent)]
+pub struct SignInPassword(String);
+
+impl SignInPassword {
+    pub fn into_zeroizing(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
+    }
+}
+
+impl fmt::Debug for SignInPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SignInPassword {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// What the browser is asked for when a target signs in with an account the user types the
+/// password of: after the session is approved, before the target is dialed.
+#[derive(Debug, Clone, Serialize)]
+pub struct SignInRequest {
+    /// How the target signs in: `domain_account` or `local_account`.
+    pub kind: &'static str,
+    pub target: String,
+    /// The accounts the user may sign in as, to choose from: one for a domain account. The
+    /// browser shows them; it cannot add to them.
+    pub accounts: Vec<String>,
+    /// Those of `accounts` that take no password: the target's managed account, signed in
+    /// with its stored credential.
+    pub passwordless: Vec<String>,
+    /// Why the last attempt was refused.
+    pub error: Option<String>,
 }
 
 impl From<ClientMessage> for Option<DesktopInput> {
@@ -93,6 +146,7 @@ impl From<ClientMessage> for Option<DesktopInput> {
             }
             ClientMessage::Refresh => DesktopInput::Refresh,
             ClientMessage::Resize { width, height } => DesktopInput::Resize { width, height },
+            ClientMessage::SignIn { .. } => return None,
         })
     }
 }
@@ -101,9 +155,7 @@ impl From<ClientMessage> for Option<DesktopInput> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    ConnectionState {
-        state: &'static str,
-    },
+    State(SessionPhase),
     Resize {
         width: u16,
         height: u16,
@@ -144,9 +196,14 @@ pub enum ServerMessage {
         text: String,
     },
     Bell,
-    Error {
-        message: String,
-    },
+    /// Ask for the password of the account to sign in to the target as.
+    SignIn(SignInRequest),
+}
+
+impl From<SessionPhase> for ServerMessage {
+    fn from(phase: SessionPhase) -> Self {
+        Self::State(phase)
+    }
 }
 
 impl ServerMessage {
@@ -198,20 +255,25 @@ fn encode_image(kind: u8, rect: WsRect, data: &[u8]) -> Vec<u8> {
     out
 }
 
-const fn state_name(state: DesktopState) -> &'static str {
+/// A backend state change as a session phase; `None` for the backend's own end, which
+/// the lifecycle reports once with a reason.
+pub const fn phase_for(state: DesktopState) -> Option<LiveSessionPhase> {
     match state {
-        DesktopState::Connecting => "connecting",
-        DesktopState::Connected => "connected",
-        DesktopState::Disconnected => "disconnected",
+        DesktopState::Connecting => Some(LiveSessionPhase::Connecting),
+        DesktopState::Connected => Some(LiveSessionPhase::Connected),
+        DesktopState::Disconnected => None,
     }
 }
 
-impl From<DesktopEvent> for ServerMessage {
-    fn from(event: DesktopEvent) -> Self {
-        match event {
-            DesktopEvent::State(state) => Self::ConnectionState {
-                state: state_name(state),
-            },
+impl ServerMessage {
+    /// `None` for state changes and errors, which are reported as a session phase instead.
+    pub fn from_event(event: DesktopEvent) -> Option<Self> {
+        Some(match event {
+            // The browser client doesn't draw the target's cursor shape, so there is nothing
+            // to tell it when the cursor reverts or hides.
+            DesktopEvent::State(_) | DesktopEvent::CursorDefault | DesktopEvent::CursorHidden => {
+                return None;
+            }
             DesktopEvent::Resize { width, height } => Self::Resize { width, height },
             DesktopEvent::RawImage { rect, data } => Self::RawImage {
                 rect: rect.into(),
@@ -236,7 +298,7 @@ impl From<DesktopEvent> for ServerMessage {
             },
             DesktopEvent::Clipboard(text) => Self::Clipboard { text },
             DesktopEvent::Bell => Self::Bell,
-            DesktopEvent::Error(message) => Self::Error { message },
-        }
+            DesktopEvent::Error(_) => return None,
+        })
     }
 }

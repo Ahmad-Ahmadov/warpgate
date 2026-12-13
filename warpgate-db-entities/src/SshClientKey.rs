@@ -1,6 +1,6 @@
 use sea_orm::entity::prelude::*;
 use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
-use uuid::Uuid;
+use warpgate_common::{MaybeSecretRef, ProviderId, SshClientKeyId};
 
 /// An SSH private key Warpgate uses to authenticate against targets.
 /// The secret key is intentionally not serializable — API responses use
@@ -9,15 +9,17 @@ use uuid::Uuid;
 #[sea_orm(table_name = "ssh_client_keys")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub id: Uuid,
+    pub id: SshClientKeyId,
     pub label: String,
-    /// PKCS#8 PEM
+    /// OpenSSH private key, or PKCS#8 PEM (legacy rows), encrypted at rest. Or a reference to a
+    /// secret backend
     #[sea_orm(column_type = "Text")]
-    pub secret_key: String,
-    /// OpenSSH `<algo> <base64>` form, used for display and de-duplication
+    pub secret_key: MaybeSecretRef,
+    /// OpenSSH `<algo> <base64>` form, used for display and de-duplication, or PKCS#8 (legacy rows)
     #[sea_orm(column_type = "Text")]
     pub public_key: String,
     pub is_default: bool,
+    pub provider: Option<ProviderId>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

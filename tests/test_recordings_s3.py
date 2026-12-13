@@ -13,25 +13,26 @@ from .conftest import ProcessManager
 from .test_ssh_proto import common_args, setup_user_and_target
 from .util import read_until, wait_port
 
-MINIO_USER = "minioadmin"
-MINIO_PASSWORD = "minioadmin"
+S3_ACCESS_KEY = "warpgate"
+S3_SECRET_KEY = "warpgate-secret"
 BUCKET = "warpgate-recordings"
 
 
 @pytest.fixture(scope="session")
-def minio(processes: ProcessManager):
-    port = processes.start_minio(MINIO_USER, MINIO_PASSWORD)
+def s3_server(processes: ProcessManager):
+    port = processes.start_s3(S3_ACCESS_KEY, S3_SECRET_KEY)
     wait_port(port, recv=False)
     endpoint = f"http://localhost:{port}"
     s3 = boto3.client(
         "s3",
         endpoint_url=endpoint,
-        aws_access_key_id=MINIO_USER,
-        aws_secret_access_key=MINIO_PASSWORD,
+        aws_access_key_id=S3_ACCESS_KEY,
+        aws_secret_access_key=S3_SECRET_KEY,
         region_name="us-east-1",
     )
-    # MinIO needs a moment after the port opens before it serves the S3 API.
-    deadline = time.monotonic() + 30
+    # The S3 gateway opens its port before the master/volume/filer behind it
+    # are ready, which takes a while on a cold container.
+    deadline = time.monotonic() + 90
     while True:
         try:
             s3.create_bucket(Bucket=BUCKET)
@@ -43,7 +44,7 @@ def minio(processes: ProcessManager):
     yield endpoint, s3
 
 
-def _configure_s3(url, endpoint):
+def _configure_s3(url, endpoint, serve_through_warpgate=False):
     with admin_client(url) as api:
         api.update_parameters(
             sdk.ParameterUpdate(
@@ -56,11 +57,12 @@ def _configure_s3(url, endpoint):
                         endpoint=endpoint,
                         path_style=True,
                         prefix="",
+                        serve_through_warpgate=serve_through_warpgate,
                         credentials=sdk.S3Credentials(
                             sdk.S3CredentialsStaticCredentials(
                                 mode="Static",
-                                access_key_id=MINIO_USER,
-                                secret_access_key=MINIO_PASSWORD,
+                                access_key_id=S3_ACCESS_KEY,
+                                secret_access_key=S3_SECRET_KEY,
                             )
                         ),
                     )
@@ -97,11 +99,11 @@ class Test:
         processes: ProcessManager,
         timeout,
         wg_c_ed25519_pubkey,
-        minio,
+        s3_server,
     ):
-        endpoint, s3 = minio
+        endpoint, s3 = s3_server
 
-        wg = processes.start_wg(config_patch={"recordings": {"enable": True}})
+        wg = processes.start_wg()
         wait_port(wg.http_port, recv=False)
         url = f"https://localhost:{wg.http_port}"
 
@@ -160,16 +162,84 @@ class Test:
                 output += base64.b64decode(item["data"])
         assert marker.encode() in output, "recorded terminal output missing the marker"
 
+    def test_s3_recording_streamed_through_warpgate(
+        self,
+        processes: ProcessManager,
+        timeout,
+        wg_c_ed25519_pubkey,
+        s3_server,
+    ):
+        """With streaming on, Warpgate serves the bytes itself: no redirect,
+        and the players' Range requests get 206 and, past the end, 416."""
+        endpoint, _ = s3_server
+
+        wg = processes.start_wg()
+        wait_port(wg.http_port, recv=False)
+        url = f"https://localhost:{wg.http_port}"
+
+        _configure_s3(url, endpoint, serve_through_warpgate=True)
+
+        user, ssh_target = setup_user_and_target(processes, wg, wg_c_ed25519_pubkey)
+        marker = f"hello-{uuid4().hex}"
+        ssh_client = processes.start_ssh_client(
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(wg.ssh_port),
+            "-tt",
+            *common_args,
+            "echo",
+            marker,
+            password="123",
+        )
+        ssh_client.communicate(timeout=timeout)
+
+        recording = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with admin_client(url) as api:
+                recording = _find_completed_terminal_recording(api)
+            if recording is not None:
+                break
+            time.sleep(0.5)
+        assert recording is not None, "no completed terminal recording found"
+
+        data_url = f"{url}/@warpgate/admin/api/recordings/{recording.id}/data"
+        headers = {"X-Warpgate-Token": "token-value"}
+        whole = requests.get(data_url, headers=headers, verify=False)
+        assert whole.status_code == 200
+        assert not whole.history, "expected the bytes from Warpgate, not a redirect"
+        output = b"".join(
+            base64.b64decode(item["data"])
+            for item in map(json.loads, filter(None, whole.text.splitlines()))
+            if "data" in item
+        )
+        assert marker.encode() in output, "recorded terminal output missing the marker"
+
+        total = len(whole.content)
+        offset = total // 2
+        partial = requests.get(
+            data_url, headers={**headers, "Range": f"bytes={offset}-"}, verify=False
+        )
+        assert partial.status_code == 206
+        assert partial.content == whole.content[offset:]
+        assert partial.headers["Content-Range"] == f"bytes {offset}-{total - 1}/{total}"
+
+        past_end = requests.get(
+            data_url, headers={**headers, "Range": f"bytes={total}-"}, verify=False
+        )
+        assert past_end.status_code == 416
+        assert past_end.headers["Content-Range"] == f"bytes */{total}"
+
     def test_s3_recording_drain_on_sigterm(
         self,
         processes: ProcessManager,
         timeout,
         wg_c_ed25519_pubkey,
-        minio,
+        s3_server,
     ):
-        endpoint, s3 = minio
+        endpoint, s3 = s3_server
 
-        wg = processes.start_wg(config_patch={"recordings": {"enable": True}})
+        wg = processes.start_wg()
         wait_port(wg.http_port, recv=False)
         url = f"https://localhost:{wg.http_port}"
 

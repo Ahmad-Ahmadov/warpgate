@@ -7,17 +7,22 @@ use anyhow::Result;
 use tokio::sync::mpsc::Sender;
 use tracing::{Instrument as _, info, warn};
 use warpgate_common::TargetRdpOptions;
+use warpgate_core::rdp_account::AuthorizedSignIn;
 use warpgate_core::recordings::DesktopRecorder;
-use warpgate_core::{AdmittedTarget, DesktopClientHandles, DesktopEvent, DesktopState, Services};
+use warpgate_core::{
+    AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, DesktopState,
+    Services,
+};
 
 use super::BackendBridge;
-use super::protocol::Input as ServerInput;
+use super::protocol::{Input as ServerInput, Refusal};
 
 /// Bridge target-side desktop events to the viewer-facing RDP server. Every framebuffer
 /// update is a delta rectangle, so none may be dropped — a lost tile leaves that region
 /// stale until it next changes. `server_in` is bounded, so a slow viewer applies
-/// backpressure here, which propagates to the target via IronRDP's frame acknowledgements
-/// (the target paces to the slowest consumer instead of us discarding pixels).
+/// backpressure here, which reaches the target client: it keeps reading the target and
+/// sends the viewer the desktop as it is once there is room, rather than every state the
+/// target went through.
 ///
 /// Recording runs on its own task so its (serialising) `write_event` never gates live frame
 /// delivery — `DesktopEvent` clones are cheap (`RawImage` holds ref-counted `Bytes`). The
@@ -43,6 +48,9 @@ async fn frame_bridge(
         tx
     });
 
+    if server_in.send(ServerInput::TargetConnected).await.is_err() {
+        return;
+    }
     while let Some(event) = event_rx.recv().await {
         if let Some(record_tx) = &record_tx {
             // Best-effort: recording must never stall the live path, so drop under overload.
@@ -59,13 +67,31 @@ async fn frame_bridge(
                 // `data` is ref-counted `Bytes` — moved into the frame, no framebuffer copy.
                 data,
             },
+            DesktopEvent::Cursor { rect, data } => ServerInput::Cursor {
+                // As in RFB, the rect's origin is the hotspot.
+                hotspot_x: rect.x,
+                hotspot_y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                data,
+            },
+            DesktopEvent::CursorDefault => ServerInput::CursorDefault,
+            DesktopEvent::CursorHidden => ServerInput::CursorHidden,
             DesktopEvent::Clipboard(text) => ServerInput::Clipboard(text),
             DesktopEvent::State(DesktopState::Disconnected) => {
                 let _ = server_in.send(ServerInput::Shutdown).await;
                 return;
             }
-            DesktopEvent::Error(message) => {
-                warn!(%message, "RDP target reported an error");
+            DesktopEvent::Error(error) => {
+                warn!(%error, "RDP target reported an error");
+                // A logon as an account the viewer may not use: the viewer is told it was
+                // refused, not left to take it for a dropped connection.
+                if matches!(*error, DesktopConnectionError::LogonAccountRefused { .. }) {
+                    let _ = server_in
+                        .send(ServerInput::Disconnect(Refusal::Denied))
+                        .await;
+                    return;
+                }
                 continue;
             }
             DesktopEvent::State(state @ (DesktopState::Connecting | DesktopState::Connected)) => {
@@ -83,13 +109,23 @@ async fn frame_bridge(
 }
 
 /// Connect to the target and start bridging its framebuffer, once auth is complete.
+/// `keyboard_layout` is the viewer's (a Windows KLID), or `0` for the target's default.
+/// `sign_in` is what the target is signed in to with, decided for the viewer's user by
+/// [`warpgate_core::rdp_account`]; a password it holds is consumed (and wiped) once the
+/// connection is configured.
 pub(super) async fn connect_backend(
     services: &Services,
     server_in_tx: &Sender<ServerInput>,
     admitted: AdmittedTarget<TargetRdpOptions>,
     screen: warpgate_desktop_ui::Screen,
+    keyboard_layout: u32,
+    sign_in: AuthorizedSignIn,
 ) -> Result<BackendBridge> {
-    info!(target=%admitted.target().name, "Authorized");
+    info!(
+        target = %admitted.target().name,
+        keyboard_layout = %format!("{keyboard_layout:#010x}"),
+        "Authorized"
+    );
 
     let recorder = warpgate_desktop_auth::start_recording(services, &admitted.id(), "rdp")
         .await
@@ -100,7 +136,13 @@ pub(super) async fn connect_backend(
         input_tx,
         abort_tx,
         logon_state,
-    } = crate::connect(admitted, (screen.width, screen.height))?;
+    } = crate::connect_with_keyboard_layout(
+        admitted,
+        (screen.width, screen.height),
+        services.secret_backends.clone(),
+        keyboard_layout,
+        sign_in,
+    )?;
     if let Some(recorder) = &recorder {
         recorder.track_logon_state(logon_state);
     }

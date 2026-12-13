@@ -1,18 +1,26 @@
 <script lang="ts">
-    import { Alert, Button, Form, FormGroup } from '@sveltestrap/sveltestrap'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
+    import Input from 'ui/Input.svelte'
+    import 'ui/layout.css'
     import {
         api,
+        KubernetesImpersonation,
         RdpTargetCompression,
         RdpTlsSecurity,
+        SshCryptoLevel,
         type TargetGroup,
         type TargetOptions,
         TlsMode,
     } from 'admin/lib/api'
-    import { adminPermissions } from 'admin/lib/store'
+    import PermissionGate from 'admin/lib/PermissionGate.svelte'
+    import { DEFAULT_PORTS } from 'admin/lib/targetAddress'
     import { stringifyError } from 'common/errors'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import { TargetKind } from 'gateway/lib/api'
     import { onMount } from 'svelte'
     import { replace } from 'svelte-spa-router'
+    import Select from 'ui/Select.svelte'
 
     interface Props {
         params: { kind: string }
@@ -23,7 +31,9 @@
     let error: string | null = $state(null)
     let name = $state('')
     let groups: TargetGroup[] = $state([])
-    let selectedGroupId: string | undefined = $state()
+    // ui/Select carries strings, so "no group" is '' here and is converted
+    // back to undefined at submit — the API distinguishes the two.
+    let selectedGroupId = $state('')
 
     async function create() {
         try {
@@ -31,9 +41,12 @@
                 Ssh: {
                     kind: TargetKind.Ssh,
                     host: '192.168.0.1',
-                    port: 22,
-                    username: 'root',
+                    port: DEFAULT_PORTS.Ssh,
+                    // Accounts are added on the target's page (Accounts), and
+                    // assigned to users in Access Control.
+                    username: '',
                     allowInsecureAlgos: false,
+                    cryptoLevel: SshCryptoLevel.Modern,
                     auth: {
                         kind: 'PublicKey' as const,
                     },
@@ -50,12 +63,12 @@
                 MySql: {
                     kind: TargetKind.MySql,
                     host: '192.168.0.1',
-                    port: 3306,
+                    port: DEFAULT_PORTS.MySql,
                     tls: {
-                        mode: TlsMode.Preferred,
+                        mode: TlsMode.Required,
                         verify: true,
                     },
-                    username: 'root',
+                    username: '',
                     auth: {
                         kind: 'Password' as const,
                         password: '',
@@ -64,12 +77,12 @@
                 Postgres: {
                     kind: TargetKind.Postgres,
                     host: '192.168.0.1',
-                    port: 5432,
+                    port: DEFAULT_PORTS.Postgres,
                     tls: {
-                        mode: TlsMode.Preferred,
+                        mode: TlsMode.Required,
                         verify: true,
                     },
-                    username: 'postgres',
+                    username: '',
                     protocolVersion: '3.2' as const,
                     auth: {
                         kind: 'Password' as const,
@@ -88,11 +101,12 @@
                         certificate: '',
                         privateKey: '',
                     },
+                    impersonation: KubernetesImpersonation.Off,
                 },
                 Vnc: {
                     kind: TargetKind.Vnc,
                     host: '192.168.0.1',
-                    port: 5900,
+                    port: DEFAULT_PORTS.Vnc,
                     auth: {
                         kind: 'None' as const,
                     },
@@ -100,8 +114,8 @@
                 Rdp: {
                     kind: TargetKind.Rdp,
                     host: '192.168.0.1',
-                    port: 3389,
-                    username: 'Administrator',
+                    port: DEFAULT_PORTS.Rdp,
+                    username: '',
                     auth: {
                         kind: 'Password' as const,
                         password: '',
@@ -119,7 +133,7 @@
                 targetDataRequest: {
                     name,
                     options,
-                    groupId: selectedGroupId,
+                    groupId: selectedGroupId || undefined,
                     requireApproval: false,
                     ticketRequestsDisabled: false,
                     ticketRequireApproval: false,
@@ -140,52 +154,66 @@
     })
 </script>
 
-<div class="container-max-md">
-    {#if !$adminPermissions.targetsCreate}
-        <Alert color="warning"
-            >You do not have permission to create targets.</Alert
+<PermissionGate
+    perm="targetsCreate"
+    message="You have no permission to manage targets."
+>
+    <div class="wg-page-narrow">
+        <div class="wg-page-head">
+            <h1>Add a target</h1>
+        </div>
+
+        {#if error}
+            <div class="notice">
+                <Callout tone="danger" title="Could not create the target">
+                    {error}
+                </Callout>
+            </div>
+        {/if}
+
+        <OnboardingHint>Your users will see this name</OnboardingHint>
+
+        <form
+            class="wg-field-stack"
+            onsubmit={e => {
+                e.preventDefault()
+                create()
+            }}
         >
-    {/if}
-    {#if error}
-        <Alert color="danger">{error}</Alert>
-    {/if}
-
-    <div class="page-summary-bar">
-        <h1>add a target</h1>
-    </div>
-
-    <div class="narrow-page">
-        <Form
-            on:submit={e => {
-            create()
-            e.preventDefault()
-        }}
-        >
-            <!-- Defualt button for key handling -->
-            <Button class="d-none" type="submit"></Button>
-
-            <FormGroup floating label="Name">
-                <!-- svelte-ignore a11y_autofocus -->
-                <input
-                    class="form-control"
-                    autofocus
-                    required
-                    bind:value={name}
-                >
-            </FormGroup>
+            <Input label="Name" required autofocus bind:value={name} />
 
             {#if groups.length > 0}
-                <FormGroup floating label="Group">
-                    <select class="form-control" bind:value={selectedGroupId}>
-                        <option value={undefined}>No group</option>
-                        {#each groups as group (group.id)}
-                            <option value={group.id}>{group.name}</option>
-                        {/each}
-                    </select>
-                </FormGroup>
+                <Select
+                    label="Group"
+                    bind:value={selectedGroupId}
+                    options={[
+                        { value: '', label: 'No group' },
+                        ...groups.map(g => ({ value: g.id, label: g.name })),
+                    ]}
+                />
             {/if}
 
-            <Button color="primary" type="submit">Create target</Button>
-        </Form>
+            <div class="actions">
+                <Button
+                    variant="primary"
+                    type="submit"
+                    disabled={!name.trim()}
+                    click={create}
+                >
+                    Create target
+                </Button>
+            </div>
+        </form>
     </div>
-</div>
+</PermissionGate>
+
+<style>
+    .notice {
+        margin-bottom: var(--wg-space-lg);
+    }
+
+    .actions {
+        display: flex;
+        justify-content: flex-end;
+    }
+</style>

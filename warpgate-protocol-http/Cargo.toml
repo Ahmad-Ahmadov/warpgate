@@ -1,6 +1,6 @@
 [package]
 name = "warpgate-protocol-http"
-version = "0.29.0"
+version = "0.32.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -12,6 +12,7 @@ cookie = { version = "0.18", default-features = false }
 data-encoding.workspace = true
 delegate.workspace = true
 futures.workspace = true
+hmac = { version = "0.13", default-features = false }
 html-escape.workspace = true
 http.workspace = true
 percent-encoding = { version = "2.1", default-features = false }
@@ -19,9 +20,11 @@ poem.workspace = true
 poem-openapi.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["json"] }
+russh.workspace = true
 sea-orm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -34,6 +37,7 @@ warpgate-admin = { path = "../warpgate-admin", default-features = false }
 warpgate-aws = { path = "../warpgate-aws", default-features = false }
 warpgate-ca = { path = "../warpgate-ca", default-features = false }
 warpgate-common = { path = "../warpgate-common", default-features = false }
+warpgate-common-cache = { path = "../warpgate-common-cache" }
 warpgate-common-http = { path = "../warpgate-common-http", default-features = false }
 warpgate-core = { path = "../warpgate-core", default-features = false }
 warpgate-db-entities = { path = "../warpgate-db-entities", default-features = false }
@@ -48,6 +52,7 @@ warpgate-web-ssh = { path = "../warpgate-web-ssh", default-features = false }
 poem = { workspace = true, features = ["test"] }
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+tokio = { workspace = true, features = ["test-util"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = [
     "sqlite",
 ] }

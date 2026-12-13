@@ -1,35 +1,35 @@
 <script lang="ts">
     import {
-        faGear,
         faMinus,
         faPlus,
         faTimes,
     } from '@fortawesome/free-solid-svg-icons'
-    import {
-        Button,
-        Dropdown,
-        DropdownItem,
-        DropdownMenu,
-        DropdownToggle,
-        Modal,
-        ModalBody,
-        ModalFooter,
-    } from '@sveltestrap/sveltestrap'
-    import ConnectingNotice from 'common/ConnectingNotice.svelte'
+    import { autosave } from 'common/autosave'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import { stringifyError } from 'common/errors'
-    import InfoBox from 'common/InfoBox.svelte'
     import { handleReauthError } from 'common/reauth'
+    import WebClientStatus from 'common/WebClientStatus.svelte'
     import { reloadServerInfo, serverInfo } from 'gateway/lib/store'
     import { onDestroy, onMount, tick } from 'svelte'
     import { SvelteMap } from 'svelte/reactivity'
     import Fa from 'svelte-fa'
     import { loadTheme } from 'theme'
-    import { api, ResponseError, type WebSshSessionInfo } from './lib/api'
+    import Button from 'ui/Button.svelte'
+    import Input from 'ui/Input.svelte'
+    import Menu from 'ui/Menu.svelte'
+    import Modal from 'ui/Modal.svelte'
+    import Select from 'ui/Select.svelte'
     import {
-        ConnectionState,
+        api,
+        ResponseError,
+        type TargetAccount,
+        type WebClientSessionInfo,
+    } from './lib/api'
+    import {
         ReconnectingWebSocket,
+        SocketState,
     } from './lib/ReconnectingWebSocket.svelte'
+    import type { SessionPhase } from './lib/webClientSession'
     import SshTerminalTab, { THEME } from './WebSshTab.svelte'
 
     // Match both routes (start & viewer)
@@ -47,7 +47,7 @@
         | { type: 'reject_host_key' }
 
     type ServerMessage =
-        | { type: 'connection_state'; state: ConnectionState }
+        | ({ type: 'state' } & SessionPhase)
         | { type: 'output'; channel_id: string; data: string }
         | { type: 'channel_opened'; channel_id: string }
         | { type: 'channel_closed'; channel_id: string }
@@ -72,7 +72,8 @@
     let channels = new SvelteMap<string, ChannelState>()
     let channelOrder: string[] = $state([])
     let activeChannelId: string | null = $state(null)
-    let connectionError: string | null = $state(null)
+    let phase = $state<SessionPhase | null>(null)
+    let notice: string | null = $state(null)
     let sessionNotFound = $state(false)
     let opening = $state(false)
     let pendingHostKey: Extract<
@@ -84,30 +85,32 @@
     // svelte-ignore state_referenced_locally
     let sessionId = $state(params.sessionId)
 
-    let sessionInfo = $state<WebSshSessionInfo | null>(null)
+    let sessionInfo = $state<WebClientSessionInfo | null>(null)
 
     const FONT_SIZE_MIN = 8
     const FONT_SIZE_MAX = 32
     const FONT_SIZE_STEP = 1
-    let fontSize = $state(
-        parseInt(localStorage.warpgateWebSSHFontSize ?? '14', 10),
-    )
+    let fontSize = autosave('web-ssh:font-size', 14)[0]
 
-    $effect(() => {
-        localStorage.warpgateWebSSHFontSize = String(fontSize)
-    })
+    // Optional user-chosen font (e.g. a locally installed Nerd Font), tried
+    // before the bundled fallback. Stored per browser, like the font size.
+    let fontFamily = autosave('web-ssh:font-family', '')[0]
+    let fontFamilyDraft = $state('')
+    let showFontSettings = $state(false)
 
     function zoomIn() {
-        fontSize = Math.min(FONT_SIZE_MAX, fontSize + FONT_SIZE_STEP)
+        fontSize.set(Math.min(FONT_SIZE_MAX, $fontSize + FONT_SIZE_STEP))
     }
     function zoomOut() {
-        fontSize = Math.max(FONT_SIZE_MIN, fontSize - FONT_SIZE_STEP)
+        fontSize.set(Math.max(FONT_SIZE_MIN, $fontSize - FONT_SIZE_STEP))
     }
 
-    let menuOpen = $state(false)
     let showInstructions = $state(false)
 
     let ws = $state<ReconnectingWebSocket | undefined>()
+    const connected = $derived(
+        phase?.phase === 'connected' && ws?.state === SocketState.Connected,
+    )
 
     function startStream() {
         if (!sessionId) {
@@ -115,11 +118,7 @@
         }
         ws = new ReconnectingWebSocket({
             url: `wss://${location.host}/@warpgate/api/web-ssh/sessions/${sessionId}/stream`,
-            onOpen: () => {
-                if (channelOrder.length === 0) {
-                    requestNewChannel()
-                }
-            },
+            onOpen: () => null,
             onMessage: data =>
                 onMessage(JSON.parse(data as string) as ServerMessage),
         })
@@ -154,9 +153,22 @@
             return
         }
         switch (msg.type) {
-            case 'connection_state':
-                ws.state = msg.state
+            case 'state': {
+                // the server replays the phase on every attach, so act on transitions only
+                const wasConnected = phase?.phase === 'connected'
+                phase = msg
+                if (
+                    msg.phase === 'connected' &&
+                    !wasConnected &&
+                    channelOrder.length === 0
+                ) {
+                    requestNewChannel()
+                }
+                if (msg.phase === 'closed') {
+                    ws.close()
+                }
                 break
+            }
             case 'channel_opened':
                 openChannel(msg.channel_id)
                 break
@@ -186,8 +198,7 @@
                 break
             }
             case 'error':
-                ws.state = ConnectionState.Error
-                connectionError = msg.message
+                notice = msg.message
                 break
             case 'host_key_unknown':
                 pendingHostKey = msg
@@ -246,42 +257,104 @@
         window.close()
     }
 
-    async function startSession(targetId: string): Promise<void> {
+    async function startSession(
+        targetId: string,
+        accountId?: string,
+    ): Promise<void> {
         const { sessionId: id } = await api.createWebSshSession({
-            createWebSshSessionBody: { targetId },
+            createWebSshSessionBody: { targetId, accountId },
         })
         sessionId = id
         history.replaceState(history.state, '', `#/web-ssh/${id}`)
     }
 
-    onMount(async () => {
-        reloadServerInfo()
+    // Several accounts authorized for the user on the target (Access Control):
+    // they choose one, among their own only (the server checks the choice again,
+    // and refuses to pick one for them).
+    let accountChoice = $state<{
+        targetId: string
+        accounts: TargetAccount[]
+    } | null>(null)
+    let chosenAccount = $state('')
 
+    /** Whether the user has several accounts here, so is asked to choose. */
+    async function asksForAccount(targetId: string): Promise<boolean> {
+        let accounts: TargetAccount[]
         try {
-            if (!sessionId && params.targetId) {
-                opening = true
-                try {
-                    await startSession(params.targetId)
-                } finally {
-                    opening = false
-                }
-            }
+            accounts = await api.getTargetAccounts({ targetId })
+        } catch {
+            // Starting the session reports any problem.
+            return false
+        }
+        if (accounts.length < 2) {
+            return false
+        }
+        chosenAccount = accounts[0]?.id ?? ''
+        accountChoice = { targetId, accounts }
+        return true
+    }
+
+    async function reportError(e: unknown): Promise<void> {
+        if (await handleReauthError(e)) {
+            return
+        }
+        notice = await stringifyError(e)
+        if (e instanceof ResponseError && e.response.status === 404) {
+            sessionNotFound = true
+        }
+    }
+
+    /** Join the session that was started, and stream it. */
+    async function attach(): Promise<void> {
+        try {
             if (!sessionId) {
                 sessionNotFound = true
                 return
             }
             sessionInfo = await api.getWebSshSession({ sessionId })
         } catch (e) {
-            if (await handleReauthError(e)) {
-                return
-            }
-            connectionError = await stringifyError(e)
-            if (e instanceof ResponseError && e.response.status === 404) {
-                sessionNotFound = true
-            }
+            await reportError(e)
             return
         }
         startStream()
+    }
+
+    async function openSession(
+        targetId: string,
+        accountId?: string,
+    ): Promise<void> {
+        opening = true
+        try {
+            await startSession(targetId, accountId)
+        } catch (e) {
+            opening = false
+            await reportError(e)
+            return
+        }
+        opening = false
+        await attach()
+    }
+
+    async function connectChosen(): Promise<void> {
+        if (!accountChoice) {
+            return
+        }
+        const { targetId } = accountChoice
+        accountChoice = null
+        await openSession(targetId, chosenAccount || undefined)
+    }
+
+    onMount(async () => {
+        reloadServerInfo()
+
+        if (!sessionId && params.targetId) {
+            if (await asksForAccount(params.targetId)) {
+                return
+            }
+            await openSession(params.targetId)
+            return
+        }
+        await attach()
     })
 
     const originalTitle = document.title
@@ -316,10 +389,17 @@
                 <SshTerminalTab
                     bind:this={tabs[id]}
                     active={id === activeChannelId}
-                    {fontSize}
-                    readOnly={ws?.state !== ConnectionState.Connected}
-                    onInput={data => send({ type: 'input', channel_id: id, data: bytesToBase64(data) })}
-                    onResize={(cols, rows) => send({ type: 'resize', channel_id: id, cols, rows })}
+                    fontSize={$fontSize}
+                    fontFamily={$fontFamily}
+                    readOnly={!connected}
+                    onInput={data =>
+                        send({
+                            type: 'input',
+                            channel_id: id,
+                            data: bytesToBase64(data),
+                        })}
+                    onResize={(cols, rows) =>
+                        send({ type: 'resize', channel_id: id, cols, rows })}
                     onTitleChange={title => {
                         channels.set(id, {
                             ...channel,
@@ -331,179 +411,248 @@
         {/each}
     </div>
 
-    {#if opening}
-        <ConnectingNotice />
-    {/if}
-
-    {#if connectionError}
-        <div class="mx-3 mt-3">
-            <InfoBox variant="warning">
-                {#if sessionNotFound}
-                    Session not found. It may have expired or been closed.
-                {:else}
-                    {connectionError}
-                {/if}
-            </InfoBox>
-        </div>
-    {:else}
-        <div class="toolbar d-flex align-items-center gap-2 p-2">
-            <div class="tab-bar d-flex align-items-stretch gap-2 flex-grow-1">
-                {#each channelOrder as id (id)}
-                    {@const ch = channels.get(id)}
-                    {#if ch}
-                        <!-- biome-ignore lint/a11y/useSemanticElements: nested -->
-                        <div
-                            class="tab btn btn-secondary d-flex align-items-center"
-                            class:active={id === activeChannelId}
-                            tabindex="0"
-                            role="button"
-                            onclick={() => switchToChannel(id)}
-                            onkeydown={e => e.key === 'Enter' && switchToChannel(id)}
-                        >
-                            <span class="label"
-                                >{ch.terminalTitle ?? ch.label}</span
-                            >
-                            <button
-                                type="button"
-                                class="btn btn-link btn-sm close-button"
-                                onclick={e => { e.stopPropagation(); closeTab(id) }}
-                            >
-                                <Fa icon={faTimes} />
-                            </button>
-                        </div>
-                    {/if}
-                {/each}
-
-                {#if ws?.state === ConnectionState.Connected}
-                    <button
-                        type="button"
-                        class="btn btn-secondary px-3"
-                        onclick={requestNewChannel}
-                    >
-                        <Fa icon={faPlus} />
-                    </button>
-                {/if}
-            </div>
-
-            {#if !sessionNotFound}
-                <span class="text-muted small me-3">
-                    {ws?.state ?? ConnectionState.Connecting}
-                    {#if ws?.state === ConnectionState.Connecting && ws.attempt > 0}
-                        &nbsp;(attempt {ws.attempt})
-                    {/if}
-                </span>
-            {/if}
-
-            {#if ws?.state === ConnectionState.Connected}
-                <Button color="danger" onclick={disconnect}>Disconnect</Button>
-            {/if}
-
-            <Dropdown bind:isOpen={menuOpen}>
-                <DropdownToggle color="secondary" caret={false}>
-                    <Fa icon={faGear} />
-                </DropdownToggle>
-                <DropdownMenu end>
+    <div class="toolbar d-flex align-items-center gap-2 p-2">
+        <div class="tab-bar d-flex align-items-stretch gap-2 flex-grow-1">
+            {#each channelOrder as id (id)}
+                {@const ch = channels.get(id)}
+                {#if ch}
+                    <!-- biome-ignore lint/a11y/useSemanticElements: nested -->
                     <div
-                        class="dropdown-item disabled font-size-row d-flex align-items-center gap-2"
+                        class="tab btn btn-secondary d-flex align-items-center"
+                        class:active={id === activeChannelId}
+                        tabindex="0"
+                        role="button"
+                        onclick={() => switchToChannel(id)}
+                        onkeydown={e =>
+                            e.key === 'Enter' && switchToChannel(id)}
                     >
+                        <span class="label"
+                            >{ch.terminalTitle ?? ch.label}</span
+                        >
                         <button
                             type="button"
-                            class="btn btn-sm btn-secondary"
-                            disabled={fontSize <= FONT_SIZE_MIN}
-                            onclick={() => { zoomOut(); menuOpen = true }}
-                            aria-label="Zoom out"
+                            class="btn btn-link btn-sm close-button"
+                            onclick={e => {
+                                e.stopPropagation()
+                                closeTab(id)
+                            }}
                         >
-                            <Fa icon={faMinus} />
-                        </button>
-                        <span class="text-nowrap ms-auto me-auto">
-                            {fontSize}px
-                        </span>
-                        <button
-                            type="button"
-                            class="btn btn-sm btn-secondary"
-                            disabled={fontSize >= FONT_SIZE_MAX}
-                            onclick={() => { zoomIn(); menuOpen = true }}
-                            aria-label="Zoom in"
-                        >
-                            <Fa icon={faPlus} />
+                            <Fa icon={faTimes} />
                         </button>
                     </div>
-                    {#if sessionInfo}
-                        <DropdownItem divider />
-                        <DropdownItem
-                            onclick={() => { showInstructions = true; menuOpen = false }}
-                        >
-                            Connect from your machine
-                        </DropdownItem>
-                    {/if}
-                </DropdownMenu>
-            </Dropdown>
+                {/if}
+            {/each}
+
+            {#if connected}
+                <button
+                    type="button"
+                    class="btn btn-secondary px-3"
+                    onclick={requestNewChannel}
+                >
+                    <Fa icon={faPlus} />
+                </button>
+            {/if}
         </div>
-    {/if}
+
+        {#if !opening}
+            <div class="me-3">
+                <WebClientStatus
+                    {phase}
+                    socket={ws}
+                    {sessionNotFound}
+                    {notice}
+                />
+            </div>
+        {/if}
+
+        {#if phase?.phase !== 'closed' && !sessionNotFound}
+            <Button variant="destructive" onclick={disconnect}>
+                Disconnect
+            </Button>
+        {/if}
+
+        <!--
+          The zoom stepper used to live inside the dropdown as a "disabled
+          dropdown item", which announced as an inert menu item containing
+          two buttons. It is a toolbar control, so it sits in the toolbar.
+        -->
+        <fieldset class="zoom">
+            <legend class="sr-only">Terminal font size</legend>
+            <Button
+                variant="ghost"
+                size="compact"
+                label="Zoom out"
+                disabled={$fontSize <= FONT_SIZE_MIN}
+                onclick={zoomOut}
+            >
+                <Fa icon={faMinus} />
+            </Button>
+            <span class="zoom-value">{$fontSize}px</span>
+            <Button
+                variant="ghost"
+                size="compact"
+                label="Zoom in"
+                disabled={$fontSize >= FONT_SIZE_MAX}
+                onclick={zoomIn}
+            >
+                <Fa icon={faPlus} />
+            </Button>
+        </fieldset>
+
+        {#if sessionInfo}
+            <Menu
+                label="Session options"
+                align="end"
+                groups={[
+                    {
+                        items: [
+                            {
+                                id: 'font',
+                                label: 'Terminal font',
+                                hint: $fontFamily || undefined,
+                                onselect: () => {
+                                    fontFamilyDraft = $fontFamily
+                                    showFontSettings = true
+                                },
+                            },
+                            {
+                                id: 'instructions',
+                                label: 'Connect from your machine',
+                                onselect: () => {
+                                    showInstructions = true
+                                },
+                            },
+                        ],
+                    },
+                ]}
+            />
+        {/if}
+    </div>
 </div>
+
+<Modal
+    open={showFontSettings}
+    title="Terminal font"
+    size="sm"
+    onclose={() => (showFontSettings = false)}
+>
+    <form
+        id="wg-web-ssh-font"
+        onsubmit={e => {
+            e.preventDefault()
+            fontFamily.set(fontFamilyDraft.trim())
+            showFontSettings = false
+        }}
+    >
+        <Input
+            label="Font name"
+            placeholder="e.g. JetBrainsMono Nerd Font Mono"
+            autocomplete="off"
+            hint="Name of a monospace font installed on this computer. Leave empty to use the default font. Saved in this browser only."
+            bind:value={fontFamilyDraft}
+        />
+    </form>
+
+    {#snippet footer()}
+        <Button onclick={() => (showFontSettings = false)}>Cancel</Button>
+        <Button variant="primary" type="submit" form="wg-web-ssh-font">
+            Save
+        </Button>
+    {/snippet}
+</Modal>
 
 {#if sessionInfo}
     <Modal
-        isOpen={showInstructions}
-        toggle={() => showInstructions = false}
+        open={showInstructions}
+        title="Connect to {sessionInfo.targetName}"
         size="lg"
+        onclose={() => (showInstructions = false)}
     >
-        <ModalBody>
-            <ConnectionInstructions
-                targetName={sessionInfo.targetName}
-                targetKind={sessionInfo.targetKind}
-                username={$serverInfo?.username}
-            />
-        </ModalBody>
-        <ModalFooter>
-            <Button
-                color="secondary"
-                class="modal-button"
-                onclick={() => showInstructions = false}
-            >
-                Close
-            </Button>
-        </ModalFooter>
+        <ConnectionInstructions
+            targetName={sessionInfo.targetName}
+            targetKind={sessionInfo.targetKind}
+            username={$serverInfo?.username}
+        />
+
+        {#snippet footer()}
+            <Button onclick={() => (showInstructions = false)}>Close</Button>
+        {/snippet}
+    </Modal>
+{/if}
+
+{#if accountChoice}
+    <Modal open title="Choose the account" size="sm" dismissable={false}>
+        <p class="account-choice-lede">
+            Several accounts on this target are assigned to you. Choose the one
+            to sign in as.
+        </p>
+        <Select
+            label="Account"
+            options={accountChoice.accounts.map(a => ({
+                value: a.id,
+                label: a.account,
+            }))}
+            bind:value={chosenAccount}
+        />
+        {#snippet footer()}
+            <Button variant="ghost" onclick={disconnect}>Cancel</Button>
+            <Button variant="primary" onclick={connectChosen}>Connect</Button>
+        {/snippet}
     </Modal>
 {/if}
 
 {#if pendingHostKey}
-    <Modal isOpen={true} backdrop="static" keyboard={false}>
-        <ModalBody>
-            <div class="mb-3">
-                There is currently no trusted {pendingHostKey.key_type} key for
-                the SSH server at {pendingHostKey.host}:{pendingHostKey.port}.
-                Trust this key?
-            </div>
-            <code>{pendingHostKey.key_type} {pendingHostKey.key_base64}</code>
-        </ModalBody>
-        <ModalFooter>
+    <Modal
+        open={true}
+        title="Trust this host key?"
+        size="md"
+        dismissable={false}
+    >
+        <p class="hostkey-lead">
+            There is no trusted {pendingHostKey.key_type} key for the SSH server
+            at {pendingHostKey.host}:{pendingHostKey.port}.
+        </p>
+        <p class="hostkey-lead">
+            Either this is the first time you have connected to it, or something
+            is intercepting the connection. Confirm the fingerprint below with
+            the host's administrator over a channel that does not go through
+            Warpgate before accepting it.
+        </p>
+        <code class="hostkey">
+            {pendingHostKey.key_type} {pendingHostKey.key_base64}
+        </code>
+
+        {#snippet footer()}
             <Button
-                color="danger"
-                class="modal-button"
+                variant="destructive"
                 onclick={() => {
-                send({ type: 'reject_host_key' })
-                pendingHostKey = null
-                disconnect()
-            }}
+                    send({ type: 'reject_host_key' })
+                    pendingHostKey = null
+                    disconnect()
+                }}
             >
                 Reject and disconnect
             </Button>
             <Button
-                color="primary"
-                class="modal-button"
+                variant="primary"
                 onclick={() => {
-                send({ type: 'accept_host_key' })
-                pendingHostKey = null
-            }}
+                    send({ type: 'accept_host_key' })
+                    pendingHostKey = null
+                }}
             >
                 Accept and connect
             </Button>
-        </ModalFooter>
+        {/snippet}
     </Modal>
 {/if}
 
 <style lang="scss">
+    .account-choice-lede {
+        margin: 0 0 var(--wg-space-md);
+        color: var(--wg-text-muted);
+        font: var(--wg-text-body-md);
+    }
+
     :global(body) {
         margin: 0;
         overflow: hidden;
@@ -540,14 +689,55 @@
         }
     }
 
-    .font-size-row {
-        padding: 0.25rem 1rem;
-        min-width: 220px;
-        pointer-events: none;
+    // The stepper left the dropdown, so the pointer-events dance that let
+    // buttons work inside a "disabled" dropdown item went with it.
+    .zoom {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        display: flex;
+        align-items: center;
+        gap: var(--wg-space-xs);
+    }
 
-        button {
-            pointer-events: initial;
-        }
+    .hostkey-lead {
+        margin: 0 0 var(--wg-space-sm);
+        font: var(--wg-text-body-md);
+    }
+
+    .hostkey {
+        display: block;
+        margin-top: var(--wg-space-md);
+        padding: var(--wg-space-sm);
+        background: var(--wg-surface-sunken);
+        border: var(--wg-border-width) solid var(--wg-border);
+        border-radius: var(--wg-radius-sm);
+        color: var(--wg-text);
+        font: var(--wg-text-code-sm);
+        // One unbroken base64 run. Without this it overflows the dialog and
+        // the user cannot read the fingerprint they are being asked to check.
+        overflow-wrap: anywhere;
+    }
+
+    .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+        border: 0;
+    }
+
+    .zoom-value {
+        min-width: 3.5rem;
+        text-align: center;
+        color: var(--wg-text-muted);
+        font: var(--wg-text-label-sm);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
     }
 
 </style>

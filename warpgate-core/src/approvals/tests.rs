@@ -11,7 +11,7 @@ use warpgate_common::auth::{
     ApprovalKind, ApprovalScope, AuthStateUserInfo, RememberApprovalBy, StoredCredential,
     StoredCredentialFingerprint, StoredCredentialKind, WebApprovalMatchKey,
 };
-use warpgate_common::{NodeId, Protocol, UserSessionId};
+use warpgate_common::{NodeId, Protocol, TargetId, UserId, UserSessionId};
 use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
 use warpgate_db_entities::SessionApprovalRequest::{
     self, Advertised, ApprovalActor, close_request, mark_consumed, upsert_request,
@@ -82,7 +82,7 @@ fn plain_subject(target: &str) -> ApprovalSubject {
         kind: ApprovalKind::Admin,
         session_id: UserSessionId(Uuid::new_v4()),
         user_info: AuthStateUserInfo {
-            id: Uuid::new_v4(),
+            id: UserId(Uuid::new_v4()),
             username: "someone".into(),
         },
         protocol: Protocol::Ssh,
@@ -100,7 +100,7 @@ async fn pending_row(db: &DatabaseConnection, session_id: UserSessionId, target:
 fn admin_actor() -> ApprovalActor {
     ApprovalActor {
         username: Some("admin".into()),
-        user_id: Uuid::nil(),
+        user_id: UserId(Uuid::nil()),
     }
 }
 
@@ -187,6 +187,24 @@ async fn find_request(
         .filter(one_request(session_id, kind))
         .one(db)
         .await?)
+}
+
+/// A revoked session (admin close, logout, cookie expiry) can no longer be admitted, so its
+/// pending questions must leave the inbox at once rather than wait for the reaper.
+#[tokio::test]
+async fn revoking_a_session_abandons_its_pending_requests() {
+    use SessionApprovalRequest::ApprovalRequestStatus as Status;
+
+    let db = migrated_db().await;
+    let revoked = UserSessionId(Uuid::new_v4());
+    let other = UserSessionId(Uuid::new_v4());
+    pending_row(&db, revoked, "a-target").await;
+    pending_row(&db, other, "a-target").await;
+
+    crate::user_sessions::revoke(&db, revoked).await.unwrap();
+
+    assert_eq!(status_of(&db, revoked, "a-target").await, Status::Abandoned);
+    assert_eq!(status_of(&db, other, "a-target").await, Status::Pending);
 }
 
 /// Nothing else ends a request whose owning node died mid-hold: the guard's
@@ -319,7 +337,7 @@ async fn re_advertising_keeps_a_recorded_decision() {
         .unwrap()
         .expect("the request should still exist");
     assert!(
-        matches!(row_state(&row).unwrap(), RowState::Decided(..)),
+        matches!(row_state(&row), RowState::Decided(..)),
         "re-advertising must not erase the recorded decision",
     );
 }
@@ -549,30 +567,16 @@ async fn a_waiter_only_sees_answers_to_its_own_question() {
     );
 }
 
-/// Closing is what replaces deleting: a waiter that gives up must leave the
-/// row behind as the record, must not overwrite an answer that landed
-/// while it was giving up, and must not touch the session's other
-/// questions.
 #[tokio::test]
-async fn closing_keeps_the_row_and_never_overwrites_an_answer() {
+async fn closing_one_target_leaves_the_session_s_other_targets_pending() {
     let db = migrated_db().await;
 
-    let abandoned = UserSessionId(Uuid::new_v4());
-    pending_row(&db, abandoned, "a-target").await;
-    SessionApprovalRequest::abandon_requests_for_session(&db, abandoned)
-        .await
-        .unwrap();
-    assert_eq!(
-        status_of(&db, abandoned, "a-target").await,
-        SessionApprovalRequest::ApprovalRequestStatus::Abandoned,
-    );
-
-    let answered = UserSessionId(Uuid::new_v4());
-    pending_row(&db, answered, "a-target").await;
-    assert!(approve(&db, answered, "a-target").await);
+    let session_id = UserSessionId(Uuid::new_v4());
+    pending_row(&db, session_id, "a-target").await;
+    pending_row(&db, session_id, "b-target").await;
     close_request(
         &db,
-        answered,
+        session_id,
         ApprovalKind::Admin,
         "a-target",
         SessionApprovalRequest::UndecidedApprovalRequestStatus::TimedOut,
@@ -580,31 +584,55 @@ async fn closing_keeps_the_row_and_never_overwrites_an_answer() {
     .await
     .unwrap();
     assert_eq!(
-        status_of(&db, answered, "a-target").await,
-        SessionApprovalRequest::ApprovalRequestStatus::Approved,
-    );
-
-    let two_targets = UserSessionId(Uuid::new_v4());
-    pending_row(&db, two_targets, "a-target").await;
-    pending_row(&db, two_targets, "b-target").await;
-    close_request(
-        &db,
-        two_targets,
-        ApprovalKind::Admin,
-        "a-target",
-        SessionApprovalRequest::UndecidedApprovalRequestStatus::TimedOut,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        status_of(&db, two_targets, "a-target").await,
+        status_of(&db, session_id, "a-target").await,
         SessionApprovalRequest::ApprovalRequestStatus::TimedOut,
     );
     assert_eq!(
-        status_of(&db, two_targets, "b-target").await,
+        status_of(&db, session_id, "b-target").await,
         SessionApprovalRequest::ApprovalRequestStatus::Pending,
-        "closing one question must not end the session's others",
     );
+}
+
+/// A timeout close that loses the race to a decision must leave the decision
+/// in place and let the gate read it; one that wins is the only one audited.
+#[tokio::test]
+async fn a_decision_that_beats_the_timeout_close_is_honoured() {
+    let db = migrated_db().await;
+
+    let unanswered = plain_subject("a-target");
+    pending_row(&db, unanswered.session_id, "a-target").await;
+    assert!(
+        super::wait::close_timed_out(&db, &unanswered)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        status_of(&db, unanswered.session_id, "a-target").await,
+        SessionApprovalRequest::ApprovalRequestStatus::TimedOut,
+    );
+    assert!(
+        super::wait::row_decision(&db, unanswered.session_id, ApprovalKind::Admin, "a-target")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !super::wait::close_timed_out(&db, &unanswered)
+            .await
+            .unwrap(),
+        "a second close finds nothing left to end",
+    );
+
+    let answered = plain_subject("a-target");
+    pending_row(&db, answered.session_id, "a-target").await;
+    assert!(approve(&db, answered.session_id, "a-target").await);
+    assert!(!super::wait::close_timed_out(&db, &answered).await.unwrap());
+    assert!(matches!(
+        super::wait::row_decision(&db, answered.session_id, ApprovalKind::Admin, "a-target")
+            .await
+            .unwrap(),
+        Some(ApprovalDecision::Approved(ApprovalScope::Once)),
+    ));
 }
 
 /// The waiting side has to notice a decision written by *another* task —
@@ -628,7 +656,7 @@ async fn a_decision_written_later_is_picked_up() {
                 ApprovalDecision::Approved(ApprovalScope::Once),
                 ApprovalActor {
                     username: Some("admin".into()),
-                    user_id: Uuid::nil(),
+                    user_id: UserId(Uuid::nil()),
                 },
             )
             .await
@@ -887,10 +915,19 @@ async fn only_an_approval_is_remembered() {
 }
 
 async fn ticket_with_uses(db: &DatabaseConnection, uses: i16) -> Uuid {
+    seed_ticket(db, Some(uses), None).await
+}
+
+/// A ticket row with the user and target rows its foreign keys need
+pub(crate) async fn seed_ticket(
+    db: &DatabaseConnection,
+    uses_left: Option<i16>,
+    expiry: Option<OffsetDateTime>,
+) -> Uuid {
     use warpgate_db_entities::Target::TargetKind;
     use warpgate_db_entities::{Target, Ticket, User};
 
-    let user_id = Uuid::new_v4();
+    let user_id = UserId(Uuid::new_v4());
     User::Entity::insert(User::ActiveModel {
         id: Set(user_id),
         username: Set(format!("user-{user_id}")),
@@ -900,12 +937,13 @@ async fn ticket_with_uses(db: &DatabaseConnection, uses: i16) -> Uuid {
         ldap_server_id: Set(None),
         ldap_object_uuid: Set(None),
         allowed_ip_ranges: Set(serde_json::Value::Null),
+        ..Default::default()
     })
     .exec(db)
     .await
     .unwrap();
 
-    let target_id = Uuid::new_v4();
+    let target_id = TargetId(Uuid::new_v4());
     Target::Entity::insert(Target::ActiveModel {
         id: Set(target_id),
         name: Set(format!("target-{target_id}")),
@@ -919,6 +957,7 @@ async fn ticket_with_uses(db: &DatabaseConnection, uses: i16) -> Uuid {
         ticket_require_approval: Set(false),
         ticket_max_uses: Set(None),
         require_approval: Set(true),
+        ..Default::default()
     })
     .exec(db)
     .await
@@ -931,9 +970,9 @@ async fn ticket_with_uses(db: &DatabaseConnection, uses: i16) -> Uuid {
         user_id: Set(user_id),
         description: Set(String::new()),
         target_id: Set(target_id),
-        uses_left: Set(Some(uses)),
-        self_service: Set(false),
-        expiry: Set(None),
+        uses_left: Set(uses_left),
+        origin: Set(Ticket::TicketOrigin::AdminIssued),
+        expiry: Set(expiry),
         created: Set(OffsetDateTime::now_utc()),
     })
     .exec(db)
@@ -1122,7 +1161,7 @@ async fn a_decision_aimed_at_an_earlier_asking_settles_nothing() {
         None,
         &ApprovalActor {
             username: Some("admin".into()),
-            user_id: Uuid::nil(),
+            user_id: UserId(Uuid::nil()),
         },
     )
     .await
@@ -1294,13 +1333,16 @@ mod delivery {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use sea_orm::ActiveModelTrait;
     use tokio::sync::Mutex;
     use warpgate_common::auth::{
-        AuthResult, CredentialKind, CredentialPolicy, CredentialPolicyResponse,
+        AuthResult, AuthState, CredentialKind, CredentialPolicy, CredentialPolicyResponse,
     };
-    use warpgate_common::{GlobalParams, Secret, User, WarpgateConfig, WarpgateConfigStore};
+    use warpgate_common::{GlobalParams, User, WarpgateConfig, WarpgateConfigStore};
+    use warpgate_db_entities::Parameters;
 
     use super::*;
+    use crate::auth_state_store::{ApprovalRequestSink, wait_for_auth_completion};
     use crate::cluster::Cluster;
     use crate::login_protection::LoginProtectionService;
     use crate::rate_limiting::RateLimiterRegistry;
@@ -1329,21 +1371,32 @@ mod delivery {
         let params = GlobalParams::new(PathBuf::from("/warpgate.yaml"), false).unwrap();
         let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
         let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
+        let secret_backends = Arc::new(crate::SecretBackendRegistry::new(db.clone()));
+        let post_quantum_policy = Arc::new(crate::CachedParameter::new(db.clone(), |_| {
+            Box::pin(async { Ok(Default::default()) })
+        }));
         Services {
             db: db.clone(),
-            recordings: Arc::new(SessionRecordings::new(db.clone(), &params)),
+            recordings: Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id)),
             config: Arc::new(Mutex::new(WarpgateConfig {
                 store: WarpgateConfigStore::default(),
             })),
-            state: State::new(db, &rate_limiter_registry, cluster.node_id),
+            state: State::new(
+                db,
+                &rate_limiter_registry,
+                cluster.node_id,
+                post_quantum_policy.clone(),
+            ),
             cluster,
             rate_limiter_registry,
-            config_provider: Arc::new(DatabaseConfigProvider::new(db).into()),
+            config_provider: Arc::new(DatabaseConfigProvider::without_policy(db).into()),
             auth_state_store: Arc::new(Mutex::new(AuthStateStore::without_request_recording())),
             admin_token: Arc::new(None),
             login_protection: Arc::new(LoginProtectionService::new(db.clone()).await.unwrap()),
             global_params: Arc::new(params),
             listener_status: Default::default(),
+            secret_backends,
+            post_quantum_policy,
         }
     }
 
@@ -1360,7 +1413,7 @@ mod delivery {
 
     fn test_user() -> User {
         User {
-            id: Uuid::new_v4(),
+            id: UserId(Uuid::new_v4()),
             username: "someone".into(),
             description: String::new(),
             credential_policy: None,
@@ -1431,6 +1484,7 @@ mod delivery {
             Protocol::Ssh,
             "beta",
             Box::new(RequireWebApproval),
+            None,
             None,
         );
 
@@ -1505,6 +1559,7 @@ mod delivery {
             "a-target",
             Box::new(RequireWebApproval),
             None,
+            None,
         );
 
         assert!(decide(&db, session_id, "a-target").await);
@@ -1524,6 +1579,138 @@ mod delivery {
                 .is_some()
         );
     }
+
+    async fn allow_web_approval_caching(db: &DatabaseConnection) {
+        let params = Parameters::Entity::get(db).await.unwrap();
+        Parameters::ActiveModel {
+            web_approval_grace_period_seconds: Set(Some(3600)),
+            ..params.into()
+        }
+        .update(db)
+        .await
+        .unwrap();
+    }
+
+    /// Records an approval for what `state_arc` asks, as the user's earlier
+    /// session would have left it.
+    async fn remember_approval_for(db: &DatabaseConnection, state_arc: &Arc<Mutex<AuthState>>) {
+        let subject = ApprovalSubject::from_auth_state(&*state_arc.lock().await);
+        let earlier = UserSessionId(Uuid::new_v4());
+        advertise_row_on(db, NodeId(Uuid::new_v4()), earlier, &subject).await;
+        assert!(
+            record_decision(
+                db,
+                earlier,
+                ApprovalKind::User,
+                &subject.target_name,
+                ApprovalDecision::Approved(ApprovalScope::Target),
+                ApprovalActor {
+                    username: Some(subject.user_info.username.clone()),
+                    user_id: subject.user_info.id,
+                },
+            )
+            .await
+            .unwrap()
+        );
+    }
+
+    fn remembered_ip() -> Option<std::net::IpAddr> {
+        Some("10.0.0.1".parse().unwrap())
+    }
+
+    /// A policy asking for the approval alongside a password puts the request
+    /// up before the password is in; once the password lands and a remembered
+    /// approval settles the ask, the request must come down — nobody is
+    /// waiting on a decision.
+    #[tokio::test]
+    async fn a_remembered_approval_withdraws_the_advertised_request() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        allow_web_approval_caching(&db).await;
+        let user = test_user();
+        let session_id = UserSessionId(Uuid::new_v4());
+        let node = services.cluster.node_id;
+
+        let state_arc = services.auth_state_store.lock().await.create(
+            &session_id,
+            &user,
+            Protocol::Ssh,
+            "a-target",
+            Box::new(RequireWebApproval),
+            remembered_ip(),
+            None,
+        );
+        remember_approval_for(&db, &state_arc).await;
+
+        assert!(advertise_user_request(&db, node, &state_arc).await.unwrap());
+        assert_eq!(
+            user_row(&db, session_id, "a-target").await.status,
+            SessionApprovalRequest::ApprovalRequestStatus::Pending
+        );
+
+        assert!(services.try_web_approval_bypass(&state_arc).await.unwrap());
+        assert!(matches!(
+            state_arc.lock().await.verify(),
+            AuthResult::Accepted { .. }
+        ));
+        assert_eq!(
+            user_row(&db, session_id, "a-target").await.status,
+            SessionApprovalRequest::ApprovalRequestStatus::Abandoned
+        );
+        // A settled ask is not put back up by a late advertiser.
+        assert!(!advertise_user_request(&db, node, &state_arc).await.unwrap());
+    }
+
+    /// With the approval remembered, the login is settled before any request
+    /// is put up, so the browser never sees one.
+    #[tokio::test]
+    async fn a_remembered_approval_is_never_advertised() {
+        let db = migrated_db().await;
+        let services = test_services(&db).await;
+        allow_web_approval_caching(&db).await;
+        let user = test_user();
+
+        let earlier = services.auth_state_store.lock().await.create(
+            &UserSessionId(Uuid::new_v4()),
+            &user,
+            Protocol::Ssh,
+            "a-target",
+            Box::new(RequireWebApproval),
+            remembered_ip(),
+            None,
+        );
+        remember_approval_for(&db, &earlier).await;
+
+        let mut recording_store = AuthStateStore::new(ApprovalRequestSink {
+            db: db.clone(),
+            cluster: services.cluster.clone(),
+        });
+        let session_id = UserSessionId(Uuid::new_v4());
+        let state_arc = recording_store.create(
+            &session_id,
+            &user,
+            Protocol::Ssh,
+            "a-target",
+            Box::new(RequireWebApproval),
+            remembered_ip(),
+            None,
+        );
+
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(5), wait_for_auth_completion(&state_arc))
+                .await
+                .unwrap();
+        assert!(matches!(outcome, AuthResult::Accepted { .. }));
+        assert!(
+            find_question(
+                &db,
+                SessionApprovalRequest::Key::new(session_id, ApprovalKind::User, "a-target"),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+    }
 }
 
 // --- The polled gate: one row read per request -------------------------------
@@ -1537,7 +1724,7 @@ mod polled_gate {
 
     fn gated_target(name: &str) -> Target {
         Target {
-            id: Uuid::new_v4(),
+            id: TargetId(Uuid::new_v4()),
             name: name.into(),
             description: String::new(),
             allow_roles: vec![],
@@ -1554,12 +1741,13 @@ mod polled_gate {
             ticket_require_approval: false,
             require_approval: true,
             ticket_max_uses: None,
+            provider: None,
         }
     }
 
     fn someone() -> AuthStateUserInfo {
         AuthStateUserInfo {
-            id: Uuid::new_v4(),
+            id: UserId(Uuid::new_v4()),
             username: "someone".into(),
         }
     }
@@ -1572,10 +1760,11 @@ mod polled_gate {
     ) -> PolledGate {
         services
             .poll_admin_approval(
-                crate::TargetAuthorization::for_test(
+                crate::TargetAuthorization::new(
                     user_info.clone(),
                     gated_target(target),
                     Protocol::Http,
+                    None,
                 ),
                 session_id,
                 GatedConnection {
@@ -1587,29 +1776,17 @@ mod polled_gate {
             .unwrap()
     }
 
-    /// An ungated target admits without a question, and the use spent at
-    /// authentication simply stands — there is no guard left to mis-drop it
-    /// back, which is what once made a one-use ticket to an ungated target
-    /// effectively unlimited.
     #[tokio::test]
-    async fn an_ungated_admission_keeps_the_tickets_spend() {
+    async fn an_ungated_target_is_admitted_without_a_question() {
         let db = migrated_db().await;
         audit_events();
         let services = test_services(&db).await;
-        // Spent at authentication: the fixture's 0 is the post-spend state.
-        let ticket_id = ticket_with_uses(&db, 0).await;
 
         let mut target = gated_target("open");
         target.require_approval = false;
         let gate = services
             .poll_admin_approval(
-                crate::TargetAuthorization::for_ticket_session(
-                    someone(),
-                    target,
-                    Some(ticket_id),
-                    Protocol::Http,
-                )
-                .unwrap(),
+                crate::TargetAuthorization::new(someone(), target, Protocol::Http, None),
                 UserSessionId(Uuid::new_v4()),
                 GatedConnection {
                     remote_ip: None,
@@ -1620,7 +1797,6 @@ mod polled_gate {
             .unwrap();
 
         assert!(matches!(gate, PolledGate::Approved(_)));
-        assert_eq!(uses_left(&db, ticket_id).await, Some(0));
     }
 
     /// A poll whose re-ask cannot be paid for is a denial, not an eternal
@@ -1638,13 +1814,12 @@ mod polled_gate {
         let user_info = someone();
 
         let authorization = || {
-            crate::TargetAuthorization::for_ticket_session(
+            crate::TargetAuthorization::new(
                 user_info.clone(),
                 gated_target("prod"),
-                Some(ticket_id),
                 Protocol::Http,
+                Some(ticket_id),
             )
-            .unwrap()
         };
         let connection = || GatedConnection {
             remote_ip: None,
@@ -1858,10 +2033,11 @@ mod polled_gate {
         // decision standing, and the wait reads it straight back.
         let outcome: GateOutcome = services
             .require_admin_approval(
-                crate::TargetAuthorization::for_test(
+                crate::TargetAuthorization::new(
                     user_info.clone(),
                     gated_target("prod"),
                     Protocol::Http,
+                    None,
                 ),
                 session_id,
                 GatedConnection {

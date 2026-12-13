@@ -1,13 +1,22 @@
 use std::collections::HashMap;
 
+use data_encoding::HEXLOWER;
+use data_url::DataUrl;
 use poem_openapi::{Enum, Object, Union};
 use sea_orm::entity::prelude::*;
+use sea_orm::{FromJsonQueryResult, QuerySelect};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_aws::S3StorageConfig;
+use warpgate_azure::AzureBlobConfig;
 use warpgate_common::auth::CredentialKind;
-use warpgate_common::{PasswordPolicy, Protocol, UserAuthCredential, UserRequireCredentialsPolicy};
+use warpgate_common::{
+    MaybeSecretRef, PasswordPolicy, PostQuantumPolicy, PostQuantumService, Protocol, ProtocolSet,
+    ServiceSet, SshHostKeyKind, StoredSecret, StoredSecrets, UserAuthCredential,
+    UserRequireCredentialsPolicy,
+};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Clone, Copy, Enum, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(32))")]
@@ -128,6 +137,35 @@ pub enum AnalyticsConsent {
 pub enum RecordingsStorageConfig {
     Disk(RecordingsDiskConfig),
     S3(S3StorageConfig),
+    Azure(AzureBlobConfig),
+}
+
+impl StoredSecrets for RecordingsStorageConfig {
+    fn stored_secrets_mut(&mut self) -> Vec<&mut StoredSecret> {
+        match self {
+            Self::Disk(_) => vec![],
+            Self::S3(s3) => s3.credentials.stored_secret_mut().into_iter().collect(),
+            Self::Azure(azure) => azure.credentials.stored_secret_mut().into_iter().collect(),
+        }
+    }
+}
+
+impl RecordingsStorageConfig {
+    #[must_use]
+    pub fn for_connection(mut self, policy: &PostQuantumPolicy) -> Self {
+        // force recordings through warpgate if any related PQ policy is active
+        // since we can't guarantee PQ via presigned URLs
+        let restricted = policy.clients.contains(Protocol::Http)
+            || policy
+                .services
+                .contains(PostQuantumService::RecordingStorage);
+        match &mut self {
+            Self::Disk(_) => {}
+            Self::S3(s3) => s3.serve_through_warpgate |= restricted,
+            Self::Azure(azure) => azure.serve_through_warpgate |= restricted,
+        }
+        self
+    }
 }
 
 impl Default for RecordingsStorageConfig {
@@ -173,9 +211,92 @@ pub fn get_config_migration_values() -> &'static ConfigMigrationValues {
         .expect("recordings migration values must be set before migrations run")
 }
 
+pub struct LogoImage {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+impl LogoImage {
+    pub fn from_data_url(data_url: &str) -> Option<Self> {
+        let url = DataUrl::process(data_url).ok()?;
+        if url.mime_type().type_ != "image" {
+            return None;
+        }
+        let (bytes, _fragment) = url.decode_to_vec().ok()?;
+        Some(Self {
+            content_type: url.mime_type().to_string(),
+            bytes,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
 pub struct RecordingsDiskConfig {
     pub path: String,
+}
+
+/// Where the GitOps provider reads resource files from. Serves as both the
+/// stored and the admin-API representation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Union, FromJsonQueryResult)]
+#[serde(tag = "kind")]
+#[oai(discriminator_name = "kind", one_of)]
+pub enum GitopsSource {
+    Directory(GitopsDirectorySource),
+    Git(GitopsGitSource),
+}
+
+/// A directory on the node, such as a mounted ConfigMap or git-sync volume.
+/// In a cluster every node must see the same files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
+pub struct GitopsDirectorySource {
+    #[oai(validator(min_length = 1, max_length = 4096))]
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Object)]
+pub struct GitopsGitSource {
+    /// `https://` URL without credentials; `file://` is for tests
+    #[oai(validator(max_length = 2048, pattern = r"^(https|file)://[^@/]*(/.*)?$"))]
+    pub url: String,
+    /// Branch, tag, full ref name or commit
+    #[oai(validator(min_length = 1, max_length = 255))]
+    pub reference: String,
+    /// Optional. Without it, a password or token is sent as user `git`. With
+    /// neither, the connection is anonymous.
+    #[oai(validator(min_length = 1, max_length = 255))]
+    pub username: Option<String>,
+    /// Password or access token, inline or a `secret://` reference. The admin
+    /// API returns an inline value empty, and an empty one on update keeps the
+    /// stored value while the URL stays the same
+    #[serde(default)]
+    #[oai(default)]
+    pub password: MaybeSecretRef,
+    /// Directory inside the repository that holds the files; the root if unset.
+    /// Relative, and no segment starts with a dot, so it can't leave the checkout.
+    #[oai(validator(max_length = 4096, pattern = r"^[^/\\.][^/\\]*(/[^/\\.][^/\\]*)*$"))]
+    pub path: Option<String>,
+}
+
+impl GitopsSource {
+    /// The source as shown in history and logs: never carries credentials
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Directory(dir) => dir.path.clone(),
+            Self::Git(git) => match &git.path {
+                Some(path) => format!("{}@{} ({path})", git.url, git.reference),
+                None => format!("{}@{}", git.url, git.reference),
+            },
+        }
+    }
+}
+
+impl StoredSecrets for GitopsSource {
+    fn stored_secrets_mut(&mut self) -> Vec<&mut StoredSecret> {
+        match self {
+            Self::Directory(_) => vec![],
+            Self::Git(git) => git.password.stored_secrets_mut(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -193,6 +314,7 @@ pub struct Model {
     pub ssh_client_auth_password: bool,
     pub ssh_client_auth_keyboard_interactive: bool,
     pub ssh_host_key_verification: SshHostKeyVerificationMode,
+    pub ssh_post_quantum_host_key_enabled: bool,
     pub password_login_mode: PasswordLoginMode,
     pub mfa_enforcement: MfaEnforcement,
     pub mfa_policy_exempt_sso_users: bool,
@@ -228,9 +350,19 @@ pub struct Model {
     pub lp_user_auto_unlock: bool,
     pub lp_user_lockout_duration_seconds: i32,
     pub lp_user_exempt_admins: bool,
+    /// Per listener, on each node
+    pub lp_preauth_max_connections: i32,
+    pub lp_preauth_max_connections_per_source: i32,
+    pub lp_preauth_timeout_seconds: i32,
     #[sea_orm(column_type = "Text")]
     pub banner: String,
     pub web_clients_enabled: bool,
+    #[sea_orm(column_type = "Json")]
+    pub post_quantum_only_clients: ProtocolSet,
+    #[sea_orm(column_type = "Json")]
+    pub post_quantum_only_targets: ProtocolSet,
+    #[sea_orm(column_type = "Json")]
+    pub post_quantum_only_services: ServiceSet,
     pub analytics_consent: AnalyticsConsent,
     pub analytics_normal: bool,
     pub analytics_instance_id: String,
@@ -251,22 +383,61 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub default_credential_policy: String,
 
-    /// Shared secret authenticating cross-node recording proxying. Generated by
-    /// the first node to boot; never exposed through the admin API.
-    #[sea_orm(column_type = "Text", nullable)]
-    pub cluster_token: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub encryption_key_fp: Option<String>,
     /// Fingerprint of the previous key while a rotation is going on
     #[sea_orm(column_type = "Text", nullable)]
     pub retiring_key_fp: Option<String>,
     #[sea_orm(column_type = "Text")]
-    pub ssh_host_key_ed25519: String,
+    pub ssh_host_key_ed25519: StoredSecret,
     #[sea_orm(column_type = "Text")]
-    pub ssh_host_key_rsa: String,
+    pub ssh_host_key_rsa: StoredSecret,
+    #[sea_orm(column_type = "Text")]
+    pub ssh_host_key_mldsa44_ed25519: StoredSecret,
+    #[sea_orm(column_type = "Text")]
+    pub logo: Option<String>, // data URI
+    /// Where the GitOps provider syncs from; `None` turns syncing off
+    #[sea_orm(column_type = "Json", nullable)]
+    pub gitops_source: Option<GitopsSource>,
+    /// How often the source is synced; `None` syncs only on request and,
+    /// with `gitops_sync_on_startup`, at startup
+    pub gitops_sync_interval_seconds: Option<i64>,
+    /// Whether the source is synced when Warpgate starts
+    pub gitops_sync_on_startup: bool,
+    /// Authenticates push webhooks from the repository host
+    #[sea_orm(column_type = "Text", nullable)]
+    pub gitops_webhook_secret: Option<StoredSecret>,
+    /// Whether a sync deletes managed resources that are gone from the source
+    pub gitops_prune: bool,
+}
+
+impl Column {
+    pub const fn ssh_host_key(kind: SshHostKeyKind) -> Self {
+        match kind {
+            SshHostKeyKind::Ed25519 => Self::SshHostKeyEd25519,
+            SshHostKeyKind::Rsa => Self::SshHostKeyRsa,
+            SshHostKeyKind::MlDsa44Ed25519 => Self::SshHostKeyMldsa44Ed25519,
+        }
+    }
 }
 
 impl Model {
+    pub fn post_quantum_policy(&self) -> PostQuantumPolicy {
+        PostQuantumPolicy {
+            clients: self.post_quantum_only_clients.clone(),
+            targets: self.post_quantum_only_targets.clone(),
+            services: self.post_quantum_only_services.clone(),
+        }
+    }
+
+    pub const fn ssh_host_key(&self, kind: SshHostKeyKind) -> &StoredSecret {
+        match kind {
+            SshHostKeyKind::Ed25519 => &self.ssh_host_key_ed25519,
+            SshHostKeyKind::Rsa => &self.ssh_host_key_rsa,
+            SshHostKeyKind::MlDsa44Ed25519 => &self.ssh_host_key_mldsa44_ed25519,
+        }
+    }
+
     /// The parsed storage config. Errors (rather than falling back) if the stored
     /// value can't be deserialized, so a corrupt config surfaces instead of
     /// silently reverting to disk.
@@ -277,6 +448,27 @@ impl Model {
     /// The login banner shown to connecting clients, or `None` when it's blank.
     pub fn banner_text(&self) -> Option<&str> {
         Some(self.banner.trim()).filter(|text| !text.is_empty())
+    }
+
+    /// Content hash of the stored logo, `None` when unset. Keys the logo URL, so
+    /// a changed logo gets a URL no browser has cached yet.
+    pub fn logo_etag(&self) -> Option<String> {
+        self.logo_data_url()
+            .map(|data_url| HEXLOWER.encode(&Sha256::digest(data_url.as_bytes())))
+    }
+
+    fn logo_data_url(&self) -> Option<&str> {
+        self.logo.as_deref().filter(|data_url| !data_url.is_empty())
+    }
+
+    /// The stored logo decoded from its data URL. `None` when unset or (after a
+    /// warning) when the stored value isn't an image data URL.
+    pub fn logo_image(&self) -> Option<LogoImage> {
+        let image = LogoImage::from_data_url(self.logo_data_url()?);
+        if image.is_none() {
+            tracing::warn!("the stored logo is not an image data URL, ignoring it");
+        }
+        image
     }
 }
 
@@ -364,12 +556,31 @@ impl Entity {
     /// The single parameters row. Migration m00027 creates it and the later
     /// migrations fill it in, so it exists on every migrated database.
     pub async fn get(db: &DatabaseConnection) -> Result<Model, DbErr> {
-        Self::find().one(db).await?.ok_or_else(|| {
-            DbErr::RecordNotFound(
-                "the parameters row is missing; run the database migrations".into(),
-            )
+        Self::find().one(db).await?.ok_or_else(missing_row)
+    }
+
+    /// Reads only the policy columns, for frequent readers. The full row
+    /// includes the logo and the host keys
+    pub async fn post_quantum_policy(db: &DatabaseConnection) -> Result<PostQuantumPolicy, DbErr> {
+        let (clients, targets, services) = Self::find()
+            .select_only()
+            .column(Column::PostQuantumOnlyClients)
+            .column(Column::PostQuantumOnlyTargets)
+            .column(Column::PostQuantumOnlyServices)
+            .into_tuple()
+            .one(db)
+            .await?
+            .ok_or_else(missing_row)?;
+        Ok(PostQuantumPolicy {
+            clients,
+            targets,
+            services,
         })
     }
+}
+
+fn missing_row() -> DbErr {
+    DbErr::RecordNotFound("the parameters row is missing; run the database migrations".into())
 }
 
 #[cfg(test)]
@@ -387,8 +598,43 @@ mod tests {
     fn sso_credential() -> UserAuthCredential {
         UserAuthCredential::Sso(UserSsoCredential {
             provider: None,
-            email: "user@example.com".into(),
+            email: Some("user@example.com".into()),
+            subject: None,
         })
+    }
+
+    #[test]
+    fn either_switch_streams_recordings_through_warpgate() {
+        let s3 = || {
+            RecordingsStorageConfig::S3(S3StorageConfig {
+                bucket: "recordings".into(),
+                region: "eu-west-1".into(),
+                endpoint: None,
+                path_style: false,
+                prefix: String::new(),
+                credentials: warpgate_aws::S3Credentials::Auto(warpgate_aws::AutoCredentials {}),
+                scratch_path: None,
+                serve_through_warpgate: false,
+            })
+        };
+        let streams = |policy: PostQuantumPolicy| match s3().for_connection(&policy) {
+            RecordingsStorageConfig::S3(s3) => s3.serve_through_warpgate,
+            _ => unreachable!(),
+        };
+
+        assert!(!streams(PostQuantumPolicy::default()));
+        assert!(streams(PostQuantumPolicy {
+            clients: [Protocol::Http].into_iter().collect(),
+            ..Default::default()
+        }));
+        assert!(streams(PostQuantumPolicy {
+            services: [PostQuantumService::RecordingStorage].into_iter().collect(),
+            ..Default::default()
+        }));
+        assert!(!streams(PostQuantumPolicy {
+            clients: [Protocol::Ssh].into_iter().collect(),
+            ..Default::default()
+        }));
     }
 
     fn parameters(mode: MfaEnforcement, exempt_sso: bool) -> Model {
@@ -410,6 +656,7 @@ mod tests {
             ssh_client_auth_password: true,
             ssh_client_auth_keyboard_interactive: true,
             ssh_host_key_verification: SshHostKeyVerificationMode::Prompt,
+            ssh_post_quantum_host_key_enabled: true,
             password_login_mode: PasswordLoginMode::Enabled,
             mfa_enforcement: MfaEnforcement::Off,
             mfa_policy_exempt_sso_users: false,
@@ -446,8 +693,14 @@ mod tests {
             lp_user_auto_unlock: false,
             lp_user_lockout_duration_seconds: 0,
             lp_user_exempt_admins: false,
+            lp_preauth_max_connections: 0,
+            lp_preauth_max_connections_per_source: 0,
+            lp_preauth_timeout_seconds: 0,
             banner: "".into(),
             web_clients_enabled: true,
+            post_quantum_only_clients: ProtocolSet::default(),
+            post_quantum_only_targets: ProtocolSet::default(),
+            post_quantum_only_services: ServiceSet::default(),
             analytics_consent: AnalyticsConsent::Undecided,
             analytics_normal: false,
             analytics_instance_id: "".into(),
@@ -457,11 +710,17 @@ mod tests {
             recordings_enable: false,
             recordings_storage: "".into(),
             default_credential_policy: "{}".into(),
-            cluster_token: None,
             encryption_key_fp: None,
             retiring_key_fp: None,
-            ssh_host_key_ed25519: "".into(),
-            ssh_host_key_rsa: "".into(),
+            ssh_host_key_ed25519: StoredSecret::default(),
+            ssh_host_key_rsa: StoredSecret::default(),
+            ssh_host_key_mldsa44_ed25519: StoredSecret::default(),
+            logo: None,
+            gitops_source: None,
+            gitops_sync_interval_seconds: None,
+            gitops_sync_on_startup: true,
+            gitops_webhook_secret: None,
+            gitops_prune: false,
         }
     }
 
@@ -527,39 +786,54 @@ mod tests {
     }
 
     #[test]
-    fn storage_config_roundtrips() {
-        use warpgate_aws::{AutoCredentials, S3Credentials, StaticCredentials};
+    fn logo_round_trips_through_data_url() {
+        let mut params = parameters_defaults();
+        assert_eq!(params.logo_etag(), None);
+        assert!(params.logo_image().is_none());
 
-        for config in [
-            RecordingsStorageConfig::default(),
-            RecordingsStorageConfig::Disk(RecordingsDiskConfig {
-                path: "/tmp/rec".into(),
-            }),
-            RecordingsStorageConfig::S3(S3StorageConfig {
-                bucket: "b".into(),
-                region: "us-east-1".into(),
-                endpoint: Some("http://minio:9000".into()),
-                path_style: true,
-                prefix: "p/".into(),
-                credentials: S3Credentials::Auto(AutoCredentials {}),
-            }),
-            RecordingsStorageConfig::S3(S3StorageConfig {
-                bucket: "b".into(),
-                region: "eu-west-1".into(),
-                endpoint: None,
-                path_style: false,
-                prefix: String::new(),
-                credentials: S3Credentials::Static(StaticCredentials {
-                    access_key_id: "AKIA".into(),
-                    secret_access_key: Some("secret".into()),
-                }),
-            }),
+        params.logo = Some("data:image/png;base64,iVBORw0KGgo=".into());
+        let image = params.logo_image().unwrap();
+        assert_eq!(image.content_type, "image/png");
+        assert_eq!(image.bytes, b"\x89PNG\r\n\x1a\n");
+        let etag = params.logo_etag().unwrap();
+
+        params.logo = Some("data:image/gif;base64,R0lGODlh".into());
+        assert_ne!(params.logo_etag().unwrap(), etag);
+
+        // Browsers tolerate missing padding and non-zero trailing bits.
+        for lenient in [
+            "data:image/png;base64,iVBORw0KGgo",
+            "data:image/png;base64,iVBORw0KGgp=",
         ] {
-            let json = serde_json::to_string(&config).unwrap();
-            assert_eq!(
-                serde_json::from_str::<RecordingsStorageConfig>(&json).unwrap(),
-                config,
-            );
+            params.logo = Some(lenient.into());
+            assert_eq!(params.logo_image().unwrap().bytes, b"\x89PNG\r\n\x1a\n");
         }
+
+        for invalid in [
+            "not a data url",
+            "data:text/html;base64,PHNjcmlwdC8+",
+            "data:image/png;base64,iVBORw0KGgoAB",
+        ] {
+            params.logo = Some(invalid.into());
+            assert!(params.logo_image().is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn s3_config_without_scratch_path_still_loads() {
+        let config: RecordingsStorageConfig = serde_json::from_value(serde_json::json!({
+            "kind": "S3",
+            "bucket": "b",
+            "region": "us-east-1",
+            "endpoint": null,
+            "path_style": false,
+            "prefix": "",
+            "credentials": {"mode": "Auto"},
+        }))
+        .unwrap();
+        let RecordingsStorageConfig::S3(s3) = config else {
+            panic!("expected S3");
+        };
+        assert_eq!(s3.scratch_path, None);
     }
 }

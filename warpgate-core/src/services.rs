@@ -1,29 +1,43 @@
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, JoinType, PaginatorTrait, QueryFilter,
+    QuerySelect, RelationTrait,
+};
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, broadcast};
 use tracing::warn;
 use uuid::Uuid;
-use warpgate_common::auth::{AuthResult, AuthState, CredentialKind};
+use warpgate_common::auth::{AuthState, CredentialKind};
+use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::{
-    GlobalParams, Protocol, Secret, UserSessionId, WarpgateConfig, WarpgateError,
+    GlobalParams, PostQuantumPolicy, PostQuantumService, Protocol, Secret, TargetId, UserId,
+    UserSessionId, WarpgateConfig, WarpgateError,
 };
 use warpgate_db_entities::Parameters::MfaEnforcement;
-use warpgate_db_entities::{OtpCredential, Parameters, SsoCredential, UserSession};
+use warpgate_db_entities::{
+    OtpCredential, Parameters, SsoCredential, TargetSession, Ticket, TicketRequest, UserSession,
+    begin_write,
+};
+use warpgate_tls::{HandshakeFuture, TlsCryptoLevel};
 
 use crate::auth_state_store::ApprovalRequestSink;
-use crate::cluster::{Cluster, ClusterNotification};
+use crate::cluster::{Cluster, ClusterNotification, REAP_INTERVAL};
 use crate::db::connect_to_db_and_migrate;
 use crate::helpers::i64_seconds_to_duration;
 use crate::login_protection::LoginProtectionService;
 use crate::rate_limiting::RateLimiterRegistry;
 use crate::recordings::SessionRecordings;
+use crate::resources::AdmittedSessions;
 use crate::{
-    AuthStateStore, ConfigProviderEnum, DatabaseConfigProvider, ListenerStatusRegistry, State,
+    AuthStateStore, CachedParameter, ConfigProvider, ConfigProviderEnum, DatabaseConfigProvider,
+    ListenerStatusRegistry, SecretBackendRegistry, SessionsFilter, State,
 };
 
 #[derive(Clone)]
@@ -40,6 +54,8 @@ pub struct Services {
     pub login_protection: Arc<LoginProtectionService>,
     pub global_params: Arc<GlobalParams>,
     pub listener_status: ListenerStatusRegistry,
+    pub secret_backends: Arc<SecretBackendRegistry>,
+    pub(crate) post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
 }
 
 /// How often a node picks up self approvals decided elsewhere. One query per
@@ -50,20 +66,158 @@ const APPROVAL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// close); everything within this window becomes one cluster notification.
 const SESSION_CHANGE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 
+const TICKET_EXPIRY_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
 impl Services {
+    pub async fn close_sessions(&self, scope: SessionsFilter) -> Result<(), WarpgateError> {
+        scope.revoke(&self.db).await?;
+        self.close_everywhere(&scope).await;
+        Ok(())
+    }
+
+    /// Closes the live handles of already-ended sessions on every node.
+    async fn close_everywhere(&self, scope: &SessionsFilter) {
+        State::close_local_sessions(&self.state, scope).await;
+        self.cluster.close_sessions_on_peers(scope).await;
+    }
+
+    /// Joins the cluster and starts the reaper.
+    pub async fn start_cluster(&self) -> Result<(), WarpgateError> {
+        self.cluster.start().await?;
+        let services = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(REAP_INTERVAL);
+            loop {
+                interval.tick().await;
+                match crate::cluster::reap(&services.db).await {
+                    Ok(ids) if !ids.is_empty() => {
+                        services
+                            .close_everywhere(&SessionsFilter::Sessions { ids })
+                            .await;
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Node reaper failed"),
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn close_admitted_sessions(
+        &self,
+        sessions: AdmittedSessions,
+    ) -> Result<(), WarpgateError> {
+        if sessions.0.is_empty() {
+            return Ok(());
+        }
+        self.close_sessions(SessionsFilter::Sessions { ids: sessions.0 })
+            .await
+    }
+
+    pub async fn delete_ticket_closing_sessions(
+        &self,
+        ticket_id: Uuid,
+    ) -> Result<(), WarpgateError> {
+        let admitted = TargetSession::open_user_sessions_admitted_by_tickets(
+            &self.db,
+            Ticket::Column::Id.eq(ticket_id),
+        )
+        .await?;
+
+        let txn = begin_write(&self.db).await?;
+        TicketRequest::Entity::delete_many()
+            .filter(TicketRequest::Column::TicketId.eq(Some(ticket_id)))
+            .exec(&txn)
+            .await?;
+        Ticket::Entity::delete_by_id(ticket_id).exec(&txn).await?;
+        txn.commit().await?;
+
+        self.close_admitted_sessions(AdmittedSessions(admitted))
+            .await
+    }
+
+    pub async fn close_sessions_of_expired_tickets(&self) -> Result<(), WarpgateError> {
+        let ids = TargetSession::open_user_sessions_admitted_by_tickets(
+            &self.db,
+            Ticket::Column::Expiry.lt(OffsetDateTime::now_utc()),
+        )
+        .await?;
+        self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
+    /// Close sessions whose access has ended: their user no longer holds a usable
+    /// Access Control assignment on the target (revoked, disabled, expired, its
+    /// account disabled or deleted, the group membership behind it ended, or the
+    /// user excluded from it). Includes sessions admitted by tickets that require
+    /// that access; other ticket sessions are left to the ticket sweep.
+    pub async fn close_sessions_without_access(&self) -> Result<(), WarpgateError> {
+        let open: Vec<(UserSessionId, TargetId, Option<UserId>)> = TargetSession::Entity::find()
+            .join(
+                JoinType::InnerJoin,
+                TargetSession::Relation::UserSession.def(),
+            )
+            .join(JoinType::LeftJoin, TargetSession::Relation::Ticket.def())
+            .filter(TargetSession::Column::Ended.is_null())
+            .filter(
+                Condition::any()
+                    .add(TargetSession::Column::TicketId.is_null())
+                    .add(Ticket::Column::Origin.eq(Ticket::TicketOrigin::RoleAccess)),
+            )
+            .select_only()
+            .column(TargetSession::Column::UserSessionId)
+            .column(TargetSession::Column::TargetId)
+            .column(UserSession::Column::UserId)
+            .into_tuple()
+            .all(&self.db)
+            .await?;
+        let mut allowed: HashMap<UserId, HashSet<TargetId>> = HashMap::new();
+        let mut lost: HashSet<UserSessionId> = HashSet::new();
+        let mut lost_access: HashSet<(UserId, TargetId)> = HashSet::new();
+        for (session, target, user) in open {
+            // Sessions without a user (e.g. the admin token) are not role-admitted.
+            let Some(user) = user else { continue };
+            if lost.contains(&session) {
+                continue;
+            }
+            let targets = match allowed.entry(user) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(self.config_provider.authorized_target_ids(user).await?)
+                }
+            };
+            if !targets.contains(&target) {
+                lost.insert(session);
+                lost_access.insert((user, target));
+            }
+        }
+        // Say, once, that access ran out where that is what happened to it.
+        for (user, target) in lost_access {
+            if let Err(error) =
+                crate::access_control::audit_expired(&self.db, user.0, target.0).await
+            {
+                warn!("Failed to audit expired access: {error}");
+            }
+        }
+        self.close_admitted_sessions(AdmittedSessions(lost.into_iter().collect()))
+            .await
+    }
+
     pub async fn new(
         config: WarpgateConfig,
         admin_token: Option<String>,
         params: GlobalParams,
     ) -> Result<Self> {
         let db = connect_to_db_and_migrate(&config, &params).await?;
-        let recordings = Arc::new(SessionRecordings::new(db.clone(), &params));
-
         let cluster = Arc::new(Cluster::new(db.clone(), config.store.http.listen.port()).await?);
+        let recordings = Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id));
 
         let config = Arc::new(Mutex::new(config));
 
-        let config_provider = Arc::new(DatabaseConfigProvider::new(&db).into());
+        let post_quantum_policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let config_provider =
+            Arc::new(DatabaseConfigProvider::new(&db, post_quantum_policy.clone()).into());
 
         let login_protection = Arc::new(LoginProtectionService::new(db.clone()).await?);
 
@@ -113,11 +267,18 @@ impl Services {
             });
         }
 
+        let secret_backends = Arc::new(SecretBackendRegistry::new(db.clone()));
+
         let services = Self {
             db: db.clone(),
             recordings,
             config: config.clone(),
-            state: State::new(&db, &rate_limiter_registry, cluster.node_id),
+            state: State::new(
+                &db,
+                &rate_limiter_registry,
+                cluster.node_id,
+                post_quantum_policy.clone(),
+            ),
             cluster,
             rate_limiter_registry,
             config_provider,
@@ -126,6 +287,8 @@ impl Services {
             login_protection,
             global_params: Arc::new(params),
             listener_status: Arc::default(),
+            secret_backends,
+            post_quantum_policy,
         };
 
         {
@@ -141,6 +304,22 @@ impl Services {
                             | broadcast::error::TryRecvError::Closed)
                     ) {}
                     cluster.notify_global(ClusterNotification::SessionsChanged);
+                }
+            });
+        }
+
+        {
+            let services = services.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(TICKET_EXPIRY_SWEEP_INTERVAL);
+                loop {
+                    interval.tick().await;
+                    if let Err(error) = services.close_sessions_of_expired_tickets().await {
+                        warn!("Failed to close sessions of expired tickets: {error}");
+                    }
+                    if let Err(error) = services.close_sessions_without_access().await {
+                        warn!("Failed to close sessions without access: {error}");
+                    }
                 }
             });
         }
@@ -161,6 +340,37 @@ impl Services {
         }
 
         Ok(services)
+    }
+
+    /// The policy in force on this node. It is re-read from the database
+    /// every few seconds, which applies a change on every node without a
+    /// restart
+    pub async fn post_quantum_policy(&self) -> Result<PostQuantumPolicy, WarpgateError> {
+        self.post_quantum_policy.get().await
+    }
+
+    pub async fn service_crypto_level(
+        &self,
+        service: PostQuantumService,
+    ) -> Result<TlsCryptoLevel, WarpgateError> {
+        Ok(self.post_quantum_policy().await?.service_level(service))
+    }
+
+    /// A predicate for `protocol`'s listener. It is true while clients
+    /// without a post-quantum key exchange must be refused, and an error
+    /// while the policy is unknown. The listener evaluates it per connection
+    pub fn post_quantum_required_for_clients(
+        &self,
+        protocol: Protocol,
+    ) -> impl Fn() -> HandshakeFuture<bool> + Send + Sync + 'static {
+        let policy = self.post_quantum_policy.clone();
+        move || {
+            let policy = policy.clone();
+            Box::pin(async move {
+                let policy = policy.get().await.map_err(std::io::Error::other)?;
+                Ok(policy.clients.contains(protocol))
+            })
+        }
     }
 
     pub async fn admin_approval_timeout(&self) -> Result<Duration, WarpgateError> {
@@ -210,6 +420,8 @@ impl Services {
             .exec(&self.db)
             .await?;
 
+        let pre_auth = self.pre_auth(session_id).await;
+
         Ok(self.auth_state_store.lock().await.create(
             session_id,
             &user,
@@ -217,10 +429,23 @@ impl Services {
             target_name,
             policy,
             remote_ip,
+            pre_auth,
         ))
     }
 
-    async fn user_has_sso_credential(&self, user_id: Uuid) -> Result<bool, WarpgateError> {
+    /// The unauthenticated phase of a local connection-bound session
+    pub(crate) async fn pre_auth(&self, session_id: &UserSessionId) -> Option<PreAuth> {
+        let session = self
+            .state
+            .lock()
+            .await
+            .user_sessions
+            .get(session_id)
+            .cloned()?;
+        session.lock().await.pre_auth().cloned()
+    }
+
+    async fn user_has_sso_credential(&self, user_id: UserId) -> Result<bool, WarpgateError> {
         Ok(SsoCredential::Entity::find()
             .filter(SsoCredential::Column::UserId.eq(user_id))
             .count(&self.db)
@@ -228,7 +453,7 @@ impl Services {
             > 0)
     }
 
-    async fn user_has_otp_credential(&self, user_id: Uuid) -> Result<bool, WarpgateError> {
+    async fn user_has_otp_credential(&self, user_id: UserId) -> Result<bool, WarpgateError> {
         Ok(OtpCredential::Entity::find()
             .filter(OtpCredential::Column::UserId.eq(user_id))
             .count(&self.db)
@@ -240,7 +465,7 @@ impl Services {
     pub async fn effective_mfa_enforcement(
         &self,
         parameters: &Parameters::Model,
-        user_id: Uuid,
+        user_id: UserId,
     ) -> Result<MfaEnforcement, WarpgateError> {
         let has_sso = self.user_has_sso_credential(user_id).await?;
         Ok(parameters.effective_mfa_enforcement_for_user(has_sso))
@@ -249,7 +474,7 @@ impl Services {
     pub async fn mfa_required_factor(
         &self,
         parameters: &Parameters::Model,
-        user_id: Uuid,
+        user_id: UserId,
         protocol: Protocol,
     ) -> Result<Option<CredentialKind>, WarpgateError> {
         if parameters.mfa_enforcement == MfaEnforcement::Off {
@@ -264,7 +489,7 @@ impl Services {
     pub async fn mfa_setup_required(
         &self,
         parameters: &Parameters::Model,
-        user_id: Uuid,
+        user_id: UserId,
     ) -> Result<bool, WarpgateError> {
         if self.effective_mfa_enforcement(parameters, user_id).await? == MfaEnforcement::Off {
             return Ok(false);
@@ -274,10 +499,7 @@ impl Services {
 
     /// Configured web-approval caching window, or `None` if caching is disabled.
     pub async fn web_approval_grace_period(&self) -> Result<Option<Duration>, WarpgateError> {
-        Ok(Parameters::Entity::get(&self.db)
-            .await?
-            .web_approval_grace_period_seconds
-            .and_then(i64_seconds_to_duration))
+        crate::approvals::web_approval_grace_period(&self.db).await
     }
 
     /// If a matching web approval is still within the grace period, satisfies the
@@ -286,26 +508,6 @@ impl Services {
         &self,
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
-        let Some(grace) = self.web_approval_grace_period().await? else {
-            return Ok(false);
-        };
-        let Some(key) = state_arc.lock().await.web_approval_match_key() else {
-            return Ok(false);
-        };
-        if !crate::approvals::approval_is_remembered(&self.db, &key, grace).await? {
-            return Ok(false);
-        }
-
-        let mut state = state_arc.lock().await;
-
-        // check that we are still waiting for an approval
-        if !matches!(state.verify(), AuthResult::Need(ref kinds) if kinds.contains(&CredentialKind::WebUserApproval))
-        {
-            return Ok(false);
-        }
-
-        state.add_web_user_approval();
-        state.emit_web_approval_bypassed_event();
-        Ok(true)
+        crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
     }
 }

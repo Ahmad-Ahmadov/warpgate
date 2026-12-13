@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, oneshot};
-use tracing::{error, info};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
 use uuid::Uuid;
-use warpgate_common::{TargetSessionId, UserSessionId};
+use warpgate_common::{TargetSSHOptions, TargetSessionId, UserId, UserSessionId};
 use warpgate_core::WarpgateServerHandle;
-use warpgate_core::recordings::{SessionRecordings, TerminalRecorder};
+use warpgate_core::recordings::{self, SessionRecordings, TerminalRecorder};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_protocol_ssh::{
     ChannelAudit, ChannelOperation, PtyRequest, RCCommand, RCCommandReply, SshClientError,
@@ -19,13 +20,14 @@ use warpgate_web_clients_common::{ManagedSession, Sheddable, WebSession};
 
 use crate::protocol::ServerMessage;
 
-/// Terminal output ring: the whole byte stream is droppable, so an idle/slow client's backlog
-/// is capped at the most recent [`OUTPUT_BUFFER_CAPACITY`] messages.
+/// Terminal output ring: the byte stream is droppable, so an idle/slow client's backlog is
+/// capped at the most recent [`OUTPUT_BUFFER_CAPACITY`] output messages.
 const OUTPUT_BUFFER_CAPACITY: usize = 2048;
+const MAX_CHANNELS_PER_SESSION: usize = 256;
 
 impl Sheddable for ServerMessage {
     fn is_droppable(&self) -> bool {
-        true
+        matches!(self, Self::Output { .. })
     }
 }
 
@@ -39,7 +41,8 @@ pub struct WebSshSession {
     command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
 
     channel_counter: Arc<AtomicUsize>,
-    target_session_id: TargetSessionId,
+    /// Bound once the target is admitted; recordings need it, so no channel is opened before.
+    target_session_id: OnceLock<TargetSessionId>,
     recordings: Arc<SessionRecordings>,
     channel_audits: Arc<Mutex<HashMap<Uuid, ChannelAudit>>>,
     pending_host_key: Arc<Mutex<Option<PendingHostKey>>>,
@@ -49,13 +52,12 @@ impl WebSshSession {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: UserSessionId,
-        user_id: Uuid,
+        user_id: UserId,
         target_name: String,
         target_kind: TargetKind,
-        target_session_id: TargetSessionId,
         server_handle: Arc<Mutex<WarpgateServerHandle>>,
+        cancel: CancellationToken,
         command_tx: UnboundedSender<(RCCommand, Option<RCCommandReply>)>,
-        abort_tx: UnboundedSender<()>,
         recordings: Arc<SessionRecordings>,
     ) -> Self {
         Self {
@@ -65,17 +67,21 @@ impl WebSshSession {
                 target_name,
                 target_kind,
                 server_handle,
-                abort_tx,
+                cancel,
                 OUTPUT_BUFFER_CAPACITY,
                 OUTPUT_BUFFER_CAPACITY,
             ),
             command_tx,
             channel_counter: Arc::new(AtomicUsize::new(0)),
-            target_session_id,
+            target_session_id: OnceLock::new(),
             recordings,
             channel_audits: Arc::new(Mutex::new(HashMap::new())),
             pending_host_key: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn bind_target_session(&self, id: TargetSessionId) {
+        let _ = self.target_session_id.set(id);
     }
 
     pub async fn set_pending_host_key(&self, pending: PendingHostKey) {
@@ -86,26 +92,52 @@ impl WebSshSession {
         self.pending_host_key.lock().await.take()
     }
 
-    async fn start_recording(&self, channel_id: Uuid) -> Option<TerminalRecorder> {
+    pub fn connect(&self, chain: Vec<TargetSSHOptions>) {
+        let _ = self.command_tx.send((RCCommand::Connect(chain), None));
+    }
+
+    async fn start_recording(
+        &self,
+        target_session_id: &TargetSessionId,
+    ) -> recordings::Result<Option<TerminalRecorder>> {
         let channel_number = self
             .channel_counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match self
-            .recordings
+        self.recordings
             .start::<TerminalRecorder, _>(
-                &self.target_session_id,
-                None,
+                target_session_id,
                 SshRecordingMetadata::Shell {
                     channel: channel_number,
                 },
             )
             .await
-        {
-            Ok(recorder) => Some(recorder),
-            Err(warpgate_core::recordings::Error::Disabled) => None,
-            Err(e) => {
-                error!(%channel_id, ?e, "Failed to start terminal recording");
-                None
+    }
+
+    /// A recorded session must not continue unrecorded
+    async fn fail_on_recording_error(&self, channel_id: Uuid, error: recordings::Error) {
+        error!(session=%self.id(), channel=%channel_id, ?error, "Session recording failed, closing the session");
+        self.push(ServerMessage::Error {
+            message: "Session recording failed".into(),
+        })
+        .await;
+        self.abort();
+    }
+
+    /// `false` if the recording failed and the session is ending
+    async fn audit(
+        &self,
+        channel_id: Uuid,
+        record: impl AsyncFnOnce(&mut ChannelAudit) -> recordings::Result<()>,
+    ) -> bool {
+        let result = match self.channel_audits.lock().await.get_mut(&channel_id) {
+            Some(audit) => record(audit).await,
+            None => Ok(()),
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail_on_recording_error(channel_id, error).await;
+                false
             }
         }
     }
@@ -124,7 +156,16 @@ impl WebSshSession {
         Some(rx)
     }
 
-    pub async fn open_shell_channel(&self, cols: u32, rows: u32) -> Uuid {
+    pub async fn open_shell_channel(&self, cols: u32, rows: u32) -> Option<Uuid> {
+        let target_session_id = self.target_session_id.get()?;
+        if self.channel_audits.lock().await.len() >= MAX_CHANNELS_PER_SESSION {
+            warn!(session=%self.id(), "Too many open channels");
+            self.push(ServerMessage::Error {
+                message: "Too many open channels".into(),
+            })
+            .await;
+            return None;
+        }
         let channel_id = Uuid::new_v4();
 
         info!(session=%self.id(), channel=%channel_id, "Opening session channel");
@@ -133,11 +174,17 @@ impl WebSshSession {
         let mut audit = ChannelAudit::new(channel_id);
         let (cols, rows) = pty_request.screen_size();
         audit.start_command_detection(cols, rows);
-        if let Some(recorder) = self.start_recording(channel_id).await {
-            audit.set_recorder(recorder);
+        let started = async {
+            let recorder = self.start_recording(target_session_id).await?;
+            audit.set_recorder(recorder).await?;
+            // seeds the recording with the initial screen size
+            audit.on_resize(&pty_request).await
         }
-        // seeds the recording with the initial screen size
-        audit.on_resize(&pty_request).await;
+        .await;
+        if let Err(error) = started {
+            self.fail_on_recording_error(channel_id, error).await;
+            return None;
+        }
         self.channel_audits.lock().await.insert(channel_id, audit);
 
         self.command(RCCommand::Channel(channel_id, ChannelOperation::OpenShell));
@@ -149,31 +196,37 @@ impl WebSshSession {
             channel_id,
             ChannelOperation::RequestShell,
         ));
-        channel_id
+        Some(channel_id)
     }
 
     pub async fn send_input(&self, channel_id: Uuid, data: Bytes) {
-        if let Some(audit) = self.channel_audits.lock().await.get_mut(&channel_id) {
-            audit.on_input(&data).await;
+        if self
+            .audit(channel_id, async |audit| audit.on_input(&data).await)
+            .await
+        {
+            self.command(RCCommand::Channel(channel_id, ChannelOperation::Data(data)));
         }
-        self.command(RCCommand::Channel(channel_id, ChannelOperation::Data(data)));
     }
 
-    pub async fn on_output(&self, channel_id: Uuid, data: &[u8]) {
-        if let Some(audit) = self.channel_audits.lock().await.get_mut(&channel_id) {
-            audit.on_output(data).await;
-        }
+    /// `false` if the output could not be recorded. It must not be shown
+    pub async fn on_output(&self, channel_id: Uuid, data: &[u8]) -> bool {
+        self.audit(channel_id, async |audit| audit.on_output(data).await)
+            .await
     }
 
     pub async fn resize_channel(&self, channel_id: Uuid, cols: u32, rows: u32) {
         let pty_request = make_pty_request(cols, rows);
-        if let Some(audit) = self.channel_audits.lock().await.get_mut(&channel_id) {
-            audit.on_resize(&pty_request).await;
+        if self
+            .audit(channel_id, async |audit| {
+                audit.on_resize(&pty_request).await
+            })
+            .await
+        {
+            self.command(RCCommand::Channel(
+                channel_id,
+                ChannelOperation::ResizePty(pty_request),
+            ));
         }
-        self.command(RCCommand::Channel(
-            channel_id,
-            ChannelOperation::ResizePty(pty_request),
-        ));
     }
 
     pub fn close_channel(&self, channel_id: Uuid) {
@@ -193,7 +246,7 @@ impl ManagedSession for WebSshSession {
         self.core.id()
     }
 
-    fn user_id(&self) -> Uuid {
+    fn user_id(&self) -> UserId {
         self.core.user_id()
     }
 

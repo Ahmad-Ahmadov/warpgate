@@ -167,7 +167,7 @@ impl Keyring {
             match key.decrypt(value) {
                 // A fingerprint is only 32 bits, so another key can collide on it;
                 // the GCM tag is what actually identifies the right key.
-                Err(EncryptionError::Corrupt) => continue,
+                Err(EncryptionError::Corrupt) => {}
                 result => return result,
             }
         }
@@ -305,7 +305,7 @@ pub fn is_envelope(value: &str) -> bool {
 }
 
 /// Encrypt if encryption is enabled and value is plaintext
-pub fn idempotent_maybe_encrypt_secret(value: &str) -> Result<String, EncryptionError> {
+pub(crate) fn idempotent_maybe_encrypt_secret(value: &str) -> Result<String, EncryptionError> {
     match env_keyring().primary() {
         Some(key) if !is_envelope(value) => key.encrypt(value),
         _ => Ok(value.to_owned()),
@@ -313,7 +313,7 @@ pub fn idempotent_maybe_encrypt_secret(value: &str) -> Result<String, Encryption
 }
 
 /// Decrypt if encrypted, else passthrough
-pub fn idempotent_maybe_decrypt(value: &str) -> Result<String, EncryptionError> {
+pub(crate) fn idempotent_maybe_decrypt(value: &str) -> Result<String, EncryptionError> {
     {
         let ring: &Keyring = env_keyring();
         ring.decrypt(value)
@@ -321,7 +321,7 @@ pub fn idempotent_maybe_decrypt(value: &str) -> Result<String, EncryptionError> 
 }
 
 /// Bring a stored value up to date in terms of encryption
-pub fn maybe_reencrypt_str(value: &str) -> Result<String, EncryptionError> {
+pub(crate) fn maybe_reencrypt_str(value: &str) -> Result<String, EncryptionError> {
     env_keyring().reencrypt(value)
 }
 
@@ -334,20 +334,9 @@ mod tests {
     }
 
     #[test]
-    fn round_trips() {
-        let k = key(1);
-        let encrypted = {
-            let key: &MasterKey = &k;
-            key.encrypt("hunter2")
-        }
-        .unwrap();
-        assert_eq!(k.decrypt(&encrypted).unwrap(), "hunter2");
-    }
-
-    #[test]
     fn round_trips_empty_and_unicode() {
         let k = key(1);
-        for plaintext in ["", "пароль", "a\0b"] {
+        for plaintext in ["hunter2", "", "пароль", "a\0b"] {
             let encrypted = {
                 let key: &MasterKey = &k;
                 key.encrypt(plaintext)

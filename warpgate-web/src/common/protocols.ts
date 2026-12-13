@@ -133,9 +133,9 @@ export function makeTargetURL(opt: ConnectionOptions): string {
     const host = `${opt.targetExternalHost ?? protocolHost(opt, 'http')}:${protocolPort(opt, 'http') ?? 443}`
 
     if (opt.ticketSecret) {
-        return `${location.protocol}//${host}/?warpgate-ticket=${opt.ticketSecret}`
+        return `${location.protocol}//${host}/?warpgate-ticket=${encodeURIComponent(opt.ticketSecret)}`
     }
-    return `${location.protocol}//${host}/?warpgate-target=${opt.targetName}`
+    return `${location.protocol}//${host}/?warpgate-target=${encodeURIComponent(opt.targetName ?? '')}`
 }
 
 export const possibleCredentials: Record<string, Set<CredentialKind>> = {
@@ -267,7 +267,9 @@ export function makeOidcKubeconfig(opt: ConnectionOptions): string {
     for (const s of scopes) {
         args.push(`--oidc-extra-scope=${s}`)
     }
-    const argsYaml = args.map(a => `          - ${a}`).join('\n')
+    const argsYaml = args
+        .map(a => `          - ${JSON.stringify(a)}`)
+        .join('\n')
     return `apiVersion: v1
 kind: Config
 clusters:
@@ -278,7 +280,7 @@ clusters:
 contexts:
 - context:
     cluster: ${JSON.stringify(`warpgate-${opt.targetName ?? 'target'}`)}
-    namespace: ${namespace}
+    namespace: ${JSON.stringify(namespace)}
     user: ${JSON.stringify(context)}
   name: ${JSON.stringify(context)}
 current-context: ${JSON.stringify(context)}
@@ -306,16 +308,22 @@ export function makeExampleKubectlCommand(_opt: ConnectionOptions): string {
 
 export interface ProtocolProperties {
     sessionsCanBeClosed: boolean
+    /**
+     * Whether Warpgate records sessions over the protocol at all (shells and
+     * forwarded connections over SSH, pods and API calls on Kubernetes,
+     * desktops), when recording is on. HTTP and database sessions never are.
+     */
+    sessionsAreRecorded: boolean
 }
 
 export const PROTOCOL_PROPERTIES: Record<string, ProtocolProperties> = {
-    SSH: { sessionsCanBeClosed: true },
-    HTTP: { sessionsCanBeClosed: true },
-    MySQL: { sessionsCanBeClosed: true },
-    PostgreSQL: { sessionsCanBeClosed: true },
-    Kubernetes: { sessionsCanBeClosed: false },
-    VNC: { sessionsCanBeClosed: true },
-    RDP: { sessionsCanBeClosed: true },
+    SSH: { sessionsCanBeClosed: true, sessionsAreRecorded: true },
+    HTTP: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
+    MySQL: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
+    PostgreSQL: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
+    Kubernetes: { sessionsCanBeClosed: false, sessionsAreRecorded: true },
+    VNC: { sessionsCanBeClosed: true, sessionsAreRecorded: true },
+    RDP: { sessionsCanBeClosed: true, sessionsAreRecorded: true },
 }
 
 export type ProtocolID =

@@ -1,10 +1,14 @@
 from uuid import uuid4
+import http.server
+import json
 import os
 import paramiko
 import requests
 import socket
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 import pytest
 from textwrap import dedent
@@ -12,11 +16,6 @@ from textwrap import dedent
 from .api_client import admin_client, sdk
 from .conftest import ProcessManager, WarpgateProcess
 from .util import read_until, wait_port, alloc_port
-
-
-@pytest.fixture(scope="session")
-def ssh_port(processes, wg_c_ed25519_pubkey):
-    yield processes.start_ssh_server(trusted_keys=[wg_c_ed25519_pubkey.read_text()])
 
 
 common_args = [
@@ -27,17 +26,40 @@ common_args = [
 ]
 
 
+def echo_through(processes, wg, user, target, timeout, *ssh_args):
+    """Runs `echo` on the target through Warpgate and reports whether its
+    output came back"""
+    client = processes.start_ssh_client(
+        f"{user.username}:{target.name}@localhost",
+        "-p",
+        str(wg.ssh_port),
+        *common_args,
+        *ssh_args,
+        "echo", "123",
+        password="123",
+    )
+    stdout, _ = client.communicate(timeout=timeout)
+    return stdout == b"123\n"
+
+
 def setup_user_and_target(
     processes: ProcessManager,
     wg: WarpgateProcess,
     warpgate_client_key,
     extra_config='',
+    *,
+    ssh_port=None,
+    host="localhost",
+    username="root",
+    auth=None,
+    jump_host=None,
 ):
-    ssh_port = processes.start_ssh_server(
-        trusted_keys=[warpgate_client_key.read_text()],
-        extra_config=extra_config,
-    )
-    wait_port(ssh_port)
+    if ssh_port is None:
+        ssh_port = processes.start_ssh_server(
+            trusted_keys=[warpgate_client_key.read_text()],
+            extra_config=extra_config,
+        )
+        wait_port(ssh_port)
 
     url = f"https://localhost:{wg.http_port}"
     with admin_client(url) as api:
@@ -66,18 +88,98 @@ def setup_user_and_target(
                     sdk.TargetOptionsTargetSSHOptions(
                         kind="Ssh",
                         allow_insecure_algos=False,
-                        host="localhost",
+                        host=host,
                         port=ssh_port,
-                        username="root",
-                        auth=sdk.SSHTargetAuth(
+                        username=username,
+                        auth=auth
+                        or sdk.SSHTargetAuth(
                             sdk.SSHTargetAuthSshTargetPublicKeyAuth(kind="PublicKey")
                         ),
+                        jump_host=jump_host,
                     )
                 ),
             )
         )
         api.add_target_role(ssh_target.id, role.id)
         return user, ssh_target
+
+
+class UnansweringForwardTarget(paramiko.ServerInterface):
+    """SSH target that accepts a shell and never answers a forwarding
+    request. It holds the request until the peer drops the connection"""
+
+    def __init__(self):
+        self.shell_requested = threading.Event()
+        self.forward_requested = threading.Event()
+        self.abandoned = threading.Event()
+        self.connection = None
+        self.transport = None
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        # The accepting thread exits if nothing connects
+        self.listener.settimeout(60)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        try:
+            self.connection, _ = self.listener.accept()
+        except OSError:
+            return
+        self.transport = paramiko.Transport(self.connection)
+        self.transport.add_server_key(
+            paramiko.Ed25519Key.from_private_key_file("ssh-keys/id_ed25519")
+        )
+        self.transport.start_server(server=self)
+
+    def close(self):
+        self.listener.close()
+        if self.connection:
+            # Closing alone does not wake a thread blocked in recv()
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if self.transport:
+            self.transport.close()
+
+    def _hold_until_abandoned(self):
+        self.forward_requested.set()
+        # paramiko runs this callback on its reader thread, so nothing else
+        # reads the connection. paramiko sets a short timeout on the socket,
+        # so recv() is retried
+        while True:
+            try:
+                if not self.connection.recv(4096):
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+        self.abandoned.set()
+
+    def get_allowed_auths(self, username):
+        return "publickey"
+
+    def check_auth_publickey(self, username, key):
+        return paramiko.AUTH_SUCCESSFUL
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_pty_request(self, *args):
+        return True
+
+    def check_channel_shell_request(self, channel):
+        self.shell_requested.set()
+        return True
+
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        self._hold_until_abandoned()
+        return paramiko.OPEN_FAILED_CONNECT_FAILED
+
+    def check_port_forward_request(self, address, port):
+        self._hold_until_abandoned()
+        return False
 
 
 class Test:
@@ -131,6 +233,97 @@ class Test:
         output = ssh_client.communicate(timeout=timeout)[0]
         assert ssh_target.name.encode() in output
         assert b"hello\r\n" in output
+
+    # https://github.com/warp-tech/warpgate/issues/1375
+    def test_pipelined_channel_requests_get_one_reply_each(
+        self, processes: ProcessManager, timeout, wg_c_ed25519_pubkey, shared_wg
+    ):
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        # ssh sends x11-req, pty-req and exec back to back and matches the
+        # replies by position. Without xauth, -Y sends made-up X11 auth data,
+        # so no X server is needed.
+        ssh_client = processes.start_ssh_client(
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(shared_wg.ssh_port),
+            "-vv",
+            "-tt",
+            "-Y",
+            "-o",
+            "XAuthLocation=/nonexistent",
+            *common_args,
+            "echo",
+            "hello",
+            password="123",
+            stderr=subprocess.PIPE,
+            env={**os.environ, "DISPLAY": "localhost:99"},
+        )
+
+        stdout, stderr = ssh_client.communicate(timeout=timeout)
+        assert b"hello\r\n" in stdout
+        for request in [b"X11 forwarding", b"PTY allocation", b"exec"]:
+            assert stderr.count(request + b" request accepted") == 1, stderr
+
+    def test_refused_subsystem_closes_the_channel(
+        self, processes: ProcessManager, timeout, wg_c_ed25519_pubkey, shared_wg
+    ):
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        ssh_client = processes.start_ssh_client(
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(shared_wg.ssh_port),
+            *common_args,
+            "-s",
+            "no-such-subsystem",
+            password="123",
+        )
+
+        ssh_client.communicate(timeout=timeout)
+        assert ssh_client.returncode != 0
+
+    # https://github.com/warp-tech/warpgate/issues/2777
+    def test_window_change_while_connecting_reaches_the_target(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+    ):
+        # Some clients (e.g. Tabby) request the PTY at a default size and send
+        # their real size right after the shell request, while Warpgate is
+        # still connecting to the target. That resize must not be lost.
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            channel = transport.open_session()
+            channel.settimeout(timeout)
+            channel.get_pty(width=80, height=24)
+            channel.invoke_shell()
+            channel.resize_pty(width=235, height=54)
+            channel.sendall(b"stty size; exit\n")
+
+            output = b""
+            while b"54 235" not in output:
+                try:
+                    chunk = channel.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+            assert b"54 235" in output, output
+        finally:
+            transport.close()
 
     def test_unknown_host_key_prompts_before_the_target_is_reached(
         self,
@@ -198,6 +391,7 @@ class Test:
         self,
         processes: ProcessManager,
         wg_c_ed25519_pubkey,
+        timeout,
         shared_wg: WarpgateProcess,
     ):
         user, ssh_target = setup_user_and_target(
@@ -215,7 +409,68 @@ class Test:
             password="123",
         )
 
+        ssh_client.communicate(timeout=timeout)
         assert ssh_client.returncode != 0
+
+    # A ControlMaster closes a mux session on EOF without waiting for
+    # exit-status (#2872); the plain client is the control.
+    @pytest.mark.parametrize("multiplexed", [False, True])
+    def test_exit_status_after_output_closes(
+        self,
+        processes: ProcessManager,
+        timeout,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        multiplexed,
+    ):
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        destination = [
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(shared_wg.ssh_port),
+            *common_args,
+        ]
+        command = "exec >&- 2>&-; sleep 1; exit 3"
+        with tempfile.TemporaryDirectory() as tmp:
+            if multiplexed:
+                control_path = os.path.join(tmp, "mux")
+                processes.start_ssh_client(
+                    *destination,
+                    "-o",
+                    "ControlMaster=yes",
+                    "-o",
+                    f"ControlPath={control_path}",
+                    "-N",
+                    password="123",
+                )
+                for _ in range(timeout * 10):
+                    if os.path.exists(control_path):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("the master never opened its control socket")
+                ssh_client = processes.start_ssh_client(
+                    *destination,
+                    "-o",
+                    "ControlMaster=no",
+                    "-o",
+                    f"ControlPath={control_path}",
+                    command,
+                    stderr=subprocess.PIPE,
+                )
+            else:
+                ssh_client = processes.start_ssh_client(
+                    *destination,
+                    command,
+                    password="123",
+                    stderr=subprocess.PIPE,
+                )
+
+            stderr = ssh_client.communicate(timeout=timeout)[1]
+
+        assert ssh_client.returncode == 3, stderr
 
     def test_direct_tcpip(
         self,
@@ -224,6 +479,32 @@ class Test:
         shared_wg: WarpgateProcess,
         timeout,
     ):
+        # The destination is served by this test rather than a public site: a
+        # public HTTPS site answered with a redirect, which requests followed
+        # over a direct connection, so the asserted response never crossed
+        # the tunnel. The body spans several SSH packets and carries a per-run
+        # nonce, so only a complete forward reproduces it. Plain HTTP is
+        # enough — the byte stream is under test, not TLS.
+        nonce = uuid4().hex
+        body = nonce.encode() * 4096
+        served = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                served.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        # All interfaces: the target container reaches the runner through the
+        # Docker host gateway, not through loopback.
+        server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
         user, ssh_target = setup_user_and_target(
             processes, shared_wg, wg_c_ed25519_pubkey
         )
@@ -235,21 +516,132 @@ class Test:
             "-v",
             *common_args,
             "-L",
-            f"{local_port}:github.com:443",
+            f"{local_port}:host.docker.internal:{server.server_address[1]}",
             "-N",
             password="123",
         )
+        try:
+            wait_port(local_port, recv=False)
 
-        time.sleep(10)
+            s = requests.Session()
+            retries = requests.adapters.Retry(total=5, backoff_factor=1)
+            s.mount("http://", requests.adapters.HTTPAdapter(max_retries=retries))
+            response = s.get(
+                f"http://localhost:{local_port}/{nonce}",
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            assert response.status_code == 200
+            assert response.content == body
+            assert f"/{nonce}" in served
+        finally:
+            ssh_client.kill()
+            server.shutdown()
+            server.server_close()
 
-        wait_port(local_port, recv=False)
+    # https://github.com/warp-tech/warpgate/issues/2680
+    def test_direct_tcpip_recording_ends_with_its_last_channel(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+    ):
+        # Each forwarded host:port is recorded through a recorder that holds an
+        # open file. Channels open at the same time share it, but once the last
+        # of them closes it must be released: kept for the whole SSH session, a
+        # client that keeps forwarding to new ports (VS Code) runs the process
+        # out of file descriptors.
+        class Echo(socketserver.BaseRequestHandler):
+            def handle(self):
+                while data := self.request.recv(4096):
+                    self.request.sendall(data)
 
-        s = requests.Session()
-        retries = requests.adapters.Retry(total=5, backoff_factor=1)
-        s.mount("https://", requests.adapters.HTTPAdapter(max_retries=retries))
-        response = s.get(f"https://localhost:{local_port}", timeout=timeout, verify=False)
-        assert response.status_code == 200
-        ssh_client.kill()
+        servers = []
+        for _ in range(3):
+            # All interfaces: the target container reaches the runner through
+            # the Docker host gateway, not through loopback.
+            server = socketserver.ThreadingTCPServer(("0.0.0.0", 0), Echo)
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            servers.append(server)
+        shared_port, *other_ports = [s.server_address[1] for s in servers]
+
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+
+        def open_forward(port):
+            channel = transport.open_channel(
+                "direct-tcpip",
+                ("host.docker.internal", port),
+                ("127.0.0.1", 0),
+                timeout=timeout,
+            )
+            channel.settimeout(timeout)
+            channel.sendall(b"ping")
+            echoed = b""
+            while len(echoed) < 4:
+                chunk = channel.recv(4 - len(echoed))
+                assert chunk, f"forward to {port} closed before echoing"
+                echoed += chunk
+            assert echoed == b"ping"
+            return channel
+
+        def recordings_by_port(api):
+            [session] = api.get_sessions(username=user.username).items
+            by_port = {}
+            for recording in api.get_session_recordings(session.id):
+                if recording.kind != sdk.RecordingKind.TRAFFIC:
+                    continue
+                port = json.loads(recording.metadata)["port"]
+                by_port.setdefault(port, []).append(recording)
+            return by_port
+
+        def wait_for_recordings(api, condition, what):
+            deadline = time.monotonic() + timeout
+            while True:
+                by_port = recordings_by_port(api)
+                if condition(by_port):
+                    return by_port
+                if time.monotonic() > deadline:
+                    raise AssertionError(f"{what}: {by_port}")
+                time.sleep(0.5)
+
+        def ended(by_port, port):
+            return [r.ended is not None for r in by_port.get(port, [])] == [True]
+
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            first = open_forward(shared_port)
+            second = open_forward(shared_port)
+            for port in other_ports:
+                open_forward(port).close()
+            first.close()
+
+            with admin_client(f"https://localhost:{shared_wg.http_port}") as api:
+                by_port = wait_for_recordings(
+                    api,
+                    lambda by_port: all(ended(by_port, p) for p in other_ports),
+                    "recordings of closed forwards did not end",
+                )
+                [shared] = by_port[shared_port]
+                assert shared.ended is None, "recording ended while a channel still uses it"
+
+                second.close()
+                wait_for_recordings(
+                    api,
+                    lambda by_port: ended(by_port, shared_port),
+                    "recording did not end with its last channel",
+                )
+        finally:
+            transport.close()
+            for server in servers:
+                server.shutdown()
+                server.server_close()
 
     # https://github.com/warp-tech/warpgate/issues/2328
     def test_direct_tcpip_server_speaks_first(
@@ -277,10 +669,9 @@ class Test:
         checked = 0
         spawns = 0
         while checked < 8:
-            # An ssh client that dies before the listener is up (sshpass
-            # occasionally garbles the password on this kind of rapid spawn
-            # loop) never opened a channel, so it can't count as a pass —
-            # respawn it, within a budget that still fails on systemic death.
+            # An ssh client that dies before the listener is up never opened a
+            # channel, so it can't count as a pass — respawn it, within a
+            # budget that still fails on systemic death.
             spawns += 1
             assert spawns <= 12, "too many ssh client startup failures"
 
@@ -331,6 +722,80 @@ class Test:
                 checked += 1
             finally:
                 ssh_client.kill()
+
+    # https://github.com/warp-tech/warpgate/issues/2658
+    def test_direct_tcpip_payload_starting_with_ctrl_c(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+    ):
+        # A terminal sends Ctrl-C as 0x03, and a session that is still
+        # connecting to its target is aborted when one arrives. Forwarded data
+        # is not keystrokes: RDP opens with a 0x03 TPKT header, and under `-N`
+        # the first forwarded connection is what starts the target connection,
+        # so its first bytes land mid-connect and must not end the session.
+        payload = b"\x03\x00\x00\x13" + uuid4().hex.encode()
+
+        class Echo(socketserver.BaseRequestHandler):
+            def handle(self):
+                while data := self.request.recv(4096):
+                    self.request.sendall(data)
+
+        # All interfaces: the target container reaches the runner through the
+        # Docker host gateway, not through loopback.
+        server = socketserver.ThreadingTCPServer(("0.0.0.0", 0), Echo)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey
+        )
+        local_port = alloc_port()
+        ssh_client = processes.start_ssh_client(
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(shared_wg.ssh_port),
+            *common_args,
+            "-L",
+            f"{local_port}:host.docker.internal:{server.server_address[1]}",
+            "-N",
+            password="123",
+        )
+        try:
+            # Do not probe the port first: the payload has to ride the
+            # session's first forwarded connection, the one that starts the
+            # target connection. A refused connection (listener not up yet)
+            # opens no channel, so retrying the connect is safe.
+            deadline = time.time() + timeout
+            conn = None
+            while time.time() < deadline and ssh_client.poll() is None:
+                try:
+                    conn = socket.create_connection(
+                        ("localhost", local_port), timeout=5
+                    )
+                    break
+                except socket.error:
+                    time.sleep(0.1)
+            assert conn is not None, "forwarded port never came up"
+
+            with conn:
+                conn.settimeout(timeout)
+                conn.sendall(payload)
+                echoed = b""
+                while len(echoed) < len(payload):
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    echoed += chunk
+
+            assert echoed == payload, "forwarded data did not make the round trip"
+            assert ssh_client.poll() is None, "the session was aborted"
+        finally:
+            ssh_client.kill()
+            server.shutdown()
+            server.server_close()
 
     # https://github.com/warp-tech/warpgate/issues/2494
     def test_output_survives_a_stalled_client_window(
@@ -456,6 +921,104 @@ class Test:
             )
         finally:
             ssh_client.kill()
+
+    def test_failed_connection_setup_closes_the_session(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        # An exec session has no terminal to print the error on. The client
+        # only sees the connection close
+        user, ssh_target = setup_user_and_target(
+            processes,
+            shared_wg,
+            wg_c_ed25519_pubkey,
+            ssh_port=1,
+            jump_host=str(uuid4()),
+        )
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            channel = transport.open_session()
+            try:
+                channel.exec_command("true")
+            except (paramiko.SSHException, EOFError):
+                pass
+            transport.join(10)
+            assert not transport.is_active(), (
+                "the session outlived a connection setup that failed"
+            )
+        finally:
+            transport.close()
+
+    @pytest.mark.parametrize("request_kind", ["direct-tcpip", "tcpip-forward"])
+    def test_unanswered_forwarding_request_does_not_stall_the_session(
+        self,
+        processes: ProcessManager,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+        timeout,
+        request_kind,
+    ):
+        # A target can take arbitrarily long to answer a direct-tcpip open or
+        # a tcpip-forward. The session loop must still act on an admin close,
+        # and the target client must still drop the target connection
+        target = UnansweringForwardTarget()
+        user, ssh_target = setup_user_and_target(
+            processes,
+            shared_wg,
+            wg_c_ed25519_pubkey,
+            ssh_port=target.port,
+            host="127.0.0.1",
+        )
+
+        def request_forward():
+            # Blocks until the connection closes
+            try:
+                if request_kind == "direct-tcpip":
+                    transport.open_channel(
+                        "direct-tcpip", ("192.0.2.1", 80), ("127.0.0.1", 1234)
+                    )
+                else:
+                    transport.request_port_forward("127.0.0.1", 0)
+            except (paramiko.SSHException, EOFError):
+                pass
+
+        transport = paramiko.Transport(("localhost", shared_wg.ssh_port))
+        try:
+            transport.connect(
+                username=f"{user.username}:{ssh_target.name}", password="123"
+            )
+            channel = transport.open_session()
+            channel.get_pty()
+            # Warpgate connects to the target on the shell request
+            channel.invoke_shell()
+            assert target.shell_requested.wait(timeout), "target was never reached"
+
+            threading.Thread(target=request_forward, daemon=True).start()
+            assert target.forward_requested.wait(timeout), (
+                "the forwarding request never reached the target"
+            )
+
+            with admin_client(f"https://localhost:{shared_wg.http_port}") as api:
+                (session,) = api.get_sessions(username=user.username).items
+                api.close_session(session.id)
+
+            transport.join(10)
+            assert not transport.is_active(), (
+                "the session did not act on the close while a forwarding "
+                "request was waiting for the target"
+            )
+            assert target.abandoned.wait(10), (
+                "the target connection outlived the session: its client is "
+                "still waiting for the forwarding request to be answered"
+            )
+        finally:
+            target.close()
+            transport.close()
 
     def test_agent_forwarding_parallel(
         self,
@@ -589,12 +1152,27 @@ class Test:
         user, ssh_target = setup_user_and_target(
             processes, shared_wg, wg_c_ed25519_pubkey
         )
+        # Point the target at a port nothing listens on.
+        with admin_client(f"https://localhost:{shared_wg.http_port}") as api:
+            options = ssh_target.options.actual_instance
+            options.port = alloc_port()
+            api.update_target(
+                ssh_target.id,
+                sdk.TargetDataRequest(
+                    name=ssh_target.name,
+                    require_approval=False,
+                    ticket_requests_disabled=False,
+                    ticket_require_approval=False,
+                    options=sdk.TargetOptions(options),
+                ),
+            )
+
         ssh_client = processes.start_ssh_client(
             f"{user.username}:{ssh_target.name}@localhost",
             "-p",
             str(shared_wg.ssh_port),
+            # Service messages only go to channels with a PTY.
             "-tt",
-            "user:ssh-bad-domain@localhost",
             "-i",
             "/dev/null",
             "-o",
@@ -602,7 +1180,13 @@ class Test:
             password="123",
         )
 
+        shown = ssh_client.communicate(timeout=60)[0].decode(errors="replace")
         assert ssh_client.returncode != 0
+        # The user is told what happened, not what the OS said.
+        assert "Target connection failed: Target refused the connection" in shown, repr(
+            shown[-400:]
+        )
+        assert "os error" not in shown, repr(shown[-400:])
 
     def test_sftp(
         self,
@@ -666,6 +1250,8 @@ class Test:
         ssh_client.wait(timeout=timeout)
         assert ssh_client.returncode != 0
 
+        # The request shape of a client that predates `crypto_level`
+        ssh_target.options.actual_instance.crypto_level = None
         ssh_target.options.actual_instance.allow_insecure_algos = True
         url = f"https://localhost:{shared_wg.http_port}"
         with admin_client(url) as api:
@@ -676,6 +1262,73 @@ class Test:
                 ticket_require_approval=False,
                 options=ssh_target.options,
             ))
+
+        ssh_client = processes.start_ssh_client(
+            f"{user.username}:{ssh_target.name}@localhost",
+            "-p",
+            str(shared_wg.ssh_port),
+            *common_args,
+            "echo", "123",
+            password="123",
+        )
+
+        stdout, _ = ssh_client.communicate(timeout=timeout)
+        assert b"123\n" == stdout
+
+    def test_post_quantum_only_crypto_level(
+        self,
+        processes: ProcessManager,
+        timeout,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        for kex, connects in [
+            ("curve25519-sha256", False),
+            ("sntrup761x25519-sha512@openssh.com", True),
+        ]:
+            user, ssh_target = setup_user_and_target(
+                processes, shared_wg, wg_c_ed25519_pubkey,
+                extra_config=f"KexAlgorithms {kex}",
+            )
+
+            def echo_through_warpgate():
+                return echo_through(
+                    processes, shared_wg, user, ssh_target, timeout
+                )
+
+            # Reachable at the default level, so a refusal below is the level's
+            assert echo_through_warpgate(), kex
+
+            ssh_target.options.actual_instance.crypto_level = (
+                sdk.SshCryptoLevel.POSTQUANTUMONLY
+            )
+            with admin_client(url) as api:
+                api.update_target(ssh_target.id, sdk.TargetDataRequest(
+                    name=ssh_target.name,
+                    require_approval=False,
+                    ticket_requests_disabled=False,
+                    ticket_require_approval=False,
+                    options=ssh_target.options,
+                ))
+
+            assert echo_through_warpgate() == connects, kex
+
+    # https://github.com/warp-tech/warpgate/issues/2955
+    def test_target_offering_only_nist_ecdh_kex(
+        self,
+        processes: ProcessManager,
+        timeout,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        user, ssh_target = setup_user_and_target(
+            processes, shared_wg, wg_c_ed25519_pubkey,
+            extra_config=(
+                "KexAlgorithms "
+                "ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521"
+            ),
+        )
 
         ssh_client = processes.start_ssh_client(
             f"{user.username}:{ssh_target.name}@localhost",

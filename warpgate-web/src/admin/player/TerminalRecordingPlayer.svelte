@@ -1,13 +1,13 @@
 <script lang="ts">
     import { faPlay } from '@fortawesome/free-solid-svg-icons'
-    import { Spinner } from '@sveltestrap/sveltestrap'
     import { Terminal } from '@xterm/xterm'
     import type { Recording } from 'admin/lib/api'
     import { onDestroy, onMount } from 'svelte'
     import Fa from 'svelte-fa'
+    import Spinner from 'ui/Spinner.svelte'
     import PlayerToolbar from './PlayerToolbar.svelte'
     import { PlaybackController } from './playbackController'
-    import { type Keyframe, RangeStream } from './rangeStream'
+    import { fetchNdjson, type Keyframe, RangeStream } from './rangeStream'
 
     export let recording: Recording
 
@@ -191,24 +191,9 @@
     // Parse the whole (small) index once: seek anchors, the sizes to restore them at, and
     // the total duration.
     async function loadIndex() {
-        const response = await fetch(INDEX_URL)
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch index: ${response.status} ${response.statusText}`,
-            )
-        }
         const keyframes: Keyframe[] = []
         let total = 0
-        for (const line of (await response.text()).split('\n')) {
-            if (!line.trim()) {
-                continue
-            }
-            let entry: IndexLine
-            try {
-                entry = JSON.parse(line) as IndexLine
-            } catch {
-                continue
-            }
+        for (const entry of await fetchNdjson<IndexLine>(INDEX_URL)) {
             total = Math.max(total, entry.time)
             switch (entry.type) {
                 case 'keyframe':
@@ -328,7 +313,9 @@
     style="background: {theme.background}"
 >
     {#if loading}
-        <Spinner color="primary" />
+        <div class="loading">
+            <Spinner size={24} label="Loading recording" />
+        </div>
     {/if}
 
     {#if !loading && $mode === 'paused'}
@@ -361,7 +348,7 @@
         onTogglePlaying={() => player.togglePlaying()}
         onToggleFullscreen={toggleFullscreen}
         onGoLive={() => player.goLive()}
-        onSeek={pct => player.scrub($duration * pct / 100)}
+        onSeek={pct => player.scrub(($duration * pct) / 100)}
     />
 </div>
 
@@ -398,7 +385,10 @@
         background: none;
     }
 
-    :global(.spinner-border), .pause-overlay {
+    /* .loading was :global(.spinner-border): sveltestrap's Spinner emitted
+       that class, ui/Spinner does not, and the rule had stopped matching. */
+    .loading,
+    .pause-overlay {
         appearance: none;
         -webkit-appearance: none;
         background: none;

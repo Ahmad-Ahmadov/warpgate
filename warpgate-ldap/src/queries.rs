@@ -14,6 +14,7 @@ fn ldap_user_attributes(config: &LdapConfig) -> Vec<String> {
         "mail".into(),
         "displayName".into(),
         "userPrincipalName".into(),
+        "sAMAccountName".into(),
     ];
 
     // Add UUID attributes - either custom or default ones
@@ -107,6 +108,25 @@ fn extract_ldap_user(search_entry: &SearchEntry, config: &LdapConfig) -> Result<
         .cloned()
         .unwrap_or_default();
 
+    // Only present when the search asked for it (`*` and `+`, as single-user
+    // lookups do), and readable by the service account.
+    let password_last_set = PASSWORD_LAST_SET_ATTRIBUTES.iter().find_map(|attr| {
+        search_entry
+            .attrs
+            .get(*attr)
+            .and_then(|v| v.first())
+            .cloned()
+    });
+
+    let first_of = |attr: &str| {
+        search_entry
+            .attrs
+            .get(attr)
+            .and_then(|v| v.first())
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+    };
+
     Ok(LdapUser {
         username,
         email,
@@ -114,8 +134,21 @@ fn extract_ldap_user(search_entry: &SearchEntry, config: &LdapConfig) -> Result<
         dn,
         object_uuid,
         ssh_public_keys,
+        password_last_set,
+        sam_account_name: first_of("sAMAccountName"),
+        user_principal_name: first_of("userPrincipalName"),
+        nt_account_name: first_of(NT_ACCOUNT_NAME_ATTRIBUTE),
     })
 }
+
+/// Active Directory's name for an account as Windows reports a logon: `CORP\alice`, with the
+/// domain's NetBIOS name. Constructed, so returned only when asked for by name; a server
+/// that does not know it leaves it out.
+const NT_ACCOUNT_NAME_ATTRIBUTE: &str = "msDS-PrincipalName";
+
+/// Active Directory's, then the OpenLDAP password policy overlay's (an
+/// operational attribute, hence the `+` in single-user searches).
+const PASSWORD_LAST_SET_ATTRIBUTES: [&str; 2] = ["pwdLastSet", "pwdChangedTime"];
 
 pub async fn list_users(config: &LdapConfig) -> Result<Vec<LdapUser>> {
     let mut ldap = connect(config).await?;
@@ -206,7 +239,9 @@ async fn find_user_by_filter(
                 base_dn,
                 Scope::Subtree,
                 filter,
-                vec!["*", "+"], // Request all user attributes (*) and operational attributes (+)
+                // All user attributes (*) and operational attributes (+), and Active
+                // Directory's constructed `DOMAIN\name`, which neither includes.
+                vec!["*", "+", NT_ACCOUNT_NAME_ATTRIBUTE],
             )
             .await
             .map_err(|e| LdapError::QueryFailed(e.to_string()))?
@@ -247,7 +282,15 @@ pub async fn find_user_by_uuid(
     object_uuid: &Uuid,
 ) -> Result<Option<LdapUser>> {
     let mut ldap = connect(config).await?;
+    find_user_by_uuid_on(&mut ldap, config, object_uuid).await
+}
 
+/// [`find_user_by_uuid`] on a connection the caller has already bound.
+pub(crate) async fn find_user_by_uuid_on(
+    ldap: &mut ldap3::Ldap,
+    config: &LdapConfig,
+    object_uuid: &Uuid,
+) -> Result<Option<LdapUser>> {
     // Convert UUID to different formats for searching
     // OpenLDAP uses standard UUID string format (with dashes)
     let uuid_str = object_uuid.to_string();
@@ -270,7 +313,7 @@ pub async fn find_user_by_uuid(
         // we try to query with multiple values OR'ed
 
         if let Some(user) = find_user_by_filter(
-            &mut ldap,
+            ldap,
             config,
             &format!("(&{user_filter}({custom_uuid_attr}={uuid_str}))"),
         )
@@ -281,7 +324,7 @@ pub async fn find_user_by_uuid(
 
         // Active Directory
         if let Some(user) = find_user_by_filter(
-            &mut ldap,
+            ldap,
             config,
             &format!("(&{user_filter}({custom_uuid_attr}={binary_guid_str}))"),
         )
@@ -291,7 +334,7 @@ pub async fn find_user_by_uuid(
         }
     } else {
         if let Some(user) = find_user_by_filter(
-            &mut ldap,
+            ldap,
             config,
             // OpenLDAP style
             &format!("(&{user_filter}(entryUUID={uuid_str}))"),
@@ -302,7 +345,7 @@ pub async fn find_user_by_uuid(
         }
 
         if let Some(user) = find_user_by_filter(
-            &mut ldap,
+            ldap,
             config,
             &format!("(&{user_filter}(objectGUID={uuid_str}))"),
         )
@@ -312,7 +355,7 @@ pub async fn find_user_by_uuid(
         }
 
         if let Some(user) = find_user_by_filter(
-            &mut ldap,
+            ldap,
             config,
             // Active Directory
             &format!("(&{user_filter}(objectGUID={binary_guid_str}))"),
@@ -329,10 +372,10 @@ pub async fn find_user_by_uuid(
 
 #[cfg(test)]
 mod tests {
-    use warpgate_tls::TlsMode;
+    use warpgate_tls::{TlsCryptoLevel, TlsMode};
 
     use super::username_filter;
-    use crate::types::{LdapConfig, LdapUsernameAttribute};
+    use crate::types::{LdapConfig, LdapTls, LdapUsernameAttribute};
 
     fn config() -> LdapConfig {
         LdapConfig {
@@ -340,7 +383,7 @@ mod tests {
             port: 389,
             bind_dn: String::new(),
             bind_password: String::new(),
-            tls_mode: TlsMode::Preferred,
+            tls: LdapTls::new(TlsMode::Preferred, TlsCryptoLevel::Normal),
             tls_verify: true,
             base_dns: vec!["dc=example,dc=com".into()],
             user_filter: "(objectClass=person)".into(),

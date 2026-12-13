@@ -18,8 +18,8 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 ## SSH protocol
 
 * Only secure kex and encryption is allowed by default.
-* Per-target \`Allow insecure algorithms\` re-enables legacy DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets.
-* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow insecure algorithms\`.
+* Per-target \`Crypto level\`: \`Allow legacy algorithms\` re-enables DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets; \`Post-quantum key exchange only\` restricts key exchange to ML-KEM and sntrup761 hybrids.
+* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow legacy algorithms\`; post-quantum only needs OpenSSH 8.5+.
 
 ## Supported Warpgate credentials
 
@@ -138,8 +138,10 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 
 ## Warpgate ↔ client
 
-* The client connects over NLA/CredSSP.
+* The client connects over TLS, without NLA: the username (\`user:target\`) and password arrive in the RDP logon info and are checked once the connection is established.
+* A client that sends no password (mstsc without a saved credential) gets Warpgate's sign-in screen instead, where the password is checked the same way: three attempts per connection, each counted towards lockout.
 * Authentication always starts with a password, other credentials (OTP / web approval) are then collected over a visual UI.
+* The target is told the client's keyboard layout, so keys type what they say on the client's keyboard.
 
 ## RDP protocol
 

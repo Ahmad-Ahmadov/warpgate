@@ -1,22 +1,11 @@
 <script lang="ts">
+    import Menu from 'ui/Menu.svelte'
+    import 'ui/layout.css'
     import {
         faComputer,
         faEllipsisVertical,
         faTicket,
     } from '@fortawesome/free-solid-svg-icons'
-    import {
-        Alert,
-        Button,
-        ButtonGroup,
-        Dropdown,
-        DropdownItem,
-        DropdownMenu,
-        DropdownToggle,
-        FormGroup,
-        Modal,
-        ModalBody,
-        ModalFooter,
-    } from '@sveltestrap/sveltestrap'
     import {
         ApprovalScope,
         api,
@@ -24,17 +13,22 @@
         type TicketRequest,
     } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
-    import AsyncButton from 'common/AsyncButton.svelte'
     import {
         loadPendingRequests,
         watchPendingRequests,
     } from 'common/approvalRequests'
     import DelayedSpinner from 'common/DelayedSpinner.svelte'
+    import Countdown from 'common/Countdown.svelte'
     import { formatDurationAsHumantime } from 'common/duration'
     import EmptyState from 'common/EmptyState.svelte'
     import { errorStatus, stringifyError } from 'common/errors'
-    import RelativeDate from 'common/RelativeDate.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import Fa from 'svelte-fa'
+    import Badge from 'ui/Badge.svelte'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
+    import Modal from 'ui/Modal.svelte'
+    import RelativeDate from 'ui/RelativeDate.svelte'
 
     // One inbox entry, whichever kind of request produced it. `at` is the
     // shared sort key so both kinds interleave chronologically, and `key`
@@ -187,11 +181,16 @@
     <h1>requests</h1>
 </div>
 
+<OnboardingHint>
+    When your user requests a ticket or a just-in-time session approval, the
+    request will appear here.
+</OnboardingHint>
+
 {#if !canSeeSessions && !canManageTickets}
-    <Alert color="warning">You have no permission to view requests.</Alert>
+    <Callout tone="warning">You have no permission to view requests.</Callout>
 {:else}
     {#if error}
-        <Alert color="danger">{error}</Alert>
+        <Callout tone="danger" title="Something went wrong">{error}</Callout>
     {/if}
 
     {#if !loaded}
@@ -201,18 +200,24 @@
             <EmptyState title="Nothing right now" />
         {/if}
 
-        <div class="list-group list-group-flush">
+        <div class="request-list">
             {#each entries as entry (entry.key)}
-                <div class="list-group-item d-flex align-items-center gap-4">
+                <div class="request-row">
                     {#if entry.kind === 'session'}
-                        <Fa icon={faComputer} fw />
-                        <div>
+                        <span class="request-icon">
+                            <Fa icon={faComputer} fw />
+                        </span>
+                        <div class="request-body">
                             <div>
                                 <strong>{entry.session.username}</strong>
                                 <span class="text-muted">
                                     is connecting to
                                 </span>
                                 <strong>{entry.session.target}</strong>
+                                {#if entry.session.account}
+                                    <span class="text-muted">as</span>
+                                    <strong>{entry.session.account}</strong>
+                                {/if}
                             </div>
                             <div class="small text-muted">
                                 {#if entry.session.address}
@@ -221,13 +226,39 @@
                                 {/if}
                                 <RelativeDate date={entry.session.started} />
                             </div>
+                            {#if entry.session.policyName}
+                                <!-- An access policy asked for this one: why, until when, and by whom. -->
+                                <div class="policy">
+                                    <Badge tone="warning">Policy: {entry.session.policyName}</Badge>
+                                    <span>{entry.session.reason}</span>
+                                </div>
+                                <div class="small text-muted">
+                                    {#if entry.session.expiresAt}
+                                        Answer within
+                                        <Countdown until={entry.session.expiresAt} />.
+                                    {/if}
+                                    {#if entry.session.validForSeconds}
+                                        An approval lets one connection start for
+                                        {formatDurationAsHumantime(
+                                            entry.session.validForSeconds,
+                                        )}.
+                                    {/if}
+                                    {#if entry.session.approvers}
+                                        Approvers: {entry.session.approvers}.
+                                    {/if}
+                                    {#if !entry.session.canApprove}
+                                        You cannot approve this one: it is your own
+                                        request, or you are not one of its approvers.
+                                    {/if}
+                                </div>
+                            {/if}
                         </div>
 
-                        <div class="ms-auto d-flex align-items-center">
-                            <ButtonGroup>
-                                {#if entry.session.cachingGraceSeconds}
-                                    <AsyncButton
-                                        color="success"
+                        <div class="request-actions">
+                            <div class="btn-row">
+                                {#if entry.session.cachingGraceSeconds && !entry.session.policyName}
+                                    <Button
+                                        variant="primary"
                                         click={() =>
                                         approveSession(
                                             entry.session,
@@ -238,40 +269,39 @@
                                         {formatDurationAsHumantime(
                                             entry.session.cachingGraceSeconds,
                                         )}
-                                    </AsyncButton>
-                                    <Dropdown class="btn-group">
-                                        <DropdownToggle
-                                            color="success"
-                                            class="px-3"
-                                        >
-                                            <Fa icon={faEllipsisVertical} />
-                                        </DropdownToggle>
-
-                                        <DropdownMenu end>
-                                            <DropdownItem
-                                                onclick={() => approveSession(
-                                                    entry.session,
-                                                    ApprovalScope.AllTargets,
-                                                )}
-                                            >
-                                                Approve for all targets for
-                                                {formatDurationAsHumantime(
-                                                    entry.session.cachingGraceSeconds,
-                                                )}
-                                            </DropdownItem>
-                                            <DropdownItem
-                                                onclick={() => approveSession(
-                                                    entry.session,
-                                                    ApprovalScope.Once,
-                                                )}
-                                            >
-                                                Approve this time only
-                                            </DropdownItem>
-                                        </DropdownMenu>
-                                    </Dropdown>
+                                    </Button>
+                                    <Menu
+                                        label="More approve options"
+                                        align="end"
+                                        groups={[
+                                            {
+                                                items: [
+                                                    {
+                                                        id: 'all',
+                                                        label: `Approve for all targets for ${formatDurationAsHumantime(entry.session.cachingGraceSeconds)}`,
+                                                        onselect: () =>
+                                                            approveSession(
+                                                                entry.session,
+                                                                ApprovalScope.AllTargets,
+                                                            ),
+                                                    },
+                                                    {
+                                                        id: 'once',
+                                                        label: 'Approve this time only',
+                                                        onselect: () =>
+                                                            approveSession(
+                                                                entry.session,
+                                                                ApprovalScope.Once,
+                                                            ),
+                                                    },
+                                                ],
+                                            },
+                                        ]}
+                                    />
                                 {:else}
-                                    <AsyncButton
-                                        color="success"
+                                    <Button
+                                        variant="primary"
+                                        disabled={!entry.session.canApprove}
                                         click={() =>
                                         approveSession(
                                             entry.session,
@@ -279,19 +309,21 @@
                                         )}
                                     >
                                         Approve
-                                    </AsyncButton>
+                                    </Button>
                                 {/if}
-                                <AsyncButton
-                                    color="danger"
+                                <Button
+                                    variant="destructive"
                                     click={() => rejectSession(entry.session)}
                                 >
                                     Reject
-                                </AsyncButton>
-                            </ButtonGroup>
+                                </Button>
+                            </div>
                         </div>
                     {:else}
-                        <Fa icon={faTicket} fw />
-                        <div>
+                        <span class="request-icon">
+                            <Fa icon={faTicket} fw />
+                        </span>
+                        <div class="request-body">
                             <div>
                                 <strong>
                                     {entry.ticket.username ?? entry.ticket.userId}
@@ -318,24 +350,26 @@
                             </div>
                         </div>
 
-                        <ButtonGroup class="ms-auto">
-                            <AsyncButton
-                                color="success"
-                                click={() => approveTicket(entry.ticket)}
-                            >
-                                Approve
-                            </AsyncButton>
-                            <Button
-                                color="danger"
-                                onclick={() => {
-                                    denyModalRequest = entry.ticket
-                                    denyReason = ''
-                                    denyError = undefined
-                                }}
-                            >
-                                Reject
-                            </Button>
-                        </ButtonGroup>
+                        <div class="request-actions">
+                            <div class="btn-row">
+                                <Button
+                                    variant="primary"
+                                    click={() => approveTicket(entry.ticket)}
+                                >
+                                    Approve
+                                </Button>
+                                <Button
+                                    variant="destructive"
+                                    onclick={() => {
+                                        denyModalRequest = entry.ticket
+                                        denyReason = ''
+                                        denyError = undefined
+                                    }}
+                                >
+                                    Reject
+                                </Button>
+                            </div>
+                        </div>
                     {/if}
                 </div>
             {/each}
@@ -344,46 +378,110 @@
 {/if}
 
 <Modal
-    isOpen={!!denyModalRequest}
-    toggle={() => (denyModalRequest = undefined)}
+    open={!!denyModalRequest}
+    title="Deny this ticket request?"
+    size="sm"
+    onclose={() => (denyModalRequest = undefined)}
 >
-    <ModalBody>
-        {#if denyError}
-            <Alert color="danger">{denyError}</Alert>
-        {/if}
-        {#if denyModalRequest}
-            <p>
-                Deny request from
-                <strong>
-                    {denyModalRequest.username ?? denyModalRequest.userId}
-                </strong>
-                to
-                <strong>
-                    {denyModalRequest.targetName ?? denyModalRequest.targetId}
-                </strong
-                >?
-            </p>
-            <FormGroup floating label="Reason (optional)">
-                <input
-                    type="text"
-                    bind:value={denyReason}
-                    class="form-control"
-                    placeholder="Why is this being denied?"
-                    maxlength="2000"
-                >
-            </FormGroup>
-        {/if}
-    </ModalBody>
-    <ModalFooter>
-        <AsyncButton class="modal-button" color="danger" click={denyTicket}>
-            Deny
-        </AsyncButton>
-        <Button
-            class="modal-button"
-            color="secondary"
-            onclick={() => (denyModalRequest = undefined)}
+    {#if denyError}
+        <Callout tone="danger" title="Something went wrong"
+            >{denyError}</Callout
         >
-            Cancel
-        </Button>
-    </ModalFooter>
+    {/if}
+    {#if denyModalRequest}
+        <p>
+            Deny request from
+            <strong>
+                {denyModalRequest.username ?? denyModalRequest.userId}
+            </strong>
+            to
+            <strong>
+                {denyModalRequest.targetName ?? denyModalRequest.targetId}
+            </strong
+            >?
+        </p>
+        <label class="wg-field-group">
+            <span class="wg-field-label">Reason (optional)</span>
+
+            <input
+                type="text"
+                bind:value={denyReason}
+                class="form-control"
+                placeholder="Why is this being denied?"
+                maxlength="2000"
+            >
+        </label>
+    {/if}
+
+    {#snippet footer()}
+        <Button onclick={() => (denyModalRequest = undefined)}>Cancel</Button>
+        <Button variant="destructive" click={denyTicket}>Deny</Button>
+    {/snippet}
 </Modal>
+
+<style>
+    .request-list {
+        display: flex;
+        flex-direction: column;
+    }
+
+    /*
+     * icon | body | actions. A grid rather than flex so the icon column is the
+     * same width on every row whatever glyph it holds, which is what keeps the
+     * usernames on one left edge.
+     */
+    .request-row {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        align-items: center;
+        gap: var(--wg-space-lg);
+        padding: var(--wg-space-md) 0;
+        border-bottom: var(--wg-border-width) solid var(--wg-border);
+    }
+
+    .request-row:last-child {
+        border-bottom: 0;
+    }
+
+    .request-icon {
+        display: flex;
+        align-items: center;
+        color: var(--wg-text-muted);
+    }
+
+    /*
+     * min-width: 0 is the load-bearing line. A grid item defaults to
+     * min-content width, so without it a long target name refuses to shrink
+     * and pushes the actions off the right edge instead of ellipsing.
+     */
+    .request-body {
+        min-width: 0;
+    }
+
+    /*
+     * Both branches end here, so Approve and Reject land in the same place
+     * whether the row is a session or a ticket. Previously a session wrapped
+     * them in an extra flex div and a ticket used ms-auto, and the two did not
+     * line up.
+     */
+    .request-actions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+    }
+
+    .btn-row {
+        display: flex;
+        align-items: center;
+        gap: var(--wg-space-sm);
+    }
+
+    .policy {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--wg-space-sm);
+        margin-top: var(--wg-space-xs);
+        font: var(--wg-text-body-md);
+    }
+</style>

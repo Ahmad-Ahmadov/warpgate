@@ -9,14 +9,14 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    TransactionTrait,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 use tracing::error;
 use warpgate_common::{UserSessionId, WarpgateError};
-use warpgate_db_entities::{HttpSession, UserSession};
+use warpgate_db_entities::{HttpSession, UserSession, begin_write};
 
+use crate::SsoLoginState;
 use crate::common::SessionExt;
 use crate::session::SESSION_ID_SESSION_KEY;
 
@@ -105,7 +105,7 @@ impl SharedSessionStorage {
     fn was_loaded(&self, id: &str) -> bool {
         self.recently_loaded
             .lock()
-            .map_or(false, |set| set.contains(id))
+            .is_ok_and(|set| set.contains(id))
     }
 
     /// Replaces `session`'s contents with the stored row.
@@ -184,7 +184,7 @@ impl SharedSessionStorage {
         session_id: &str,
         only_if_expired: Option<(OffsetDateTime, Duration)>,
     ) -> Result<(), WarpgateError> {
-        let transaction = self.db.begin().await?;
+        let transaction = begin_write(&self.db).await?;
         let Some(initial) = HttpSession::Entity::find_by_id(session_id.to_owned())
             .one(&transaction)
             .await?
@@ -235,7 +235,7 @@ impl SharedSessionStorage {
 
         transaction.commit().await?;
         if let Some(ended) = ended {
-            ended.emit();
+            warpgate_core::user_sessions::settle(ended, &self.db).await;
         }
         Ok(())
     }
@@ -260,7 +260,7 @@ impl SharedSessionStorage {
     ) -> Result<(), WarpgateError> {
         if let Some(id) = stored_id {
             let user_session_id = session.get_session_id();
-            let transaction = self.db.begin().await?;
+            let transaction = begin_write(&self.db).await?;
             if let Some(user_session_id) = user_session_id {
                 UserSession::lock_for_update(&transaction, user_session_id).await?;
             }
@@ -310,16 +310,34 @@ impl SessionStorage for SharedSessionStorage {
         let now = OffsetDateTime::now_utc();
         let data = serde_json::to_string(entries).map_err(InternalServerError)?;
         let user_session_id = Self::user_session_id_of(entries);
+
+        let (sso_provider, sso_subject, sso_sid) = {
+            // enforce column length for SSO state values
+            let sso = SsoLoginState::from_session_entries(entries)
+                .and_then(|state| Some((state.provider, state.subject?, state.sid)));
+            let fits = |value: &String| value.len() <= HttpSession::SSO_COLUMN_MAX_LENGTH;
+            match sso {
+                Some((provider, sub, sid)) => (
+                    Some(provider).filter(fits),
+                    Some(sub).filter(fits),
+                    sid.filter(fits),
+                ),
+                None => (None, None, None),
+            }
+        };
+
         let model = HttpSession::ActiveModel {
             id: Set(session_id.to_owned()),
             expires: Set(expires.map(|d| now + d)),
             data: Set(data),
             updated: Set(now),
-            // Mirrored out of the entries so ending, revocation and reaping
-            // query an indexed column instead of parsing JSON.
             user_session_id: Set(user_session_id),
+            // extracted from state to be indexable
+            sso_provider: Set(sso_provider),
+            sso_subject: Set(sso_subject),
+            sso_sid: Set(sso_sid),
         };
-        let transaction = self.db.begin().await.map_err(InternalServerError)?;
+        let transaction = begin_write(&self.db).await.map_err(InternalServerError)?;
 
         if let Some(id) = user_session_id {
             let parent = UserSession::lock_for_update(&transaction, id)
@@ -353,6 +371,9 @@ impl SessionStorage for SharedSessionStorage {
                             HttpSession::Column::Data,
                             HttpSession::Column::Updated,
                             HttpSession::Column::UserSessionId,
+                            HttpSession::Column::SsoProvider,
+                            HttpSession::Column::SsoSubject,
+                            HttpSession::Column::SsoSid,
                         ])
                         .to_owned(),
                 )
@@ -377,6 +398,7 @@ impl SessionStorage for SharedSessionStorage {
 mod tests {
     use sea_orm::Database;
     use uuid::Uuid;
+    use warpgate_common::UserId;
 
     use super::*;
 
@@ -403,6 +425,7 @@ mod tests {
             data: Set("{}".to_string()),
             updated: Set(past),
             user_session_id: Set(None),
+            ..Default::default()
         }
     }
 
@@ -411,7 +434,7 @@ mod tests {
         UserSession::Entity::insert(UserSession::ActiveModel {
             id: Set(id),
             username: Set(Some("alice".into())),
-            user_id: Set(Some(Uuid::new_v4())),
+            user_id: Set(Some(UserId(Uuid::new_v4()))),
             remote_address: Set("127.0.0.1:443".into()),
             started: Set(OffsetDateTime::now_utc()),
             ended: Set(None),
@@ -646,6 +669,7 @@ mod tests {
             data: Set("{}".to_string()),
             updated: Set(updated),
             user_session_id: Set(None),
+            ..Default::default()
         };
         HttpSession::Entity::insert(null_row("stale", stale))
             .exec(&s.db)

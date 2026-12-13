@@ -6,39 +6,36 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 aws-config = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
     "rt-tokio",
 ] }
 aws-credential-types = { version = "1", default-features = false }
 aws-sdk-ec2 = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
 ] }
 aws-sdk-ec2instanceconnect = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
 ] }
 aws-sdk-eks = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
 ] }
-aws-sdk-rds = { version = "1.130.0", default-features = false }
+aws-sdk-rds = { version = "1", default-features = false }
 aws-sdk-s3 = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
 ] }
 aws-sdk-sts = { version = "1", default-features = false, features = [
     "behavior-version-latest",
-    "rustls",
 ] }
 aws-sigv4 = { version = "1", default-features = false }
-aws-smithy-runtime-api = { version = "1", default-features = false }
+aws-smithy-runtime-api = { version = "1", default-features = false, features = [
+    "client",
+    "http-1x",
+] }
 aws-smithy-types = { version = "1", default-features = false, features = [
     "rt-tokio",
 ] }
-dashmap = { version = "6.2", default-features = false }
 data-encoding.workspace = true
 http.workspace = true
 poem-openapi.workspace = true
@@ -48,3 +45,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+warpgate-common = { path = "../warpgate-common", default-features = false }
+warpgate-common-cache = { path = "../warpgate-common-cache" }
+warpgate-tls = { path = "../warpgate-tls" }

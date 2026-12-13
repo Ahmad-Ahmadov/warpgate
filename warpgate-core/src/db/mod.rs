@@ -1,14 +1,16 @@
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use sea_orm::sea_query::Expr;
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ColumnTrait, ConnectOptions, Database, DatabaseConnection, EntityOrSelect, EntityTrait,
-    QueryFilter, QuerySelect,
+    ColumnTrait, ConnectOptions, Database, DatabaseConnection, DbErr, EntityOrSelect, EntityTrait,
+    QueryFilter, QuerySelect, SqlErr,
 };
 use time::OffsetDateTime;
 use tracing::error;
-use warpgate_common::helpers::fs::secure_file;
+use warpgate_common::helpers::fs::{secure_directory, secure_file};
 use warpgate_common::{GlobalParams, TargetSessionId, WarpgateConfig};
 use warpgate_db_entities::Parameters::ConfigMigrationValues;
 use warpgate_db_entities::{TargetSession, UserSession};
@@ -16,31 +18,28 @@ use warpgate_db_migrations::{migrate_database, migrate_database_down, migrate_da
 
 use crate::recordings::SessionRecordings;
 
+pub fn is_unique_violation(err: &DbErr) -> bool {
+    matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
+}
+
 /// Open a connection to the configured database without running migrations.
 pub async fn connect_to_db(
     config: &WarpgateConfig,
     params: &GlobalParams,
 ) -> Result<DatabaseConnection> {
-    let mut url = url::Url::parse(&config.store.database_url.expose_secret()[..])?;
+    let url = url::Url::parse(&config.store.database_url.expose_secret()[..])?;
 
     if url.scheme() == "sqlite" {
-        let path = url.path();
-        let mut abs_path = params.paths_relative_to().clone();
-        abs_path.push(path);
-        abs_path.push("db.sqlite3");
+        let abs_path = sqlite_db_path(&url, params.paths_relative_to())?;
 
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent)?;
+            if params.should_secure_files() {
+                secure_directory(parent)?;
+            }
         }
 
-        url.set_path(
-            abs_path
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("Failed to convert database path to string"))?,
-        );
-        url.set_query(Some("mode=rwc"));
-
-        let connection = connect_to_sqlite(url.as_str()).await?;
+        let connection = connect_to_sqlite(&abs_path).await?;
 
         if params.should_secure_files() {
             secure_file(&abs_path)?;
@@ -62,16 +61,39 @@ pub async fn connect_to_db(
     Ok(connection)
 }
 
+/// The database file for a `sqlite:` URL. The path is percent-decoded here
+/// and must reach SQLite as a filename. Passing it through another URL
+/// would decode it a second time
+fn sqlite_db_path(url: &url::Url, relative_to: &Path) -> Result<PathBuf> {
+    let path = percent_decode_str(url.path()).decode_utf8()?;
+    let mut abs_path = relative_to.to_path_buf();
+    abs_path.push(&*path);
+    abs_path.push("db.sqlite3");
+    Ok(abs_path)
+}
+
+/// Characters a URL parser changes: `%` starts an escape, `?` and `#` end
+/// the path, and spaces and control characters are trimmed or dropped
+const SQLITE_URL_ESCAPED: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'?').add(b'#');
+
+/// The `sqlite:` URL for the database that `connect_to_db` opens at
+/// `dir/db.sqlite3`
+pub fn sqlite_url(dir: &Path) -> String {
+    format!(
+        "sqlite:{}",
+        utf8_percent_encode(&dir.to_string_lossy(), SQLITE_URL_ESCAPED)
+    )
+}
+
 /// WAL mode required to allow multiple concurrent writes to wait for each other
 /// instead of failing
 #[cfg(feature = "sqlite")]
-async fn connect_to_sqlite(url: &str) -> Result<DatabaseConnection> {
-    use std::str::FromStr;
-
+async fn connect_to_sqlite(path: &Path) -> Result<DatabaseConnection> {
     use sea_orm::SqlxSqliteConnector;
     use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
-    let connect_options = SqliteConnectOptions::from_str(url)?
+    let connect_options = SqliteConnectOptions::new()
+        .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(30));
@@ -89,7 +111,7 @@ async fn connect_to_sqlite(url: &str) -> Result<DatabaseConnection> {
 }
 
 #[cfg(not(feature = "sqlite"))]
-async fn connect_to_sqlite(_url: &str) -> Result<DatabaseConnection> {
+async fn connect_to_sqlite(_path: &Path) -> Result<DatabaseConnection> {
     anyhow::bail!("SQLite support is not enabled in this build")
 }
 
@@ -114,6 +136,10 @@ pub async fn migrate_all(connection: &DatabaseConnection) -> Result<()> {
     Ok(())
 }
 
+pub async fn has_pending_migrations(connection: &DatabaseConnection) -> Result<bool> {
+    Ok(warpgate_db_migrations::has_pending_migrations(connection).await?)
+}
+
 /// Apply `steps` pending migrations.
 pub async fn migrate_up(connection: &DatabaseConnection, steps: u32) -> Result<()> {
     migrate_database_up(connection, steps).await?;
@@ -126,6 +152,36 @@ pub async fn migrate_down(connection: &DatabaseConnection, steps: u32) -> Result
     Ok(())
 }
 
+/// What the access-control migration (m00098) would do to this database, before it runs:
+/// the report of `warpgate access-migration-preview`. Writes nothing (beyond the migration
+/// tracking table, should a database have none yet).
+pub enum AccessMigrationPreview {
+    /// The report.
+    Report(String),
+    /// Earlier migrations have not run either: preview with the release before this one.
+    EarlierMigrationsPending,
+    /// It has run: its report is in Access Control, Migration review.
+    AlreadyApplied,
+}
+
+pub async fn preview_access_migration(
+    connection: &DatabaseConnection,
+) -> Result<AccessMigrationPreview> {
+    use warpgate_db_migrations::{
+        AccessControlMigrationState, access_control_migration_state,
+        preview_access_control_migration,
+    };
+    Ok(match access_control_migration_state(connection).await? {
+        AccessControlMigrationState::Pending => {
+            AccessMigrationPreview::Report(preview_access_control_migration(connection).await?)
+        }
+        AccessControlMigrationState::EarlierMigrationsPending => {
+            AccessMigrationPreview::EarlierMigrationsPending
+        }
+        AccessControlMigrationState::Applied => AccessMigrationPreview::AlreadyApplied,
+    })
+}
+
 pub async fn cleanup_db(
     db: &DatabaseConnection,
     recordings: &SessionRecordings,
@@ -133,12 +189,17 @@ pub async fn cleanup_db(
     audit_retention: &Duration,
 ) -> Result<()> {
     use warpgate_db_entities::{
-        LogEntry, Recording, SessionApprovalRequest, Ticket, TicketRequest,
+        LogEntry, ProviderSync, Recording, SessionApprovalRequest, Ticket, TicketRequest,
     };
     let audit_cutoff = OffsetDateTime::now_utc() - time::Duration::try_from(*audit_retention)?;
     let recording_cutoff = OffsetDateTime::now_utc() - time::Duration::try_from(*retention)?;
 
     SessionApprovalRequest::delete_all_before(db, audit_cutoff).await?;
+
+    ProviderSync::Entity::delete_many()
+        .filter(Expr::col(ProviderSync::Column::CheckedAt).lt(audit_cutoff))
+        .exec(db)
+        .await?;
 
     LogEntry::Entity::delete_many()
         .filter(Expr::col(LogEntry::Column::Target).eq("audit"))
@@ -251,6 +312,7 @@ mod tests {
     use sea_orm::ActiveValue::Set;
     use sea_orm::{Database, EntityTrait, PaginatorTrait};
     use uuid::Uuid;
+    use warpgate_common::UserId;
     use warpgate_db_entities::HttpSession;
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_migrations::migrate_database;
@@ -258,13 +320,13 @@ mod tests {
     use super::*;
 
     async fn open_session(db: &DatabaseConnection, node_id: Option<Uuid>) -> Uuid {
-        open_session_for_user(db, node_id, Uuid::new_v4()).await
+        open_session_for_user(db, node_id, UserId(Uuid::new_v4())).await
     }
 
     async fn open_session_for_user(
         db: &DatabaseConnection,
         node_id: Option<Uuid>,
-        user_id: Uuid,
+        user_id: UserId,
     ) -> Uuid {
         let id = Uuid::new_v4();
         UserSession::Entity::insert(UserSession::ActiveModel {
@@ -301,12 +363,13 @@ mod tests {
             data: Set("{}".into()),
             updated: Set(OffsetDateTime::now_utc()),
             user_session_id: Set(Some(warpgate_common::UserSessionId(detached_http))),
+            ..Default::default()
         })
         .exec_without_returning(&db)
         .await
         .unwrap();
 
-        UserSession::revoke_all(&db).await.unwrap();
+        crate::SessionsFilter::All.revoke(&db).await.unwrap();
 
         for id in [direct, detached_http] {
             assert!(
@@ -320,5 +383,100 @@ mod tests {
             );
         }
         assert_eq!(HttpSession::Entity::find().count(&db).await.unwrap(), 0);
+    }
+
+    fn sqlite_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![
+            "data/db",
+            "my data/db",
+            "x#y/db",
+            "100%/db",
+            "%25/db",
+            "q?r/db",
+            "caf\u{e9}/\u{65e5}\u{672c}",
+            "a/b/c/d",
+            "../data/db",
+            " padded /db ",
+            "tab\tbed/line\nbreak",
+        ];
+        if cfg!(windows) {
+            dirs.extend([
+                r"data\db",
+                r"C:\ProgramData\warpgate\db",
+                r"D:\my data\wg #1\db",
+                r"\\?\C:\ProgramData\warpgate\db",
+                r"\\server\share\warpgate\db",
+            ]);
+        } else {
+            dirs.extend(["/var/lib/warpgate/db", "/srv/my data/caf\u{e9}/db"]);
+        }
+        dirs.into_iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn sqlite_url_round_trip() {
+        let base = if cfg!(windows) {
+            Path::new(r"C:\etc\warpgate")
+        } else {
+            Path::new("/etc/warpgate")
+        };
+        for dir in sqlite_dirs() {
+            let database_url = sqlite_url(&dir);
+            let url = url::Url::parse(&database_url).unwrap();
+            let expected = base.join(&dir).join("db.sqlite3");
+            let resolved = sqlite_db_path(&url, base).unwrap();
+            assert_eq!(resolved, expected, "{database_url:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_to_db_creates_the_configured_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        let params = GlobalParams::new(base.join("warpgate.yaml"), true).unwrap();
+        for dir in ["my data/db", "caf\u{e9}/db", "%25/x#y"] {
+            for dir in [PathBuf::from(dir), base.join(dir)] {
+                let config = WarpgateConfig {
+                    store: warpgate_common::WarpgateConfigStore {
+                        database_url: warpgate_common::Secret::new(sqlite_url(&dir)),
+                        ..Default::default()
+                    },
+                };
+                let db = connect_to_db(&config, &params).await.unwrap();
+                db.close().await.unwrap();
+                let expected = base.join(&dir).join("db.sqlite3");
+                assert!(expected.is_file(), "no {expected:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_target_deletes_all_succeed() {
+        use crate::resources::{Actor, targets};
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let dir = tempfile::tempdir().unwrap();
+        let db = connect_to_sqlite(dir.path().join("db.sqlite3").as_path())
+            .await
+            .unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let mut ids = vec![];
+        for i in 0..20 {
+            let data = crate::resources::tests::target(
+                &format!("t{i}"),
+                serde_json::json!({"ssh": {"host": format!("h{i}")}}),
+            );
+            let target = targets::create(&db, Actor::Admin, &data).await.unwrap();
+            ids.push(target.skip_audit().id);
+        }
+
+        let deletes = ids.into_iter().map(|id| {
+            let db = db.clone();
+            tokio::spawn(async move { targets::delete(&db, Actor::Admin, id).await })
+        });
+        for result in futures::future::join_all(deletes).await {
+            let _ = result.unwrap().unwrap();
+        }
     }
 }

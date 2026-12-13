@@ -2,7 +2,6 @@
 //! valid password (NLA) when the credential policy still needs a TOTP or web approval.
 //! Collects that factor over the live RDP session before the target is dialed.
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,7 +19,7 @@ use warpgate_desktop_ui as ui;
 use super::protocol::{Event as ServerEvent, Input as ServerInput};
 
 /// How often the holding screen repaints (spinner animation cadence).
-const HOLD_RENDER_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const HOLD_RENDER_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Render a holding screen to the viewer and collect the interactive second factor — a
 /// TOTP typed on the viewer's keyboard, or an out-of-band web approval — until the auth
@@ -39,7 +38,6 @@ pub(super) async fn run_hold_screen(
         services,
         interactive.state_id,
         crate::PROTOCOL_NAME,
-        &interactive.username,
         interactive.remote_ip,
         &mut hold.input,
         &mut hold.painter,
@@ -196,9 +194,9 @@ pub(super) async fn run_banner_screen(
 
 /// Paints the full-screen hold-screen UI to the RDP viewer, owning the spinner tick and
 /// keeping the RDP server's desktop in step with the negotiated size. `paint` takes a UI
-/// render function (`ui::render_*`) so the prompt and "Connecting" screens go through one
-/// code path.
-struct HoldPainter {
+/// render function (`ui::render_*`) so the prompt, sign-in and "Connecting" screens go
+/// through one code path.
+pub(super) struct HoldPainter {
     tick: u64,
     screen: ui::Screen,
     /// The size the RDP server was last told to run at.
@@ -206,7 +204,7 @@ struct HoldPainter {
 }
 
 impl HoldPainter {
-    const fn new(screen: ui::Screen) -> Self {
+    pub(super) const fn new(screen: ui::Screen) -> Self {
         Self {
             tick: 0,
             screen,
@@ -214,7 +212,7 @@ impl HoldPainter {
         }
     }
 
-    const fn set_screen(&mut self, screen: ui::Screen) {
+    pub(super) const fn set_screen(&mut self, screen: ui::Screen) {
         self.screen = screen;
     }
 
@@ -226,10 +224,10 @@ impl HoldPainter {
     /// granted as-is (a size the server already runs at is ignored by it). This happens here
     /// rather than where the resize event is read because the input reader is polled inside
     /// the driver's `select!` and can be dropped mid-await, whereas `paint` runs to completion.
-    async fn paint(
+    pub(super) async fn paint(
         &mut self,
         server_in_tx: &Sender<ServerInput>,
-        render_frame: impl FnOnce(ui::Screen, u64) -> Result<Vec<u8>, Infallible>,
+        render_frame: impl FnOnce(ui::Screen, u64) -> Vec<u8>,
     ) -> Result<()> {
         if self.screen != self.server_screen {
             Self::send(
@@ -243,7 +241,7 @@ impl HoldPainter {
             self.server_screen = self.screen;
         }
 
-        let rgb = render_frame(self.screen, self.tick).unwrap_or_default();
+        let rgb = render_frame(self.screen, self.tick);
         self.tick = self.tick.wrapping_add(1);
 
         let mut bgra = Vec::with_capacity(rgb.len() / 3 * 4);
@@ -345,7 +343,7 @@ mod hold_while_tests {
     ///
     /// The hold here never resolves, which is the case that matters: the drain
     /// has to happen *during* the wait, not after it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn viewer_input_does_not_pile_up_behind_the_hold() {
         let (tx, mut events) = unbounded_channel();
         let mut screen = screen();

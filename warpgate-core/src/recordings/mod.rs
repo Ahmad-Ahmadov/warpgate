@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ActiveModelTrait, DatabaseConnection};
 use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, broadcast};
@@ -12,7 +12,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_common::helpers::fs::secure_directory;
-use warpgate_common::{GlobalParams, TargetSessionId};
+use warpgate_common::{GlobalParams, NodeId, TargetSessionId};
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Recording::{self, RecordingKind};
 mod desktop;
@@ -25,14 +25,14 @@ pub use storage::FileAccess;
 use storage::Storage;
 pub use terminal::*;
 pub use traffic::*;
-use writer::WriterShutdown;
 pub use writer::{LiveChunk, NDJsonRecordingWriter, RawRecordingWriter};
+use writer::{RecordingCompletion, WriterShutdown};
 
 /// How long `SessionRecordings::shutdown` waits
 /// (just under kubernetes default)
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
 
-const RECORDING_GENERATION: i32 = 3;
+const RECORDING_GENERATION: i32 = 4;
 
 /// The live-broadcast channel for a recording's primary data stream, keyed by
 /// recording id. Each item carries its end byte offset so a viewer can splice
@@ -69,6 +69,12 @@ pub enum Error {
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Creating recording directory {}: {source}", path.display())]
+    CreateDirectory {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
     #[error("Database: {0}")]
     Database(#[from] sea_orm::DbErr),
 
@@ -84,14 +90,14 @@ pub enum Error {
     #[error("Writer is closed")]
     Closed,
 
-    #[error("Disabled")]
-    Disabled,
-
     #[error("Invalid recording path")]
     InvalidPath,
 
     #[error("Storage backend: {0}")]
     Aws(#[from] warpgate_aws::AwsError),
+
+    #[error(transparent)]
+    Azure(#[from] warpgate_azure::AzureError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +110,7 @@ pub struct RecordingWriterOpener {
     params: GlobalParams,
     shutdown: CancellationToken,
     shutdown_tracker: TaskTracker,
+    completion: Arc<RecordingCompletion>,
 }
 
 impl RecordingWriterOpener {
@@ -136,13 +143,12 @@ impl RecordingWriterOpener {
 
         RawRecordingWriter::new(
             sink,
-            self.model.clone(),
-            self.db.clone(),
             live,
             WriterShutdown {
                 token: self.shutdown.clone(),
                 tracker: self.shutdown_tracker.clone(),
             },
+            self.completion.register_writer().await,
         )
         .await
     }
@@ -160,14 +166,16 @@ pub struct SessionRecordings {
     db: DatabaseConnection,
     live: LiveMap,
     params: GlobalParams,
+    node_id: NodeId,
     shutdown: CancellationToken,
     shutdown_tracker: TaskTracker,
 }
 
 impl SessionRecordings {
-    pub fn new(db: DatabaseConnection, params: &GlobalParams) -> Self {
+    pub fn new(db: DatabaseConnection, params: &GlobalParams, node_id: NodeId) -> Self {
         Self {
             db,
+            node_id,
             live: Arc::new(Mutex::new(HashMap::new())),
             params: params.clone(),
             shutdown: CancellationToken::new(),
@@ -198,69 +206,60 @@ impl SessionRecordings {
         Storage::load(&self.db, &self.params).await
     }
 
-    pub async fn is_enabled(&self) -> Result<bool> {
+    /// Whether [`Self::start`] would record
+    pub async fn enabled(&self) -> Result<bool> {
         Ok(Parameters::Entity::get(&self.db).await?.recordings_enable)
     }
 
-    /// Starting a recording with the same name again will append to it
-    pub async fn start<T, M>(
-        &self,
-        id: &TargetSessionId,
-        name: Option<String>,
-        metadata: M,
-    ) -> Result<T>
+    /// `None` when recording is disabled.
+    pub async fn start<T, M>(&self, id: &TargetSessionId, metadata: M) -> Result<Option<T>>
     where
         T: Recorder,
         M: Serialize + Debug,
     {
-        let storage = self.storage().await?;
-        if !storage.enabled() {
-            return Err(Error::Disabled);
+        if !self.enabled().await? {
+            return Ok(None);
         }
+        let storage = self.storage().await?;
 
-        let name = name.unwrap_or_else(|| Uuid::new_v4().to_string());
+        // A fresh name per start gives a recording's files a single writer
+        let name = Uuid::new_v4().to_string();
         // Gen 2+ recordings are folders holding fixed-name files (`data.ndjson`, and an
         // index `index.json`), so the recording path is a directory we create here.
         // On S3 this folder is a scratch copy, live-readable while the session runs and
         // dropped once each file finishes uploading.
         let folder = storage.recording_folder(id, &name);
-        tokio::fs::create_dir_all(&folder).await?;
+        tokio::fs::create_dir_all(&folder)
+            .await
+            .map_err(|source| Error::CreateDirectory {
+                path: folder.clone(),
+                source,
+            })?;
         if self.params.should_secure_files() {
             secure_directory(&folder)?;
         }
 
         let model = {
-            let db = &self.db;
-            let existing = Recording::Entity::find()
-                .filter(
-                    Recording::Column::SessionId
-                        .eq(id.0)
-                        .and(Recording::Column::Name.eq(name.clone()))
-                        .and(Recording::Column::Kind.eq(T::kind())),
-                )
-                .one(db)
-                .await?;
-            if let Some(e) = existing {
-                e
-            } else {
-                use sea_orm::ActiveValue::Set;
-                info!(%name, ?metadata, path=?folder, "Recording session {}", id);
-                let values = Recording::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    started: Set(OffsetDateTime::now_utc()),
-                    session_id: Set(*id),
-                    name: Set(name.clone()),
-                    kind: Set(T::kind()),
-                    metadata: Set(serde_json::to_string(&metadata)?),
-                    generation: Set(RECORDING_GENERATION),
-                    ..Default::default()
-                };
-                values.insert(db).await.map_err(Error::Database)?
+            use sea_orm::ActiveValue::Set;
+            info!(%name, ?metadata, path=?folder, "Recording session {}", id);
+            Recording::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                started: Set(OffsetDateTime::now_utc()),
+                session_id: Set(*id),
+                name: Set(name),
+                kind: Set(T::kind()),
+                metadata: Set(serde_json::to_string(&metadata)?),
+                generation: Set(RECORDING_GENERATION),
+                node_id: Set(Some(self.node_id)),
+                ..Default::default()
             }
+            .insert(&self.db)
+            .await?
         };
 
         let opener = RecordingWriterOpener {
             storage,
+            completion: RecordingCompletion::new(self.db.clone(), model.id),
             model,
             db: self.db.clone(),
             live: self.live.clone(),
@@ -269,7 +268,12 @@ impl SessionRecordings {
             shutdown_tracker: self.shutdown_tracker.clone(),
         };
 
-        T::new(&opener).await
+        // Held until every file is open, so a recorder that fails or is cancelled
+        // half-way cannot let its first file end the recording.
+        let construction = opener.completion.register_writer().await;
+        let recorder = T::new(&opener).await?;
+        construction.finished(None).await?;
+        Ok(Some(recorder))
     }
 
     pub async fn subscribe_live(&self, id: &Uuid) -> Option<broadcast::Receiver<LiveChunk>> {
@@ -292,3 +296,7 @@ impl SessionRecordings {
         Ok(self.storage().await?.access(recording, file))
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
+mod tests;

@@ -7,7 +7,7 @@ replicaCount: 1
 image:
   repository: ghcr.io/warp-tech/warpgate
   pullPolicy: IfNotPresent
-  tag: "0.29.0"
+  tag: "0.32.0"
 
 # References to Kubernetes secrets for pulling images (if using a private registry)
 imagePullSecrets: []
@@ -45,6 +45,16 @@ securityContext: {}
   # runAsNonRoot: true
   # runAsUser: 1000
 
+# Readiness probe for the Warpgate container. When empty, the chart runs
+# `warpgate healthcheck`, which sends an HTTPS request to the http listener.
+# A value here replaces the default probe completely (it is not merged with it).
+# Example: a plain TCP check:
+readinessProbe: {}
+  # tcpSocket:
+  #   port: http
+  # periodSeconds: 10
+  # timeoutSeconds: 5
+
 # Resource requests/limits for the Warpgate container
 resources: {}
   # limits:
@@ -64,10 +74,9 @@ affinity: {}
 #
 # Expected keys: client-ed25519, client-rsa, host-ed25519, host-rsa.
 #
-# job mode: copied to /data/ssh-keys, where the old config's `ssh.keys` still
-#   points, and mirrored into the database on start. Remove the `ssh.keys`
-#   option, the files and this value to finish the switch.
-# podinit mode: imported into the database by setup on every start.
+# Copied to /data/ssh-keys on every start, where an old config's `ssh.keys`
+# still points, and imported into the database by setup. Remove the `ssh.keys`
+# option, the files and this value to finish the switch.
 ssh_keys_secret: ""
 
 # Secret containing TLS certs (tls.key, tls.crt)
@@ -79,6 +88,7 @@ overrides_config: ""
 
 # Space-separated list of environment variable names to substitute in the config
 # Example: "FOO BAR" → replaces $FOO and $BAR from pod environment
+# Substituted in order: a value may reference variables listed after it
 config_env_var_replace: ""
 
 # Environment variables for the main Warpgate container, mapped from Secrets.
@@ -150,10 +160,9 @@ postgresql:
 setup:
   enabled: true
 
-  # Setup mode:
-  # - job: (recommended) one-time Kubernetes Job runs setup
-  # - podinit: initContainer mode (use only if you don't persist data via PVC)
-  type: "job"
+  # Deprecated and ignored: setup always runs in an init container, which
+  # generates the config on an empty volume and initialises an empty database.
+  # type: "job"
 
   # Secret containing initial admin password
   # Format: <secret-name>/<key>
@@ -172,6 +181,10 @@ setup:
   pgsql: 55432
   kubernetes: 0
   # kubernetes: 6443
+  rdp: 0
+  # rdp: 3389
+  vnc: 0
+  # vnc: 5900
 
   # Resources for init container (runs setup)
   resources: {}
@@ -193,6 +206,10 @@ service:
     pgsql: 55432
     kubernetes: 0
     # kubernetes: 6443
+    rdp: 0
+    # rdp: 3389
+    vnc: 0
+    # vnc: 5900
 
 # Ingress configuration
 ingress:

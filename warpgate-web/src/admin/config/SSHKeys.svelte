@@ -1,15 +1,20 @@
 <script lang="ts">
-    import { Alert, Badge, Button } from '@sveltestrap/sveltestrap'
     import {
         api,
         type SSHClientKey,
         type SSHClientKeyKind,
         type SSHKnownHost,
     } from 'admin/lib/api'
+    import ManagedObjectStatus from 'admin/lib/ManagedObjectStatus.svelte'
     import { adminPermissions } from 'admin/lib/store'
     import CopyableTextArea from 'common/CopyableTextArea.svelte'
     import { stringifyError } from 'common/errors'
     import InfoBox from 'common/InfoBox.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
+    import { isSecretRef } from 'common/SecretRefInput.svelte'
+    import Badge from 'ui/Badge.svelte'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
     import ClientKeyModal from './ClientKeyModal.svelte'
     import GenerateClientKeyModal from './GenerateClientKeyModal.svelte'
 
@@ -61,8 +66,19 @@
                 })
                 return
             }
+            // Upstream #2185: a reference is stored as such and resolved on use.
+            if (isSecretRef(secretKey)) {
+                await api.importSshOwnKeyReference({
+                    importSshClientKeyReferenceRequest: {
+                        label,
+                        reference: secretKey,
+                        isDefault,
+                    },
+                })
+                return
+            }
             await api.importSshOwnKey({
-                importSSHClientKeyRequest: { label, secretKey, isDefault },
+                importSshClientKeyRequest: { label, secretKey, isDefault },
             })
         })
     }
@@ -87,20 +103,30 @@
 <div class="page-summary-bar">
     <h1>SSH keys</h1>
     <div class="d-flex gap-2 ms-auto">
-        {#if $adminPermissions.configEdit}
-            <Button color="primary" onclick={() => (generateModalOpen = true)}>
+        {#if $adminPermissions.sshKeysCreate}
+            <Button
+                variant="primary"
+                onclick={() => (generateModalOpen = true)}
+            >
                 Generate
             </Button>
-            <Button color="secondary" onclick={openImportKey}> Import </Button>
+            <Button variant="secondary" onclick={openImportKey}>
+                Import
+            </Button>
         {/if}
     </div>
 </div>
 
 {#if error}
-    <Alert color="danger">{error}</Alert>
+    <Callout tone="danger" title="Something went wrong">{error}</Callout>
 {/if}
 
 {#if clientKeys}
+    <OnboardingHint>
+        These are Warpgate's internal SSH private keys that it uses to connect
+        to SSH targets. You can import your existing private keys if needed.
+    </OnboardingHint>
+
     <InfoBox>
         Add one of these keys to the targets'
         <code>authorized_keys</code>
@@ -110,32 +136,49 @@
     <div class="list-group list-group-flush">
         {#each clientKeys as key (key.id)}
             <div class="list-group-item px-0">
-                <div class="d-flex align-items-center gap-2">
+                <div class="d-flex align-items-center gap-2 mb-2">
                     <strong>{key.label}</strong>
                     {#if key.isDefault}
-                        <Badge color="primary">Default</Badge>
+                        <Badge tone="primary">Default</Badge>
                     {/if}
-                    {#if $adminPermissions.configEdit}
-                        <Button
-                            class="ms-auto"
-                            color="link px-0"
-                            onclick={e => {
-                                e.preventDefault()
-                                openEditKey(key)
-                            }}
-                        >
-                            Edit
-                        </Button>
-                        <Button
-                            class="ms-3"
-                            color="link px-0"
-                            onclick={e => {
-                                e.preventDefault()
-                                deleteKey(key)
-                            }}
-                        >
-                            Delete
-                        </Button>
+                    {#if key.secretBackend}
+                        <Badge mono>From {key.secretBackend}</Badge>
+                    {/if}
+                    <ManagedObjectStatus
+                        class="ms-auto"
+                        provider={key.provider}
+                        release={async () => {
+                            await api.releaseSshOwnKey(key)
+                            await load()
+                        }}
+                    />
+                    {#if !key.provider}
+                        {#if $adminPermissions.sshKeysEdit}
+                            <Button
+                                class="ms-auto"
+                                variant="ghost"
+                                onclick={e => {
+                                    e.preventDefault()
+                                    openEditKey(key)
+                                }}
+                            >
+                                Edit
+                            </Button>
+                        {/if}
+                        {#if $adminPermissions.sshKeysDelete}
+                            <Button
+                                class={$adminPermissions.sshKeysEdit
+                                    ? 'ms-3'
+                                    : 'ms-auto'}
+                                variant="ghost"
+                                onclick={e => {
+                                    e.preventDefault()
+                                    deleteKey(key)
+                                }}
+                            >
+                                Delete
+                            </Button>
+                        {/if}
                     {/if}
                 </div>
                 <CopyableTextArea label="Public key" value={key.publicKey} />
@@ -174,7 +217,7 @@
 
                     <Button
                         class="ms-auto"
-                        color="link px-0"
+                        variant="ghost"
                         onclick={e => {
                             e.preventDefault()
                             deleteHost(host)

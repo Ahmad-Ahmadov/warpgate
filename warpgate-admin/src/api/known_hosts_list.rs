@@ -7,6 +7,7 @@ use russh::keys::{Algorithm, PublicKey};
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
 use uuid::Uuid;
 use warpgate_common::{AdminPermission, WarpgateError};
+use warpgate_core::resources::audit;
 use warpgate_db_entities::KnownHost;
 
 use super::AdminContext;
@@ -28,6 +29,7 @@ enum AddSshKnownHostResponse {
 #[derive(Object)]
 struct AddSshKnownHostRequest {
     host: String,
+    #[oai(validator(minimum(value = "1"), maximum(value = "65535")))]
     port: i32,
     key_type: String,
     key_base64: String,
@@ -62,6 +64,7 @@ impl Api {
         }
         .insert(db)
         .await?;
+        audit::created(db, admin.changed_by(), &model).await;
         Ok(AddSshKnownHostResponse::Ok(Json(model)))
     }
 

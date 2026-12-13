@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.28.5-14-g4f033556-modified"
+    "version": "v0.31.1-20-g2ad9d52f0-modified"
   },
   "servers": [
     {
@@ -75,6 +75,9 @@
       "post": {
         "responses": {
           "201": {
+            "description": ""
+          },
+          "403": {
             "description": ""
           }
         },
@@ -231,9 +234,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -434,7 +434,7 @@
       }
     },
     "/sso/logout": {
-      "get": {
+      "post": {
         "responses": {
           "200": {
             "description": "",
@@ -471,6 +471,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": ""
           }
         },
         "security": [
@@ -532,6 +535,35 @@
         "operationId": "start_sso"
       }
     },
+    "/sso/providers/{name}/backchannel-logout": {
+      "post": {
+        "summary": "OpenID Connect Back-Channel Logout endpoint, called by the identity\nprovider when a user's session there ends.",
+        "parameters": [
+          {
+            "name": "name",
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": ""
+          },
+          "400": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "operationId": "sso_backchannel_logout"
+      }
+    },
     "/profile/credentials": {
       "get": {
         "responses": {
@@ -544,9 +576,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -586,8 +615,15 @@
               }
             }
           },
-          "401": {
-            "description": ""
+          "409": {
+            "description": "The account's password belongs to the directory.",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "422": {
             "description": "",
@@ -604,9 +640,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -639,15 +672,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -677,9 +704,6 @@
           "204": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           },
@@ -688,9 +712,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -724,17 +745,11 @@
               }
             }
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -764,9 +779,6 @@
           "204": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "403": {
             "description": ""
           },
@@ -775,9 +787,6 @@
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -810,15 +819,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -848,17 +851,11 @@
           "200": {
             "description": ""
           },
-          "401": {
-            "description": ""
-          },
           "404": {
             "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -884,9 +881,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -933,15 +927,9 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
-          {
-            "TokenSecurityScheme": []
-          },
           {
             "CookieSecurityScheme": []
           },
@@ -969,9 +957,6 @@
         ],
         "responses": {
           "204": {
-            "description": ""
-          },
-          "401": {
             "description": ""
           },
           "404": {
@@ -1066,9 +1051,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -1110,9 +1092,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           },
           "404": {
             "description": ""
@@ -1157,9 +1136,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           },
           "404": {
             "description": ""
@@ -1214,9 +1190,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "description": ""
           }
         },
         "security": [
@@ -1250,9 +1223,6 @@
         ],
         "responses": {
           "204": {
-            "description": ""
-          },
-          "401": {
             "description": ""
           },
           "404": {
@@ -1317,6 +1287,70 @@
         "operationId": "get_ticket_request_targets"
       }
     },
+    "/targets/{target_id}/accounts": {
+      "get": {
+        "summary": "The accounts the signed-in user may connect to a target as: the ones Access Control\nauthorized for them there. Authorized as starting a session is, and only ever about\nthe user's own accounts.",
+        "parameters": [
+          {
+            "name": "target_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user's own accounts on the target, in the order they were assigned. Empty on a\nprotocol with no remote accounts.",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TargetAccount"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The user has no account to use on the target, and why.",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          },
+          {
+            "ClusterSecurityScheme": []
+          }
+        ],
+        "operationId": "get_target_accounts"
+      }
+    },
     "/web-ssh/sessions": {
       "post": {
         "requestBody": {
@@ -1335,7 +1369,7 @@
             "content": {
               "application/json; charset=utf-8": {
                 "schema": {
-                  "$ref": "#/components/schemas/WebSshSessionCreated"
+                  "$ref": "#/components/schemas/WebClientSessionCreated"
                 }
               }
             }
@@ -1388,7 +1422,7 @@
             "content": {
               "application/json; charset=utf-8": {
                 "schema": {
-                  "$ref": "#/components/schemas/WebSshSessionInfo"
+                  "$ref": "#/components/schemas/WebClientSessionInfo"
                 }
               }
             }
@@ -1428,9 +1462,6 @@
           "204": {
             "description": ""
           },
-          "403": {
-            "description": ""
-          },
           "404": {
             "description": ""
           }
@@ -1467,7 +1498,7 @@
             "content": {
               "application/json; charset=utf-8": {
                 "schema": {
-                  "$ref": "#/components/schemas/WebDesktopSessionCreated"
+                  "$ref": "#/components/schemas/WebClientSessionCreated"
                 }
               }
             }
@@ -1520,7 +1551,7 @@
             "content": {
               "application/json; charset=utf-8": {
                 "schema": {
-                  "$ref": "#/components/schemas/WebDesktopSessionInfo"
+                  "$ref": "#/components/schemas/WebClientSessionInfo"
                 }
               }
             }
@@ -1558,9 +1589,6 @@
         ],
         "responses": {
           "204": {
-            "description": ""
-          },
-          "403": {
             "description": ""
           },
           "404": {
@@ -1648,7 +1676,11 @@
           "tickets_delete",
           "config_edit",
           "admin_roles_manage",
-          "ticket_requests_manage"
+          "ticket_requests_manage",
+          "gitops_manage",
+          "ssh_keys_create",
+          "ssh_keys_edit",
+          "ssh_keys_delete"
         ],
         "properties": {
           "targets_create": {
@@ -1706,6 +1738,18 @@
             "type": "boolean"
           },
           "ticket_requests_manage": {
+            "type": "boolean"
+          },
+          "gitops_manage": {
+            "type": "boolean"
+          },
+          "ssh_keys_create": {
+            "type": "boolean"
+          },
+          "ssh_keys_edit": {
+            "type": "boolean"
+          },
+          "ssh_keys_delete": {
             "type": "boolean"
           }
         }
@@ -1860,6 +1904,11 @@
           "target_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The target account to sign in as, among those Access Control authorized for the user\nthere (see `get_target_accounts`): only ever one of their own. Needed when they have\nseveral."
           }
         }
       },
@@ -1904,6 +1953,7 @@
           "sso",
           "credential_policy",
           "ldap_linked",
+          "ldap_password",
           "password_policy"
         ],
         "properties": {
@@ -1939,6 +1989,10 @@
           },
           "ldap_linked": {
             "type": "boolean"
+          },
+          "ldap_password": {
+            "type": "boolean",
+            "description": "The password is the directory's, checked by binding to the LDAP\nserver, and is changed there."
           },
           "password_policy": {
             "$ref": "#/components/schemas/PasswordPolicy"
@@ -2047,8 +2101,7 @@
         "type": "object",
         "title": "ExistingSsoCredential",
         "required": [
-          "id",
-          "email"
+          "id"
         ],
         "properties": {
           "id": {
@@ -2059,6 +2112,9 @@
             "type": "string"
           },
           "email": {
+            "type": "string"
+          },
+          "subject": {
             "type": "string"
           }
         }
@@ -2086,6 +2142,27 @@
             "type": "string"
           },
           "rdp": {
+            "type": "string"
+          }
+        }
+      },
+      "GitopsSyncInfo": {
+        "type": "object",
+        "title": "GitopsSyncInfo",
+        "description": "The latest GitOps sync",
+        "required": [
+          "status",
+          "started_at"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/SyncStatus"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
             "type": "string"
           }
         }
@@ -2118,6 +2195,7 @@
           "password_login_mode",
           "authorized_via_ticket",
           "authorized_via_sso_with_single_logout",
+          "local_logout_disabled",
           "own_credential_management_allowed",
           "ticket_self_service_enabled",
           "ticket_require_description",
@@ -2148,6 +2226,9 @@
           "external_hosts": {
             "$ref": "#/components/schemas/ExternalHostsInfo"
           },
+          "control_plane_host": {
+            "type": "string"
+          },
           "ports": {
             "$ref": "#/components/schemas/PortsInfo"
           },
@@ -2158,6 +2239,9 @@
             "type": "boolean"
           },
           "authorized_via_sso_with_single_logout": {
+            "type": "boolean"
+          },
+          "local_logout_disabled": {
             "type": "boolean"
           },
           "own_credential_management_allowed": {
@@ -2221,11 +2305,25 @@
           "show_session_menu": {
             "type": "boolean"
           },
+          "logo_etag": {
+            "type": "string"
+          },
           "config_warnings": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "gitops_sync": {
+            "description": "For admins, while a GitOps source is configured or files are pushed\nthrough the API",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/GitopsSyncInfo"
+              },
+              {
+                "description": "For admins, while a GitOps source is configured or files are pushed\nthrough the API"
+              }
+            ]
           }
         }
       },
@@ -2563,6 +2661,9 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SsoProviderKind"
+          },
+          "supports_subject_matching": {
+            "type": "boolean"
           }
         }
       },
@@ -2598,6 +2699,47 @@
             "type": "string"
           }
         }
+      },
+      "TargetAccount": {
+        "type": "object",
+        "title": "TargetAccount",
+        "description": "An account the signed-in user may connect to a target as.",
+        "required": [
+          "id",
+          "account",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The target account: send it back as `account_id` to connect as it."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account, as the target is signed in to with it."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TargetAccountKind"
+          }
+        }
+      },
+      "TargetAccountKind": {
+        "type": "string",
+        "description": "What kind of identity an account is.",
+        "enum": [
+          "local",
+          "domain",
+          "directory"
+        ]
+      },
+      "SyncStatus": {
+        "type": "string",
+        "enum": [
+          "Applied",
+          "Unchanged",
+          "Failed"
+        ]
       },
       "TargetClickAction": {
         "type": "string",
@@ -2643,6 +2785,10 @@
           },
           "external_host": {
             "type": "string"
+          },
+          "default_http_path": {
+            "type": "string",
+            "description": "Initial HTTP path, query and fragment, omitted for the bare root path."
           },
           "group": {
             "$ref": "#/components/schemas/GroupInfo"
@@ -2804,6 +2950,10 @@
           },
           "kind": {
             "$ref": "#/components/schemas/TargetKind"
+          },
+          "ticket_max_duration_seconds": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -2871,9 +3021,9 @@
           }
         }
       },
-      "WebDesktopSessionCreated": {
+      "WebClientSessionCreated": {
         "type": "object",
-        "title": "WebDesktopSessionCreated",
+        "title": "WebClientSessionCreated",
         "required": [
           "session_id"
         ],
@@ -2884,38 +3034,9 @@
           }
         }
       },
-      "WebDesktopSessionInfo": {
+      "WebClientSessionInfo": {
         "type": "object",
-        "title": "WebDesktopSessionInfo",
-        "required": [
-          "target_name",
-          "target_kind"
-        ],
-        "properties": {
-          "target_name": {
-            "type": "string"
-          },
-          "target_kind": {
-            "$ref": "#/components/schemas/TargetKind"
-          }
-        }
-      },
-      "WebSshSessionCreated": {
-        "type": "object",
-        "title": "WebSshSessionCreated",
-        "required": [
-          "session_id"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      },
-      "WebSshSessionInfo": {
-        "type": "object",
-        "title": "WebSshSessionInfo",
+        "title": "WebClientSessionInfo",
         "required": [
           "target_name",
           "target_kind"
@@ -2933,8 +3054,8 @@
     "securitySchemes": {
       "ClusterSecurityScheme": {
         "type": "apiKey",
-        "description": "Requests forwarded by a cluster peer authenticate with the cluster token\n(plus the forwarded user identity resolved into the request authorization —\nsee `cluster_request_authorization`). The checker only reads the context\nthat `inject_request_authorization` attaches after verifying the token, so\na bogus header value alone never authenticates.",
-        "name": "x-warpgate-cluster-token",
+        "description": "Requests forwarded by a cluster peer are authenticated by the peer's TLS\nclient certificate at the listener (plus the forwarded user identity\nresolved into the request authorization — see\n`cluster_request_authorization`). The node id header only lets this scheme\nfire: the checker reads the context that `inject_request_authorization`\nattaches, so a header alone never authenticates.",
+        "name": "x-warpgate-cluster-node",
         "in": "header"
       },
       "CookieSecurityScheme": {

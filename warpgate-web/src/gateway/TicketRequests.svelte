@@ -1,14 +1,6 @@
 <script lang="ts">
+    import 'ui/layout.css'
     import { faEyeSlash, faTicket } from '@fortawesome/free-solid-svg-icons'
-    import {
-        Alert,
-        Button,
-        FormGroup,
-        Modal,
-        ModalBody,
-        ModalFooter,
-    } from '@sveltestrap/sveltestrap'
-    import AsyncButton from 'common/AsyncButton.svelte'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import {
         formatDurationAsHumantime,
@@ -19,7 +11,6 @@
     import { routeQueryParams } from 'common/helpers'
     import InfoBox from 'common/InfoBox.svelte'
     import Loadable from 'common/Loadable.svelte'
-    import RelativeDate from 'common/RelativeDate.svelte'
     import { statusColor, statusIcon } from 'common/ticketRequestStatus'
     import {
         type ActivatedTicketTargetInfo,
@@ -30,7 +21,12 @@
         type TicketRequestTarget,
     } from 'gateway/lib/api'
     import { serverInfo } from 'gateway/lib/store'
+    import { onMount } from 'svelte'
     import Fa from 'svelte-fa'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
+    import Modal from 'ui/Modal.svelte'
+    import RelativeDate from 'ui/RelativeDate.svelte'
 
     // Matches the server-side limit in warpgate-core/src/ticket_requests.rs
     const DESCRIPTION_MAX_LENGTH = 2000
@@ -53,6 +49,14 @@
     let ticketRequestTargets: TicketRequestTarget[] | undefined = $state()
     let showForm = $state(!!paramTarget)
     let showAllRequests = $state(false)
+    let now = $state(Date.now())
+
+    onMount(() => {
+        const interval = setInterval(() => {
+            now = Date.now()
+        }, 1000)
+        return () => clearInterval(interval)
+    })
 
     const REQUEST_PAGE_SIZE = 25
     let visibleRequests = $derived.by(() => {
@@ -70,9 +74,31 @@
         [...(paramDescription ?? '')].slice(0, DESCRIPTION_MAX_LENGTH).join(''),
     )
     let descriptionTouched = $state(false)
-    let durationText = $state(paramDuration || '8h')
+    const DEFAULT_DURATION_SECONDS = 8 * 3600
+    let durationText = $state(
+        paramDuration || formatDurationAsHumantime(DEFAULT_DURATION_SECONDS),
+    )
+    let durationTouched = $state(!!paramDuration)
 
-    let maxDurationSeconds = $derived($serverInfo?.ticketMaxDurationSeconds)
+    let selectedTicketRequestTarget = $derived(
+        ticketRequestTargets?.find(target => target.name === selectedTarget),
+    )
+    let maxDurationSeconds = $derived(
+        selectedTicketRequestTarget?.ticketMaxDurationSeconds ??
+            $serverInfo?.ticketMaxDurationSeconds,
+    )
+
+    $effect(() => {
+        if (durationTouched) {
+            return
+        }
+        durationText = formatDurationAsHumantime(
+            Math.min(
+                DEFAULT_DURATION_SECONDS,
+                maxDurationSeconds || DEFAULT_DURATION_SECONDS,
+            ),
+        )
+    })
 
     let unavailableTarget = $derived.by(() => {
         if (!selectedTarget || !ticketRequestTargets) {
@@ -210,13 +236,13 @@
 </div>
 
 {#if error}
-    <Alert color="danger">{error}</Alert>
+    <Callout tone="danger" title="Something went wrong">{error}</Callout>
 {/if}
 
 {#if success}
-    <Alert color="success" fade={false}>
+    <Callout tone="success">
         {success}
-    </Alert>
+    </Callout>
     {#if lastSecret && lastTarget}
         <div class="my-5">
             <InfoBox class="mb-2" variant="warning">
@@ -224,7 +250,7 @@
                 &mdash; do not share this secret. It grants access as your
                 account.
             </InfoBox>
-            <InfoBox class="mb-3" icon={faEyeSlash}>
+            <InfoBox class="mb-3">
                 The secret is only shown once &mdash; you won't be able to see
                 it again.
             </InfoBox>
@@ -241,101 +267,108 @@
 {/if}
 
 <Loadable promise={initPromise}>
-    <Modal isOpen={showForm} toggle={() => showForm = false}>
-        <ModalBody>
-            <h4 class="mb-3">Request a ticket</h4>
+    <Modal
+        open={showForm}
+        title="Request a ticket"
+        size="md"
+        onclose={() => (showForm = false)}
+    >
+        {#if ticketRequestTargets?.length}
+            {#if unavailableTarget}
+                <Callout tone="warning">
+                    <strong>{unavailableTarget}</strong>
+                    is not available for ticket requests. Select a target below.
+                </Callout>
+            {/if}
 
-            {#if ticketRequestTargets?.length}
-                {#if unavailableTarget}
-                    <Alert color="warning" fade={false}>
-                        <strong>{unavailableTarget}</strong>
-                        is not available for ticket requests. Select a target
-                        below.
-                    </Alert>
-                {/if}
+            <form onsubmit={e => e.preventDefault()}>
+                <label class="wg-field-group">
+                    <span class="wg-field-label">Target</span>
 
-                <form onsubmit={e => e.preventDefault()}>
-                    <FormGroup floating label="Target">
-                        <select
-                            bind:value={selectedTarget}
-                            class="form-control"
-                            required
-                        >
-                            {#each ticketRequestTargets as target (target.name)}
-                                <option value={target.name}>
-                                    {target.name}
-                                </option>
-                            {/each}
-                        </select>
-                    </FormGroup>
-
-                    <FormGroup
-                        floating
-                        label={descriptionRequired ? 'Description (required)' : 'Description'}
+                    <select
+                        bind:value={selectedTarget}
+                        class="form-control"
+                        required
                     >
+                        {#each ticketRequestTargets as target (target.name)}
+                            <option value={target.name}>
+                                {target.name}
+                            </option>
+                        {/each}
+                    </select>
+                </label>
+
+                <div class="wg-field-group">
+                    <!-- The label wraps only the text and the control. Putting
+                         the validation message inside it would splice the
+                         error into the field's accessible name. -->
+                    <label class="wg-field-group">
+                        <span class="wg-field-label">Reason for access</span>
+
                         <input
                             type="text"
                             bind:value={description}
                             class="form-control"
-                            class:is-invalid={descriptionMissing && descriptionTouched}
+                            class:is-invalid={descriptionMissing &&
+                                descriptionTouched}
                             placeholder="Why do you need access?"
                             maxlength="2000"
-                            onblur={() => descriptionTouched = true}
+                            onblur={() => (descriptionTouched = true)}
                         >
-                        {#if descriptionMissing}
-                            <small class="form-text text-muted">
-                                A description is required for ticket requests.
-                            </small>
-                        {/if}
-                    </FormGroup>
+                    </label>
+                    {#if descriptionMissing}
+                        <small class="form-text text-muted">
+                            A description is required for ticket requests.
+                        </small>
+                    {/if}
+                </div>
 
-                    <FormGroup floating label="Duration">
+                <div class="wg-field-group">
+                    <label class="wg-field-group">
+                        <span class="wg-field-label">Duration</span>
+
                         <input
                             type="text"
                             bind:value={durationText}
                             class="form-control"
                             class:is-invalid={!!durationError}
                             placeholder="e.g. 8h, 30m, 1d"
+                            oninput={() => (durationTouched = true)}
                         >
-                        {#if durationError}
-                            <div class="invalid-feedback">{durationError}</div>
-                        {:else if maxDurationSeconds}
-                            <small class="form-text text-muted">
-                                Maximum:
-                                {formatDurationAsHumantime(maxDurationSeconds)}
-                            </small>
-                        {:else}
-                            <small class="form-text text-muted">
-                                Examples: 30m, 8h, 1d, 2h30m
-                            </small>
-                        {/if}
-                    </FormGroup>
-                </form>
-            {:else if ticketRequestTargets}
-                <EmptyState
-                    title="No targets available"
-                    hint={unavailableTarget ? `${unavailableTarget} is not available for ticket requests.` : ''}
-                />
-            {/if}
-        </ModalBody>
-        <ModalFooter>
-            <AsyncButton
-                color="primary"
+                    </label>
+                    {#if durationError}
+                        <div class="invalid-feedback">{durationError}</div>
+                    {:else if maxDurationSeconds}
+                        <small class="form-text text-muted">
+                            Maximum:
+                            {formatDurationAsHumantime(maxDurationSeconds)}
+                        </small>
+                    {:else}
+                        <small class="form-text text-muted">
+                            Examples: 30m, 8h, 1d, 2h30m
+                        </small>
+                    {/if}
+                </div>
+            </form>
+        {:else if ticketRequestTargets}
+            <EmptyState
+                title="No targets available"
+                hint={unavailableTarget ? `${unavailableTarget} is not available for ticket requests.` : ''}
+            />
+        {/if}
+
+        {#snippet footer()}
+            <Button
+                variant="primary"
                 class="modal-button"
                 click={createRequest}
                 disabled={formInvalid || !ticketRequestTargets?.length}
             >
                 Request ticket
-            </AsyncButton>
-
-            <Button
-                class="modal-button"
-                color="secondary"
-                onclick={() => showForm = false}
-            >
-                Close
             </Button>
-        </ModalFooter>
+
+            <Button onclick={() => (showForm = false)}> Close </Button>
+        {/snippet}
     </Modal>
 
     {#if requests}
@@ -365,12 +398,12 @@
                             {/if}
                         </div>
                         {#if request.status === TicketRequestStatus.Approved && !request.ticketId}
-                            <AsyncButton
-                                color="success"
+                            <Button
+                                variant="primary"
                                 click={() => activateRequest(request)}
                             >
                                 Activate
-                            </AsyncButton>
+                            </Button>
                         {/if}
                         <small class="text-muted flex-shrink-0">
                             <RelativeDate date={request.created} />
@@ -379,7 +412,7 @@
                 {/each}
             </div>
             {#if !showAllRequests && requests.length > REQUEST_PAGE_SIZE}
-                <Button color="link" onclick={() => showAllRequests = true}>
+                <Button variant="ghost" onclick={() => showAllRequests = true}>
                     Show all {requests.length} requests
                 </Button>
             {/if}
@@ -393,6 +426,8 @@
         {#if tickets.length}
             <div class="list-group list-group-flush">
                 {#each tickets as ticket (ticket.id)}
+                    {@const expired =
+                        ticket.expiry != null && ticket.expiry.getTime() <= now}
                     <div class="list-group-item gap-3">
                         <Fa icon={faTicket} fw class="text-success" />
                         <div class="me-auto">
@@ -404,8 +439,10 @@
                             {/if}
                             {#if ticket.expiry}
                                 <small class="d-block text-muted">
-                                    Expires
-                                    <RelativeDate date={ticket.expiry} />
+                                    {expired ? 'Expired' : 'Expires'}
+                                    {#key expired}
+                                        <RelativeDate date={ticket.expiry} />
+                                    {/key}
                                 </small>
                             {/if}
                             {#if ticket.usesLeft != null}
@@ -419,11 +456,11 @@
                             <RelativeDate date={ticket.created} />
                         </small>
                         <Button
-                            color="link"
-                            size="sm"
+                            variant="ghost"
+                            size="compact"
                             onclick={() => deleteTicket(ticket)}
                         >
-                            Revoke
+                            {expired ? 'Dismiss' : 'Revoke'}
                         </Button>
                     </div>
                 {/each}

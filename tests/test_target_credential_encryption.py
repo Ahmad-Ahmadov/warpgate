@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -59,13 +60,26 @@ def _config_warnings(wg):
 
 
 def _stored_password(config_path, target_name):
-    """The MySQL target password exactly as it sits in the database."""
+    """The MySQL target password exactly as it sits in the database.
+
+    Since target accounts (m00098) it is kept once, in the target's primary account; the
+    target's own settings hold none.
+    """
     with open_wg_sqlite_db(config_path) as db:
-        row = db.execute(
+        options = db.execute(
             "SELECT options FROM targets WHERE name = ?", (target_name,)
         ).fetchone()
-    assert row is not None, f"target {target_name} is not in the database"
-    return json.loads(row[0])["mysql"]["auth"]["password"]
+        row = db.execute(
+            "SELECT a.credential FROM target_accounts a JOIN targets t ON t.id = a.target_id"
+            " WHERE t.name = ? AND a.is_primary",
+            (target_name,),
+        ).fetchone()
+    assert options is not None, f"target {target_name} is not in the database"
+    assert json.loads(options[0])["mysql"]["auth"]["password"] == "", (
+        "the target's settings keep no copy of the password"
+    )
+    assert row is not None, f"target {target_name} has no primary account"
+    return json.loads(row[0])["password"]
 
 
 def _snapshot_passwords(config_path):
@@ -165,6 +179,42 @@ class Test:
         passwords = _snapshot_passwords(wg.config_path)
         assert passwords
         assert all(password == "" for password in passwords)
+
+    def test_gitops_export_holds_credentials_encrypted(
+        self,
+        processes: ProcessManager,
+        timeout,
+    ):
+        db_port = processes.start_mysql_server()
+        wg = processes.start_wg(env={"WARPGATE_ENCRYPTION_KEY": _key()})
+        wait_port(wg.http_port, for_process=wg.process, recv=False)
+        wait_mysql_port(db_port)
+        wait_port(wg.mysql_port, recv=False)
+
+        with admin_client(f"https://localhost:{wg.http_port}") as api:
+            user, target = _provision(api, db_port)
+
+            exported = api.export_gitops_unmanaged()
+            # A plaintext key is a `|` block and fails the prefix check too
+            credentials = re.findall(
+                r"^\s*(?:password|private_key): (.+)$", exported, re.MULTILINE
+            )
+            assert credentials, exported
+            assert all(
+                value.strip("\"'").startswith(ENVELOPE_PREFIX) for value in credentials
+            ), exported
+
+            # Syncing the export back adopts every row and changes no field,
+            # encrypted credentials included
+            synced = api.sync_gitops(sdk.SyncGitopsRequest(yaml=exported))
+            assert (synced.status, synced.error) == ("Applied", None)
+            plan = api.get_gitops_sync_plan(synced.id)
+            assert plan
+            assert all(change.action == "adopt" and not change.fields for change in plan)
+
+        returncode, output = _query(processes, wg, user, target, timeout)
+        assert returncode == 0
+        assert b"marker" in output
 
     def test_backfill_encrypts_existing_rows(
         self,

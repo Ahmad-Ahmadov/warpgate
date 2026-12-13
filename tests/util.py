@@ -1,9 +1,13 @@
+import contextlib
+import http.client
 import logging
 import os
 import requests
 import select
 import socket
+import socketserver
 import sqlite3
+import ssl
 import subprocess
 import threading
 import time
@@ -11,7 +15,16 @@ import time
 import yaml
 
 
-last_port = 1234
+# Each xdist worker (gw0, gw1, ...) hands out ports from its own range, so
+# workers never race each other for the same port. A serial run is worker 0.
+# ponytail: 3000 ports per worker keeps 20 workers under 61234; widen the
+# stride if a worker ever runs out.
+_worker = int(os.getenv("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+last_port = 1234 + _worker * 3000
+
+# Process listening on each allocated port, so that wait_port fails as soon as
+# that process exits instead of waiting out its timeout.
+port_owners: dict = {}
 
 mysql_client_ssl_opt = "--ssl"
 mysql_client_opts = []
@@ -31,9 +44,25 @@ def read_until(stream, needle: bytes, deadline: float) -> bytes:
     return buf
 
 
+def _port_is_free(port):
+    # Warpgate listens on [::] and Docker publishes on 0.0.0.0, so the port
+    # must be bindable on both families.
+    for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, port))
+            except OSError:
+                return False
+    return True
+
+
 def alloc_port():
+    # ponytail: free now is not free at bind time; the monotonic counter
+    # keeps this process from racing itself, nothing guards other processes.
     global last_port
     last_port += 1
+    while not _port_is_free(last_port):
+        last_port += 1
     return last_port
 
 
@@ -58,8 +87,19 @@ def _wait_timeout(fn, msg, timeout=60):
         raise failure[0]
 
 
+def poll(fn, deadline_s=15):
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        value = fn()
+        if value:
+            return value
+        time.sleep(0.25)
+    return fn()
+
+
 def wait_port(port, recv=True, timeout=60, for_process: subprocess.Popen = None, connect_timeout=5, read_timeout=5):
     logging.debug(f"Waiting for port {port}")
+    for_process = for_process or port_owners.get(port)
     # What the last attempt saw, so that a timeout names a symptom.
     last_seen = ["no attempt completed"]
 
@@ -151,3 +191,61 @@ def create_ticket(url, username, target_name):
     )
     assert response.status_code == 201
     return response.json()["secret"]
+
+
+def post_declaring_length(
+    port: int, path: str, length: int, headers=None, method="POST"
+):
+    """POST to the local HTTPS port with a `Content-Length` but no body.
+
+    A server that honours the declared length before reading answers at once;
+    one that reads first waits for bytes that never arrive and times out.
+    """
+    conn = http.client.HTTPSConnection(
+        "localhost", port, timeout=10, context=ssl._create_unverified_context()
+    )
+    try:
+        conn.request(
+            method,
+            path,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(length),
+                **(headers or {}),
+            },
+        )
+        response = conn.getresponse()
+        return response.status, response.read().decode()
+    finally:
+        conn.close()
+
+
+@contextlib.contextmanager
+def proxy_protocol_relay(target_port, client_address="203.0.113.10"):
+    """A stand-in for a TCP load balancer: yields a local port that relays to
+    `target_port` behind a PROXY v1 header naming `client_address`."""
+
+    class Relay(socketserver.BaseRequestHandler):
+        def handle(self):
+            with socket.create_connection(("127.0.0.1", target_port)) as upstream:
+                upstream.sendall(
+                    f"PROXY TCP4 {client_address} 127.0.0.1 40000 {target_port}\r\n".encode()
+                )
+                # ponytail: closes both ways on the first EOF, no half-close
+                while True:
+                    ready, _, _ = select.select([self.request, upstream], [], [])
+                    for source in ready:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        (upstream if source is self.request else self.request).sendall(data)
+
+    class Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+    with Server(("127.0.0.1", 0), Relay) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()

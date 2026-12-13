@@ -1,16 +1,22 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use openidconnect::http::Uri;
 use openidconnect::url::Url;
-use openidconnect::{ProviderMetadataWithLogout, reqwest};
+use openidconnect::{AsyncHttpClient, HttpRequest, IssuerUrl, ProviderMetadataWithLogout};
+use tokio::sync::Mutex;
+use warpgate_common_cache::Cache;
 
-use crate::SsoError;
 use crate::config::SsoInternalProviderConfig;
+use crate::{HttpClient, SsoError};
 
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
+
+// avoid refreshing on every request if metadata is simply bad
+const METADATA_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Schemes an endpoint from a discovery document is allowed to use.
 ///
@@ -18,21 +24,14 @@ const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
 /// providers reached over a trusted network (test rigs, in-cluster IdPs).
 const ALLOWED_ENDPOINT_SCHEMES: [&str; 2] = ["https", "http"];
 
-#[allow(clippy::type_complexity)]
-static METADATA_CACHE: LazyLock<Mutex<HashMap<String, (Instant, ProviderMetadataWithLogout)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// Tenants of one provider can share an issuer but have different metadata and keys
+type MetadataCacheKey = (String, Option<String>);
 
-fn cached_metadata(issuer: &str) -> Option<ProviderMetadataWithLogout> {
-    let cache = METADATA_CACHE.lock().ok()?;
-    let (fetched_at, metadata) = cache.get(issuer)?;
-    (fetched_at.elapsed() < METADATA_CACHE_TTL).then(|| metadata.clone())
-}
+static METADATA_CACHE: LazyLock<Cache<MetadataCacheKey, (), ProviderMetadataWithLogout>> =
+    LazyLock::new(|| Cache::new(METADATA_CACHE_TTL));
 
-fn store_metadata(issuer: String, metadata: &ProviderMetadataWithLogout) {
-    if let Ok(mut cache) = METADATA_CACHE.lock() {
-        cache.insert(issuer, (Instant::now(), metadata.clone()));
-    }
-}
+static LAST_FORCED_CACHE_EVICTION: LazyLock<Mutex<HashMap<MetadataCacheKey, Instant>>> =
+    LazyLock::new(Default::default);
 
 /// Render an error together with its whole `source` chain.
 ///
@@ -67,7 +66,7 @@ fn check_endpoint_scheme(endpoint: &str, url: &Url) -> Result<(), SsoError> {
 /// their scheme, so a hostile or compromised provider can advertise something
 /// like `javascript:...` as its `authorization_endpoint` or
 /// `end_session_endpoint`. Both of those reach the browser as a URL to
-/// navigate to (`GET /sso/providers/:name/start` and `GET /sso/logout` return
+/// navigate to (`GET /sso/providers/:name/start` and `POST /sso/logout` return
 /// them to the frontend, which assigns them to `location.href`), so a
 /// `javascript:` URL there would execute on the gateway's own origin. The
 /// remaining endpoints are only ever fetched server-side, but there is no
@@ -111,34 +110,97 @@ fn validate_endpoint_schemes(metadata: &ProviderMetadataWithLogout) -> Result<()
     Ok(())
 }
 
+async fn discover<'c, C: AsyncHttpClient<'c>>(
+    issuer: IssuerUrl,
+    http_client: &'c C,
+) -> Result<ProviderMetadataWithLogout, SsoError> {
+    ProviderMetadataWithLogout::discover_async(issuer, http_client)
+        .await
+        .map_err(|e| SsoError::Discovery(describe_error(&e)))
+}
+
+/// Reads the discovery document from `discovery_url`.
+///
+/// `openidconnect` only fetches it from the issuer's well-known URL, so that
+/// request is rewritten. The library still validates the response, including
+/// the exact issuer match
+async fn discover_at(
+    issuer: IssuerUrl,
+    discovery_url: &Url,
+    http_client: &HttpClient,
+) -> Result<ProviderMetadataWithLogout, SsoError> {
+    let well_known = issuer.join(".well-known/openid-configuration")?;
+    let discovery_uri: Uri = discovery_url
+        .as_str()
+        .parse()
+        .map_err(|e| SsoError::ConfigError(format!("discovery_url: {e}")))?;
+    let redirecting_client = |mut request: HttpRequest| {
+        if request.uri() == well_known.as_str() {
+            *request.uri_mut() = discovery_uri.clone();
+        }
+        let http_client = http_client.clone();
+        async move { http_client.call(request).await }
+    };
+    discover(issuer, &redirecting_client).await
+}
+
 pub async fn discover_metadata(
     config: &SsoInternalProviderConfig,
-    http_client: &reqwest::Client,
+    http_client: &HttpClient,
 ) -> Result<ProviderMetadataWithLogout, SsoError> {
     let issuer = config.issuer_url()?;
-    let cache_key = issuer.to_string();
+    METADATA_CACHE
+        .get_or_build(&metadata_cache_key(config)?, &(), || async {
+            let metadata = match config.discovery_url() {
+                Some(url) => discover_at(issuer, url, http_client).await?,
+                None => discover(issuer, http_client).await?,
+            };
 
-    if let Some(metadata) = cached_metadata(&cache_key) {
-        return Ok(metadata);
-    }
-
-    let metadata = ProviderMetadataWithLogout::discover_async(issuer, http_client)
+            // Validate before caching, so a hostile document is never served from
+            // the cache and never reaches a caller.
+            validate_endpoint_schemes(&metadata)?;
+            Ok(metadata)
+        })
         .await
-        .map_err(|e| SsoError::Discovery(describe_error(&e)))?;
+}
 
-    // Validate before caching, so a hostile document is never served from the
-    // cache and never reaches a caller.
-    validate_endpoint_schemes(&metadata)?;
+fn metadata_cache_key(config: &SsoInternalProviderConfig) -> Result<MetadataCacheKey, SsoError> {
+    Ok((
+        config.issuer_url()?.to_string(),
+        config.discovery_url().map(ToString::to_string),
+    ))
+}
 
-    store_metadata(cache_key, &metadata);
-    Ok(metadata)
+/// false = not evicted due to interval check
+async fn evict_for_forced_refresh(key: &MetadataCacheKey) -> bool {
+    let mut last = LAST_FORCED_CACHE_EVICTION.lock().await;
+    if last
+        .get(key)
+        .is_some_and(|at| at.elapsed() < METADATA_REFRESH_MIN_INTERVAL)
+    {
+        return false;
+    }
+    last.insert(key.clone(), Instant::now());
+    METADATA_CACHE.remove(key);
+    true
+}
+
+pub async fn refresh_metadata(
+    config: &SsoInternalProviderConfig,
+    http_client: &HttpClient,
+) -> Result<ProviderMetadataWithLogout, SsoError> {
+    evict_for_forced_refresh(&metadata_cache_key(config)?).await;
+    discover_metadata(config, http_client).await
 }
 
 #[cfg(test)]
 pub mod tests {
     use serde_json::{Value, json};
 
-    use super::{ProviderMetadataWithLogout, SsoError, describe_error, validate_endpoint_schemes};
+    use super::{
+        ProviderMetadataWithLogout, SsoError, describe_error, evict_for_forced_refresh,
+        validate_endpoint_schemes,
+    };
 
     /// A minimal discovery document, with `extra` merged over the defaults.
     pub fn metadata(extra: &Value) -> ProviderMetadataWithLogout {
@@ -226,7 +288,7 @@ pub mod tests {
 
     #[test]
     fn javascript_end_session_endpoint_is_rejected() {
-        // This one is handed to the browser by `GET /sso/logout`.
+        // This one is handed to the browser by `POST /sso/logout`.
         assert_eq!(
             rejected_endpoint(&json!({
                 "end_session_endpoint": "javascript:alert(document.cookie)",
@@ -278,5 +340,132 @@ pub mod tests {
         .map(|e| e.to_string())
         .unwrap_or_default();
         assert!(err.contains("javascript:alert(1)"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_is_throttled_per_metadata_source() {
+        let a = ("https://a.example".to_owned(), None);
+        let b = ("https://b.example".to_owned(), None);
+        let tenant = (
+            a.0.clone(),
+            Some("https://tenant.example/discovery".to_owned()),
+        );
+        assert!(evict_for_forced_refresh(&a).await);
+        assert!(!evict_for_forced_refresh(&a).await);
+        assert!(evict_for_forced_refresh(&b).await);
+        assert!(evict_for_forced_refresh(&tenant).await);
+    }
+
+    /// Serves an empty JWKS and a discovery document with the given `issuer`,
+    /// or the server's own address
+    async fn discovery_server(issuer: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let document = json!({
+            "issuer": issuer.unwrap_or(&base),
+            "authorization_endpoint": format!("{base}/authorize"),
+            "jwks_uri": format!("{base}/keys"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        })
+        .to_string();
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(socket).lines();
+                let request = lines.next_line().await.unwrap().unwrap_or_default();
+                // Closing a socket with unread input resets the connection
+                while lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .is_some_and(|l| !l.is_empty())
+                {}
+                let body = if request.starts_with("GET /keys ") {
+                    r#"{"keys":[]}"#
+                } else {
+                    &document
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                lines
+                    .into_inner()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (base, task)
+    }
+
+    fn client() -> crate::HttpClient {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        crate::HttpClient::new(reqwest::Client::new())
+    }
+
+    fn custom_config(issuer: &str, discovery: Option<String>) -> crate::SsoInternalProviderConfig {
+        serde_json::from_value(json!({
+            "type": "custom",
+            "client_id": "test-client",
+            "client_secret": "test-secret",
+            "issuer_url": issuer,
+            "discovery_url": discovery,
+            "scopes": [],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn discovery_url_keeps_issuer_check_and_isolates_tenants() {
+        let issuer = "https://identity.oraclecloud.com/";
+        let (first, first_task) = discovery_server(Some(issuer)).await;
+        let (second, second_task) = discovery_server(Some(issuer)).await;
+        let client = client();
+        let first_config = custom_config(issuer, Some(format!("{first}/discovery")));
+        let second_config = custom_config(issuer, Some(format!("{second}/discovery")));
+
+        let a = super::discover_metadata(&first_config, &client)
+            .await
+            .unwrap();
+        let b = super::discover_metadata(&second_config, &client)
+            .await
+            .unwrap();
+        assert_eq!(a.issuer().as_str(), issuer);
+        assert_eq!(a.jwks_uri().as_str(), format!("{first}/keys"));
+        assert_eq!(b.jwks_uri().as_str(), format!("{second}/keys"));
+
+        let refreshed = super::refresh_metadata(&first_config, &client)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.jwks_uri(), a.jwks_uri());
+
+        let wrong_issuer =
+            custom_config("https://wrong.example/", Some(format!("{first}/discovery")));
+        let error = super::discover_metadata(&wrong_issuer, &client)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unexpected issuer"), "{error}");
+
+        first_task.abort();
+        second_task.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_from_issuer_well_known_location() {
+        let (base, task) = discovery_server(None).await;
+        let metadata = super::discover_metadata(&custom_config(&base, None), &client())
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata.authorization_endpoint().as_str(),
+            format!("{base}/authorize")
+        );
+        task.abort();
     }
 }

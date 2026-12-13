@@ -328,8 +328,9 @@ impl<C: Send + 'static> ListenerSupervisor<C> {
 /// Abort the accept-loop task and wait for it to actually stop before returning,
 /// so its listen socket is closed before we rebind the same port — otherwise the
 /// new bind races the old socket's close and can hit `EADDRINUSE`, pausing the
-/// listener until the next change. Closing a listening socket frees the port
-/// immediately (no `TIME_WAIT`), so `SO_REUSEADDR` isn't needed here.
+/// listener until the next change. The listening socket itself leaves no
+/// `TIME_WAIT`, but connections it accepted do once closed server-side;
+/// `ListenEndpoint` binds with `SO_REUSEADDR` so those don't block the rebind.
 ///
 /// This only stops *accepting*: in-flight sessions/connections are spawned as
 /// independent tasks (SSH/MySQL/Postgres session tasks; poem detaches each
@@ -383,7 +384,7 @@ mod tests {
     use futures::FutureExt;
     use tempfile::tempdir;
     use tokio::sync::mpsc::unbounded_channel;
-    use tokio::sync::watch;
+    use tokio::sync::{oneshot, watch};
     use tokio::time::timeout;
     use tokio_stream::wrappers::WatchStream;
 
@@ -406,14 +407,16 @@ mod tests {
         Default::default()
     }
 
-    /// Factory that reports each start (endpoint) on a channel and either fails
-    /// immediately or runs forever, controlled by a shared flag.
+    /// Factory that reports each start on a channel and either fails
+    /// immediately or runs forever, controlled by a shared flag. Each start
+    /// comes with a receiver that resolves once that accept loop is dropped.
     fn counting_factory(
-        starts: tokio::sync::mpsc::UnboundedSender<ListenEndpoint>,
+        starts: tokio::sync::mpsc::UnboundedSender<(ListenEndpoint, oneshot::Receiver<()>)>,
         fail: Arc<AtomicBool>,
     ) -> ServerFactory {
         Arc::new(move |endpoint: ListenEndpoint, _proxy_protocol, _tls| {
-            let _ = starts.send(endpoint);
+            let (alive, stopped) = oneshot::channel::<()>();
+            let _ = starts.send((endpoint, stopped));
             let fail = fail.clone();
             async move {
                 if fail.load(Ordering::SeqCst) {
@@ -421,6 +424,7 @@ mod tests {
                 }
                 // Bind ok; the accept loop pends forever (listener stays up).
                 Ok(async move {
+                    let _alive = alive;
                     std::future::pending::<()>().await;
                     Ok(())
                 }
@@ -430,16 +434,14 @@ mod tests {
         })
     }
 
-    async fn next_start(
-        starts: &mut tokio::sync::mpsc::UnboundedReceiver<ListenEndpoint>,
-    ) -> ListenEndpoint {
+    async fn next_start<T>(starts: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
         timeout(Duration::from_secs(5), starts.recv())
             .await
             .expect("timed out waiting for a listener start")
             .expect("start channel closed")
     }
 
-    async fn expect_no_start(starts: &mut tokio::sync::mpsc::UnboundedReceiver<ListenEndpoint>) {
+    async fn expect_no_start<T>(starts: &mut tokio::sync::mpsc::UnboundedReceiver<T>) {
         assert!(
             timeout(Duration::from_millis(300), starts.recv())
                 .await
@@ -460,7 +462,7 @@ mod tests {
         let handle = tokio::spawn(supervisor.run(WatchStream::new(cfg_rx)));
 
         // Initial config → starts on port 2201.
-        assert_eq!(next_start(&mut starts_rx).await.port(), 2201);
+        assert_eq!(next_start(&mut starts_rx).await.0.port(), 2201);
 
         // Unrelated no-op resend (same value) → no restart.
         cfg_tx.send(params(2201, true)).unwrap();
@@ -468,15 +470,20 @@ mod tests {
 
         // Endpoint change → restart on the new port.
         cfg_tx.send(params(2202, true)).unwrap();
-        assert_eq!(next_start(&mut starts_rx).await.port(), 2202);
+        let (endpoint, stopped) = next_start(&mut starts_rx).await;
+        assert_eq!(endpoint.port(), 2202);
 
-        // Disable → stop, no new start.
+        // Disable → the running accept loop is dropped, no new start.
         cfg_tx.send(params(2202, false)).unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), stopped).await.is_ok(),
+            "disabled listener kept running"
+        );
         expect_no_start(&mut starts_rx).await;
 
         // Re-enable → start again.
         cfg_tx.send(params(2202, true)).unwrap();
-        assert_eq!(next_start(&mut starts_rx).await.port(), 2202);
+        assert_eq!(next_start(&mut starts_rx).await.0.port(), 2202);
 
         handle.abort();
     }
@@ -493,12 +500,12 @@ mod tests {
         let handle = tokio::spawn(supervisor.run(WatchStream::new(cfg_rx)));
 
         // First attempt starts but the factory fails → listener pauses.
-        assert_eq!(next_start(&mut starts_rx).await.port(), 2301);
+        assert_eq!(next_start(&mut starts_rx).await.0.port(), 2301);
 
         // A later change (even to a different port) retries.
         fail.store(false, Ordering::SeqCst);
         cfg_tx.send(params(2302, true)).unwrap();
-        assert_eq!(next_start(&mut starts_rx).await.port(), 2302);
+        assert_eq!(next_start(&mut starts_rx).await.0.port(), 2302);
 
         handle.abort();
     }

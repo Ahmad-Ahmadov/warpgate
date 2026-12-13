@@ -1,7 +1,5 @@
 <script lang="ts">
     import { faCompress, faExpand } from '@fortawesome/free-solid-svg-icons'
-    import { Button } from '@sveltestrap/sveltestrap'
-    import ConnectingNotice from 'common/ConnectingNotice.svelte'
     import {
         applyDesktopFrame,
         type DesktopFrame,
@@ -13,17 +11,22 @@
     import { DesktopClipboard } from 'common/desktopClipboard'
     import { codeToScancode } from 'common/desktopInput'
     import { stringifyError } from 'common/errors'
-    import InfoBox from 'common/InfoBox.svelte'
     import { handleReauthError } from 'common/reauth'
+    import WebClientStatus from 'common/WebClientStatus.svelte'
     import { debounceTime, distinctUntilChanged, Subject } from 'rxjs'
     import { onDestroy, onMount } from 'svelte'
     import Fa from 'svelte-fa'
     import { loadTheme } from 'theme'
-    import { api, ResponseError, type WebDesktopSessionInfo } from './lib/api'
+    import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
+    import Input from 'ui/Input.svelte'
+    import Select from 'ui/Select.svelte'
+    import { api, ResponseError, type WebClientSessionInfo } from './lib/api'
     import {
-        ConnectionState,
         ReconnectingWebSocket,
+        SocketState,
     } from './lib/ReconnectingWebSocket.svelte'
+    import type { SessionPhase } from './lib/webClientSession'
 
     // Match both routes (start & viewer)
     interface Props {
@@ -32,7 +35,7 @@
     let { params }: Props = $props()
 
     type ServerMessage =
-        | { type: 'connection_state'; state: string }
+        | ({ type: 'state' } & SessionPhase)
         | { type: 'resize'; width: number; height: number }
         | { type: 'raw_image'; rect: Rect; data: string }
         | { type: 'jpeg_image'; rect: Rect; data: string }
@@ -40,7 +43,22 @@
         | { type: 'cursor'; rect: Rect; data: string }
         | { type: 'clipboard'; text: string }
         | { type: 'bell' }
-        | { type: 'error'; message: string }
+        | ({ type: 'sign_in' } & SignInRequest)
+
+    /**
+     * The server asking for the password of the Windows account to sign in to
+     * the target as, once the session is approved: the user's own domain
+     * account, or one of the accounts assigned to them. The accounts are the
+     * server's to offer; the server checks the answer against them again.
+     */
+    interface SignInRequest {
+        kind: 'domain_account' | 'local_account'
+        target: string
+        accounts: string[]
+        /** Accounts signed in with the target's stored credential: no password. */
+        passwordless?: string[]
+        error?: string | null
+    }
 
     // svelte-ignore state_referenced_locally
     let sessionId = $state(params.sessionId)
@@ -54,10 +72,23 @@
     let rootElement: HTMLDivElement | undefined = $state()
     let isFullscreen = $state(false)
     let ctx: CanvasRenderingContext2D | null = null
-    let connectionError: string | null = $state(null)
+    let phase = $state<SessionPhase | null>(null)
+    let notice: string | null = $state(null)
     let sessionNotFound = $state(false)
     let opening = $state(false)
-    let sessionInfo = $state<WebDesktopSessionInfo | null>(null)
+    let sessionInfo = $state<WebClientSessionInfo | null>(null)
+
+    // A target that signs in with an account the user types the password of
+    // asks for it over the session's stream, once the session is approved. The
+    // account is chosen from what the server offers, never typed. The password
+    // lives in this field only until it is sent, and is never stored.
+    let signIn = $state<SignInRequest | null>(null)
+    let signInAccount = $state('')
+    let signInPassword = $state('')
+    let signInChecking = $state(false)
+    const signInNeedsPassword = $derived(
+        !signIn?.passwordless?.includes(signInAccount),
+    )
 
     // Framebuffer messages are queued off the WS thread and painted in a rAF loop so a
     // burst of updates (e.g. dragging a window) can never block the main thread. Beyond
@@ -73,6 +104,9 @@
     let pendingPointer: { x: number; y: number; buttons: number } | null = null
 
     let ws = $state<ReconnectingWebSocket | undefined>()
+    const connected = $derived(
+        phase?.phase === 'connected' && ws?.state === SocketState.Connected,
+    )
 
     function startStream() {
         if (!sessionId) {
@@ -114,7 +148,7 @@
     const resizeRequests = new Subject<ViewportSize>()
 
     function sendResize(size: ViewportSize) {
-        if (ws?.state !== ConnectionState.Connected) {
+        if (!connected) {
             return
         }
         send({ type: 'resize', ...size })
@@ -144,25 +178,34 @@
         }
         const msg = JSON.parse(data) as ServerMessage
         switch (msg.type) {
-            case 'connection_state':
-                if (msg.state === 'connected') {
-                    ws.state = ConnectionState.Connected
+            case 'sign_in':
+                signIn = msg
+                signInChecking = false
+                if (!msg.accounts.includes(signInAccount)) {
+                    signInAccount = msg.accounts[0] ?? ''
+                }
+                break
+            case 'state':
+                phase = msg
+                // The answer was taken: the session goes on, or is over.
+                if (msg.phase !== 'awaiting_approval') {
+                    signIn = null
+                    signInPassword = ''
+                }
+                if (msg.phase === 'connected') {
                     const size = viewportSize()
                     if (size) {
                         sendResize(size)
                     }
-                } else if (msg.state === 'disconnected') {
-                    ws.state = ConnectionState.Disconnected
+                }
+                if (msg.phase === 'closed') {
+                    ws.close()
                 }
                 break
             case 'clipboard':
                 clipboard.onRemoteCopy(msg.text)
                 break
             case 'bell':
-                break
-            case 'error':
-                ws.state = ConnectionState.Error
-                connectionError = msg.message
                 break
             default:
                 queueFrame(msg)
@@ -234,7 +277,6 @@
                 await applyDesktopFrame(canvas, ctx, frame)
                 // Reveal only once there's something to show, so the canvas fades in with
                 // the first real content instead of flashing an empty surface.
-                painted = true
                 if (
                     frame.type === 'raw_image' ||
                     frame.type === 'png_image' ||
@@ -371,8 +413,20 @@
         return null
     }
 
+    interface ForwardedKey {
+        keysym: number | null
+        scancode: number | null
+        extended: boolean
+    }
+
+    const heldKeys = new Map<string, ForwardedKey>()
+
     // RDP uses scancodes and VNC uses the keysym since RFB has no scancodes
     function onKey(e: KeyboardEvent, down: boolean) {
+        // The password prompt types into its own field, not the desktop.
+        if (signIn) {
+            return
+        }
         clipboard.onKey(e, down)
         // The paste combo is left alone so the browser still fires its own `paste`,
         // which is the only way to read the clipboard without a permission prompt.
@@ -386,23 +440,39 @@
             return
         }
         e.preventDefault()
-        send({
-            type: 'key_event',
+        let key: ForwardedKey = {
             keysym: ks,
             scancode: scancode?.code ?? null,
             extended: scancode?.extended ?? false,
-            down,
-        })
+        }
+        if (down) {
+            heldKeys.set(e.code, key)
+        } else {
+            // Letting go of Shift first changes the keysym this key resolves
+            // to, and the target would keep holding the one it was sent.
+            key = heldKeys.get(e.code) ?? key
+            heldKeys.delete(e.code)
+        }
+        send({ type: 'key_event', ...key, down })
+    }
+
+    function releaseHeldKeys() {
+        for (const key of heldKeys.values()) {
+            send({ type: 'key_event', ...key, down: false })
+        }
+        heldKeys.clear()
+        clipboard.onBlur()
     }
 
     function onPaste(e: ClipboardEvent) {
-        if (ws?.state !== ConnectionState.Connected) {
+        if (!connected) {
             return
         }
         clipboard.onPaste(e)
     }
 
     async function disconnect() {
+        releaseHeldKeys()
         ws?.close()
         if (sessionId) {
             try {
@@ -427,6 +497,43 @@
         history.replaceState(history.state, '', `#/web-desktop/${id}`)
     }
 
+    function submitSignIn(e: SubmitEvent) {
+        e.preventDefault()
+        if (!signIn || signInChecking) {
+            return
+        }
+        const password = signInPassword
+        // Cleared at once: a refused password is typed again, not edited.
+        signInPassword = ''
+        if (!password && signInNeedsPassword) {
+            signIn = { ...signIn, error: "Enter the account's password" }
+            return
+        }
+        signInChecking = true
+        send({ type: 'sign_in', account: signInAccount, password })
+    }
+
+    /** Join the session that was started, and stream it. */
+    async function attach(): Promise<void> {
+        try {
+            if (!sessionId) {
+                sessionNotFound = true
+                return
+            }
+            sessionInfo = await api.getWebDesktopSession({ sessionId })
+        } catch (e) {
+            if (await handleReauthError(e)) {
+                return
+            }
+            notice = await stringifyError(e)
+            if (e instanceof ResponseError && e.response.status === 404) {
+                sessionNotFound = true
+            }
+            return
+        }
+        startStream()
+    }
+
     let resizeObserver: ResizeObserver | undefined
 
     onMount(async () => {
@@ -444,31 +551,24 @@
             resizeObserver.observe(canvasArea)
         }
         rafHandle = requestAnimationFrame(tick)
-        try {
-            if (!sessionId && params.targetId) {
-                opening = true
-                try {
-                    await startSession(params.targetId)
-                } finally {
-                    opening = false
+        if (!sessionId && params.targetId) {
+            opening = true
+            try {
+                await startSession(params.targetId)
+            } catch (e) {
+                if (await handleReauthError(e)) {
+                    return
                 }
-            }
-            if (!sessionId) {
-                sessionNotFound = true
+                notice = await stringifyError(e)
+                if (e instanceof ResponseError && e.response.status === 404) {
+                    sessionNotFound = true
+                }
                 return
+            } finally {
+                opening = false
             }
-            sessionInfo = await api.getWebDesktopSession({ sessionId })
-        } catch (e) {
-            if (await handleReauthError(e)) {
-                return
-            }
-            connectionError = await stringifyError(e)
-            if (e instanceof ResponseError && e.response.status === 404) {
-                sessionNotFound = true
-            }
-            return
         }
-        startStream()
+        await attach()
     })
 
     const originalTitle = document.title
@@ -495,7 +595,7 @@
     onkeydown={e => onKey(e, true)}
     onkeyup={e => onKey(e, false)}
     onpaste={onPaste}
-    onblur={() => clipboard.onBlur()}
+    onblur={releaseHeldKeys}
 />
 <!-- Tracked via the event rather than a local toggle, so leaving fullscreen with Esc
      (which fires no click) still updates the button. -->
@@ -508,13 +608,15 @@
         <span class="me-auto text-muted small"
             >{sessionInfo?.targetName ?? ''}</span
         >
-        {#if !sessionNotFound && !connectionError}
-            <span class="text-muted small me-3">
-                {ws?.state ?? ConnectionState.Connecting}
-                {#if ws?.state === ConnectionState.Connecting && ws.attempt > 0}
-                    &nbsp;(attempt {ws.attempt})
-                {/if}
-            </span>
+        {#if !opening && !signIn}
+            <div class="me-3">
+                <WebClientStatus
+                    {phase}
+                    socket={ws}
+                    {sessionNotFound}
+                    {notice}
+                />
+            </div>
         {/if}
         <button
             type="button"
@@ -524,26 +626,10 @@
         >
             <Fa icon={isFullscreen ? faCompress : faExpand} fw />
         </button>
-        <Button color="danger" size="sm" onclick={disconnect}>
+        <Button variant="destructive" size="compact" onclick={disconnect}>
             Disconnect
         </Button>
     </div>
-
-    {#if opening}
-        <ConnectingNotice />
-    {/if}
-
-    {#if connectionError}
-        <div class="mx-3 mt-3">
-            <InfoBox variant="warning">
-                {#if sessionNotFound}
-                    Session not found. It may have expired or been closed.
-                {:else}
-                    {connectionError}
-                {/if}
-            </InfoBox>
-        </div>
-    {/if}
 
     <div
         bind:this={canvasArea}
@@ -559,6 +645,81 @@
             onwheel={onWheel}
             oncontextmenu={e => e.preventDefault()}
         ></canvas>
+
+        {#if signIn}
+            <form
+                class="sign-in-prompt"
+                autocomplete="off"
+                aria-labelledby="sign-in-prompt-title"
+                onsubmit={submitSignIn}
+            >
+                <h1 id="sign-in-prompt-title">
+                    {signIn.kind === 'domain_account'
+                        ? 'Active Directory Authentication'
+                        : `Sign in to ${signIn.target}`}
+                </h1>
+                <p class="sign-in-lede">
+                    {#if signIn.kind === 'domain_account'}
+                        This target signs you in to Windows as yourself. Enter
+                        your domain password to connect: it is used for this
+                        connection only and is never saved.
+                    {:else}
+                        Choose one of the Windows accounts assigned to you, and
+                        enter its password to connect: it is used for this
+                        connection only and is never saved.
+                    {/if}
+                </p>
+                {#if signIn.accounts.length > 1}
+                    <Select
+                        label="Account"
+                        options={signIn.accounts.map(a => ({
+                            value: a,
+                            label: a,
+                        }))}
+                        bind:value={signInAccount}
+                        disabled={signInChecking}
+                    />
+                {:else}
+                    <div class="sign-in-account">
+                        <span class="sign-in-account-label">Account</span>
+                        <span class="wg-mono">{signInAccount}</span>
+                    </div>
+                {/if}
+                {#if signInNeedsPassword}
+                    <Input
+                        type="password"
+                        label={signIn.kind === 'domain_account'
+                            ? 'Domain password'
+                            : 'Password'}
+                        bind:value={signInPassword}
+                        autocomplete="off"
+                        autofocus
+                        disabled={signInChecking}
+                        error={signIn.error ?? undefined}
+                    />
+                {:else}
+                    <p class="sign-in-lede">
+                        No password needed: Warpgate signs this account in with
+                        the target's stored credential.
+                    </p>
+                    {#if signIn.error}
+                        <Callout tone="danger" title="Could not connect">
+                            {signIn.error}
+                        </Callout>
+                    {/if}
+                {/if}
+                <div class="sign-in-actions">
+                    <Button variant="ghost" onclick={disconnect}>Cancel</Button>
+                    <Button
+                        variant="primary"
+                        type="submit"
+                        disabled={signInChecking}
+                    >
+                        {signInChecking ? 'Connecting...' : 'Connect'}
+                    </Button>
+                </div>
+            </form>
+        {/if}
     </div>
 </div>
 
@@ -581,7 +742,52 @@
     }
 
     .canvas-area {
+        position: relative;
         overflow: auto;
+    }
+
+    .sign-in-prompt {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        display: flex;
+        flex-direction: column;
+        gap: var(--wg-space-md);
+        width: min(26rem, calc(100% - 2rem));
+        padding: var(--wg-space-lg);
+        border: var(--wg-border-width) solid var(--wg-border);
+        border-radius: var(--wg-radius-panel);
+        background: var(--wg-surface-container);
+        color: var(--wg-text);
+
+        h1 {
+            margin: 0;
+            font: var(--wg-text-headline-md);
+        }
+    }
+
+    .sign-in-lede {
+        margin: 0;
+        color: var(--wg-text-muted);
+        font: var(--wg-text-body-md);
+    }
+
+    .sign-in-account {
+        display: flex;
+        flex-direction: column;
+        gap: var(--wg-space-xs);
+    }
+
+    .sign-in-account-label {
+        color: var(--wg-text-muted);
+        font: var(--wg-text-label-md);
+    }
+
+    .sign-in-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: var(--wg-space-sm);
     }
 
     canvas {

@@ -1,7 +1,5 @@
-use std::error::Error;
-
 use openidconnect::{
-    ClaimsVerificationError, ConfigurationError, SignatureVerificationError, SigningError, reqwest,
+    ClaimsVerificationError, ConfigurationError, SignatureVerificationError, SigningError,
 };
 
 #[derive(thiserror::Error, Debug)]
@@ -24,6 +22,8 @@ pub enum SsoError {
     Signing(#[from] SigningError),
     #[error("reqwest: {0}")]
     Reqwest(#[from] reqwest::Error),
+    #[error("TLS setup: {0}")]
+    Tls(#[from] warpgate_tls::RustlsSetupError),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("JWT error: {0}")]
@@ -40,6 +40,18 @@ pub enum SsoError {
         "the OIDC provider advertised a {endpoint} of `{url}`: only http and https endpoints are accepted"
     )]
     UnsupportedEndpointScheme { endpoint: String, url: String },
-    #[error(transparent)]
-    Other(Box<dyn Error + Send + Sync>),
+}
+
+impl SsoError {
+    /// The token names a signing key missing from the provider's JWKS, which a
+    /// key rotation since the JWKS was cached explains.
+    pub(crate) const fn is_unknown_signing_key(&self) -> bool {
+        matches!(
+            self,
+            Self::SignatureVerification(SignatureVerificationError::NoMatchingKey)
+                | Self::ClaimsVerification(ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::NoMatchingKey,
+                ))
+        )
+    }
 }

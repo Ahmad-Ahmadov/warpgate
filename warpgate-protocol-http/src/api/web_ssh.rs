@@ -1,78 +1,158 @@
 use std::sync::Arc;
 
-use poem::http::StatusCode;
+use poem::Request;
 use poem::session::Session;
-use poem::web::{Data, RemoteAddr};
-use poem::{Request, Response};
+use poem::web::Data;
 use poem_openapi::param::Path;
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
+use tracing::warn;
 use uuid::Uuid;
-use warpgate_admin::api::cluster_proxy::{
-    ReparseForwardedResponse, forwarded_error, parse_forwarded_body, proxy_or_serve,
+use warpgate_common::{TargetId, TargetOptions, UserSessionId};
+use warpgate_common_http::logging::get_client_socket_addr;
+use warpgate_core::access_control::{
+    AccountRequest, ConnectingUser, TargetAccountKind, connection_accounts, remote_username,
 };
-use warpgate_common::{UserSessionId, WarpgateError};
-use warpgate_db_entities::Target::TargetKind;
-use warpgate_web_clients_common::SessionAccess;
+use warpgate_core::rdp_account::{SignInKind, plan_sign_in};
 use warpgate_web_ssh::WebSshClientManager;
 
 use crate::api::auth_scheme::AuthedSession;
-use crate::api::common::{
-    WebClientTargetAccess, authorize_web_client_target, web_client_session_owner,
+use crate::api::common::{WebClientTargetAccess, authorize_web_client_target};
+use crate::api::web_clients::{
+    CreateWebClientSessionResponse, DeleteWebClientSessionResponse, GetWebClientSessionResponse,
+    create_web_client_session, delete_web_client_session, get_web_client_session,
 };
 
 pub struct Api;
 
 #[derive(Object)]
 struct CreateWebSshSessionBody {
-    target_id: Uuid,
+    target_id: TargetId,
+    /// The target account to sign in as, among those Access Control authorized for the user
+    /// there (see `get_target_accounts`): only ever one of their own. Needed when they have
+    /// several.
+    account_id: Option<Uuid>,
 }
 
+/// An account the signed-in user may connect to a target as.
 #[derive(Object)]
-struct WebSshSessionCreated {
-    session_id: UserSessionId,
-}
-
-#[derive(Object)]
-struct WebSshSessionInfo {
-    target_name: String,
-    target_kind: TargetKind,
+struct TargetAccount {
+    /// The target account: send it back as `account_id` to connect as it.
+    id: Uuid,
+    /// The account, as the target is signed in to with it.
+    account: String,
+    kind: TargetAccountKind,
 }
 
 #[derive(ApiResponse)]
-enum CreateWebSshSessionResponse {
-    #[oai(status = 201)]
-    Created(Json<WebSshSessionCreated>),
+enum GetTargetAccountsResponse {
+    /// The user's own accounts on the target, in the order they were assigned. Empty on a
+    /// protocol with no remote accounts.
+    #[oai(status = 200)]
+    Ok(Json<Vec<TargetAccount>>),
+    /// The user has no account to use on the target, and why.
+    #[oai(status = 400)]
+    NoAccount(Json<String>),
     #[oai(status = 401)]
     ReauthRequired,
     #[oai(status = 403)]
     Forbidden,
     #[oai(status = 404)]
     NotFound,
-    #[oai(status = 429)]
-    TooManyRequests,
 }
 
-#[derive(ApiResponse)]
-enum GetWebSshSessionResponse {
-    #[oai(status = 200)]
-    Ok(Json<WebSshSessionInfo>),
-    #[oai(status = 404)]
-    NotFound,
-}
-
-#[derive(ApiResponse)]
-enum DeleteWebSshSessionResponse {
-    #[oai(status = 204)]
-    Deleted,
-    #[oai(status = 403)]
-    Forbidden,
-    #[oai(status = 404)]
-    NotFound,
+const fn account_kind(kind: SignInKind) -> TargetAccountKind {
+    match kind {
+        SignInKind::DomainAccount => TargetAccountKind::Directory,
+        SignInKind::Managed | SignInKind::LocalAccount => TargetAccountKind::Local,
+    }
 }
 
 #[OpenApi]
 impl Api {
+    /// The accounts the signed-in user may connect to a target as: the ones Access Control
+    /// authorized for them there. Authorized as starting a session is, and only ever about
+    /// the user's own accounts.
+    #[oai(
+        path = "/targets/:target_id/accounts",
+        method = "get",
+        operation_id = "get_target_accounts"
+    )]
+    async fn api_get_target_accounts(
+        &self,
+        session: &Session,
+        ctx: AuthedSession,
+        Path(target_id): Path<TargetId>,
+    ) -> poem::Result<GetTargetAccountsResponse> {
+        let authorization = match authorize_web_client_target(&ctx, session, target_id).await? {
+            WebClientTargetAccess::Authorized(authorization) => authorization,
+            WebClientTargetAccess::ReauthRequired => {
+                return Ok(GetTargetAccountsResponse::ReauthRequired);
+            }
+            WebClientTargetAccess::Forbidden => return Ok(GetTargetAccountsResponse::Forbidden),
+            WebClientTargetAccess::NotFound => return Ok(GetTargetAccountsResponse::NotFound),
+        };
+        let db = &ctx.services().db;
+        let user_info = authorization.user_info();
+        let target = authorization.target();
+        let user = ConnectingUser {
+            id: user_info.id.0,
+            username: &user_info.username,
+        };
+        let via_ticket = authorization.ticket_id().is_some();
+        let accounts: Result<Vec<TargetAccount>, String> = match authorization.options() {
+            TargetOptions::Ssh(_) => {
+                match connection_accounts(db, user, target.id.0, via_ticket).await {
+                    Ok(authorized) => {
+                        let mut accounts = vec![];
+                        for authorized in authorized {
+                            match remote_username(db, user, &authorized.account).await {
+                                Ok(username) => accounts.push(TargetAccount {
+                                    id: authorized.account.id,
+                                    account: username,
+                                    kind: authorized.account.kind,
+                                }),
+                                Err(error) => warn!(
+                                    account_id = %authorized.account.id,
+                                    %error,
+                                    "Could not resolve an authorized SSH account"
+                                ),
+                            }
+                        }
+                        if accounts.is_empty() {
+                            Err(warpgate_core::access_control::AccessError::NoAccess
+                                .user_message(&target.name))
+                        } else {
+                            Ok(accounts)
+                        }
+                    }
+                    Err(error) => Err(error.user_message(&target.name)),
+                }
+            }
+            TargetOptions::Rdp(_) => plan_sign_in(db, user, target.id.0, &target.name, via_ticket)
+                .await
+                .map(|plan| {
+                    plan.choices()
+                        .iter()
+                        .map(|choice| TargetAccount {
+                            id: choice.account_id,
+                            account: choice.label(),
+                            kind: account_kind(choice.kind),
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.user_message().to_owned()),
+            _ => Ok(vec![]),
+        };
+        Ok(match accounts {
+            Ok(accounts) => GetTargetAccountsResponse::Ok(Json(accounts)),
+            Err(message) => {
+                warn!(user = %user.username, target = %target.name, message, "No account to connect to the target with");
+                GetTargetAccountsResponse::NoAccount(Json(message))
+            }
+        })
+    }
+
     #[oai(
         path = "/web-ssh/sessions",
         method = "post",
@@ -80,42 +160,22 @@ impl Api {
     )]
     async fn api_create_web_ssh_session(
         &self,
-        remote_addr: &RemoteAddr,
+        req: &Request,
         session: &Session,
         ctx: AuthedSession,
         body: Json<CreateWebSshSessionBody>,
         manager: Data<&Arc<WebSshClientManager>>,
-    ) -> poem::Result<CreateWebSshSessionResponse> {
-        let authorization = match authorize_web_client_target(&ctx, session, body.target_id).await?
-        {
-            WebClientTargetAccess::Authorized(authorization) => authorization,
-            WebClientTargetAccess::ReauthRequired => {
-                return Ok(CreateWebSshSessionResponse::ReauthRequired);
-            }
-            WebClientTargetAccess::Forbidden => {
-                return Ok(CreateWebSshSessionResponse::Forbidden);
-            }
-            WebClientTargetAccess::NotFound => return Ok(CreateWebSshSessionResponse::NotFound),
-        };
-
-        let session_id = manager
-            .create_session(
+    ) -> poem::Result<CreateWebClientSessionResponse> {
+        let account = body.account_id.map(AccountRequest::Id);
+        let remote_address = get_client_socket_addr(req, ctx.services()).await;
+        create_web_client_session(&ctx, session, body.target_id, |authorization| {
+            manager.create_session(
                 ctx.services(),
-                authorization,
-                remote_addr.0.as_socket_addr().copied(),
+                authorization.with_account_request(account),
+                remote_address,
             )
-            .await;
-
-        let session_id = match session_id {
-            Ok(id) => id,
-            Err(WarpgateError::SessionLimitReached) => {
-                return Ok(CreateWebSshSessionResponse::TooManyRequests);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        Ok(CreateWebSshSessionResponse::Created(Json(
-            WebSshSessionCreated { session_id },
-        )))
+        })
+        .await
     }
 
     #[oai(
@@ -129,22 +189,8 @@ impl Api {
         req: &Request,
         Path(session_id): Path<UserSessionId>,
         manager: Data<&Arc<WebSshClientManager>>,
-    ) -> poem::Result<GetWebSshSessionResponse> {
-        let owner = web_client_session_owner(&ctx, session_id).await?;
-        proxy_or_serve(&ctx, req, owner, None::<&()>, || async {
-            match manager.access(session_id, ctx.auth.user_id()).await {
-                SessionAccess::Granted(session) => {
-                    Ok(GetWebSshSessionResponse::Ok(Json(WebSshSessionInfo {
-                        target_name: session.target_name().into(),
-                        target_kind: *session.target_kind(),
-                    })))
-                }
-                SessionAccess::NotFound | SessionAccess::Forbidden => {
-                    Ok(GetWebSshSessionResponse::NotFound)
-                }
-            }
-        })
-        .await
+    ) -> poem::Result<GetWebClientSessionResponse> {
+        get_web_client_session(&ctx, req, session_id, &manager).await
     }
 
     #[oai(
@@ -158,39 +204,7 @@ impl Api {
         req: &Request,
         Path(session_id): Path<UserSessionId>,
         manager: Data<&Arc<WebSshClientManager>>,
-    ) -> poem::Result<DeleteWebSshSessionResponse> {
-        let owner = web_client_session_owner(&ctx, session_id).await?;
-        proxy_or_serve(&ctx, req, owner, None::<&()>, || async {
-            match manager.access(session_id, ctx.auth.user_id()).await {
-                SessionAccess::Granted(_) => {
-                    manager.remove_session(session_id).await;
-                    Ok(DeleteWebSshSessionResponse::Deleted)
-                }
-                SessionAccess::Forbidden => Ok(DeleteWebSshSessionResponse::Forbidden),
-                SessionAccess::NotFound => Ok(DeleteWebSshSessionResponse::NotFound),
-            }
-        })
-        .await
-    }
-}
-
-impl ReparseForwardedResponse for GetWebSshSessionResponse {
-    async fn reparse_forwarded_response(response: Response) -> poem::Result<Self> {
-        match response.status() {
-            StatusCode::OK => Ok(Self::Ok(Json(parse_forwarded_body(response).await?))),
-            StatusCode::NOT_FOUND => Ok(Self::NotFound),
-            _ => Err(forwarded_error(response).await),
-        }
-    }
-}
-
-impl ReparseForwardedResponse for DeleteWebSshSessionResponse {
-    async fn reparse_forwarded_response(response: Response) -> poem::Result<Self> {
-        match response.status() {
-            StatusCode::NO_CONTENT => Ok(Self::Deleted),
-            StatusCode::FORBIDDEN => Ok(Self::Forbidden),
-            StatusCode::NOT_FOUND => Ok(Self::NotFound),
-            _ => Err(forwarded_error(response).await),
-        }
+    ) -> poem::Result<DeleteWebClientSessionResponse> {
+        delete_web_client_session(&ctx, req, session_id, &manager).await
     }
 }

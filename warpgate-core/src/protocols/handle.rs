@@ -7,13 +7,15 @@ use tracing::{Instrument, info_span};
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{
-    NodeId, Protocol, Target, TargetOptionsVariant, TargetSessionId, UserSessionId, WarpgateError,
+    FromTargetOptions, NodeId, PostQuantumPolicy, Protocol, TargetOptionsVariant, TargetSessionId,
+    UserSessionId, WarpgateError,
 };
 use warpgate_db_entities::TargetSession::TargetSessionOpenOutcome;
 use warpgate_db_entities::{TargetSession, UserSession};
 
+use crate::logging::AuditEvent;
 use crate::rate_limiting::{RateLimiterRegistry, stack_rate_limiters};
-use crate::{ApprovedTarget, State, TargetAuthorization, UserSessionState};
+use crate::{ApprovedTarget, CachedParameter, State, TargetAuthorization, UserSessionState};
 
 pub trait SessionHandle {
     fn close(&mut self);
@@ -34,11 +36,12 @@ pub struct WarpgateServerHandle {
     node_owned: bool,
     node_id: NodeId,
     provisional: bool,
+    post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
 }
 
 impl WarpgateServerHandle {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub const fn new(
         user_session_id: UserSessionId,
         db: DatabaseConnection,
         state: Arc<Mutex<State>>,
@@ -47,6 +50,7 @@ impl WarpgateServerHandle {
         protocol: Protocol,
         node_owned: bool,
         node_id: NodeId,
+        post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
     ) -> Self {
         Self {
             user_session_id,
@@ -58,6 +62,7 @@ impl WarpgateServerHandle {
             node_owned,
             node_id,
             provisional: false,
+            post_quantum_policy,
         }
     }
 
@@ -102,6 +107,12 @@ impl WarpgateServerHandle {
     ) -> Result<(), WarpgateError> {
         use sea_orm::ActiveValue::Set;
 
+        // Only a completed authentication gives a session an identity. A ticket
+        // login has no auth state and ends its unauthenticated phase here
+        if let Some(pre_auth) = state.pre_auth() {
+            pre_auth.credential_accepted();
+        }
+
         if state.user_info.as_ref() == Some(&user_info) {
             return Ok(());
         }
@@ -133,29 +144,37 @@ impl WarpgateServerHandle {
         Ok(())
     }
 
-    pub async fn start_target_session<O>(
-        &mut self,
+    pub async fn start_target_session<O: FromTargetOptions>(
+        &self,
         authorization: TargetAuthorization<O>,
     ) -> Result<TargetSessionStart<O>, WarpgateError> {
         self.stamp_target_session_identity(&authorization).await?;
 
-        if self.needs_target_approval(authorization.target()).await? {
+        if self.needs_target_approval(&authorization).await? {
             return Ok(TargetSessionStart::NeedsApproval(authorization));
         }
 
-        let id = self.open_target_session_row(&authorization).await?;
-        Ok(TargetSessionStart::Started(AdmittedTarget {
-            id,
-            approved: ApprovedTarget::new(authorization),
-        }))
+        Ok(TargetSessionStart::Started(
+            self.admit(ApprovedTarget::new(authorization)).await?,
+        ))
     }
 
     /// Register the target session in the DB and issue an ID
-    pub async fn register_approved_target_session<O>(
+    pub async fn register_approved_target_session<O: FromTargetOptions>(
         &self,
         approved: ApprovedTarget<O>,
     ) -> Result<AdmittedTarget<O>, WarpgateError> {
         self.stamp_target_session_identity(&approved).await?;
+        self.admit(approved).await
+    }
+
+    /// The target was resolved earlier, possibly before a wait for approval.
+    /// The post-quantum policy may have changed since, and is applied here
+    async fn admit<O: FromTargetOptions>(
+        &self,
+        approved: ApprovedTarget<O>,
+    ) -> Result<AdmittedTarget<O>, WarpgateError> {
+        let approved = approved.for_connection(&self.post_quantum_policy.get().await?)?;
         let id = self.open_target_session_row(&approved).await?;
         Ok(AdmittedTarget { id, approved })
     }
@@ -189,19 +208,28 @@ impl WarpgateServerHandle {
         &self,
         authorization: &TargetAuthorization<O>,
     ) -> Result<TargetSessionId, WarpgateError> {
+        let target = authorization.target();
         let outcome = TargetSession::open_or_lookup(
             &self.db,
             TargetSessionId(Uuid::new_v4()),
             self.user_session_id,
-            authorization.target(),
+            target,
             self.node_owned.then_some(self.node_id),
             authorization.ticket_id(),
-            authorization.user_info(),
         )
         .await?;
 
         let target_session = match outcome {
             TargetSessionOpenOutcome::Created(model) => {
+                let user_info = authorization.user_info();
+                AuditEvent::TargetSessionStarted {
+                    session_id: model.id.0,
+                    target_id: target.id,
+                    target_name: target.name.clone(),
+                    user_id: user_info.id,
+                    username: user_info.username.clone(),
+                }
+                .emit();
                 self.user_session_state.lock().await.emit_change();
 
                 model
@@ -211,12 +239,25 @@ impl WarpgateServerHandle {
         Ok(target_session.id)
     }
 
-    async fn needs_target_approval(&self, target: &Target) -> Result<bool, WarpgateError> {
-        if !target.require_approval {
+    /// Whether the connection must wait at the approval gate: the target asks for approval, or
+    /// an access policy does. A policy that denies refuses it here ([`access_policy`]).
+    ///
+    /// A connection that joins a target session already open in this user session is not a new
+    /// start: it is neither asked again nor refused because a schedule has closed since.
+    ///
+    /// [`access_policy`]: crate::access_policy
+    async fn needs_target_approval<O>(
+        &self,
+        authorization: &TargetAuthorization<O>,
+    ) -> Result<bool, WarpgateError> {
+        let target = authorization.target();
+        if TargetSession::is_open(&self.db, self.user_session_id, target.id).await? {
             return Ok(false);
         }
-        // skip the check if there is already a matching open target session in this user session
-        Ok(!TargetSession::is_open(&self.db, self.user_session_id, target.id).await?)
+        Ok(!matches!(
+            crate::approvals::requirement_for(&self.db, authorization).await?,
+            crate::approvals::Requirement::None
+        ))
     }
 
     /// Wraps a client stream, adding rate limiters. Wrapping happens at connection time
@@ -267,6 +308,20 @@ impl<O> AdmittedTarget<O> {
 
     pub fn into_approved(self) -> ApprovedTarget<O> {
         self.approved
+    }
+}
+
+impl<O: TargetOptionsVariant> AdmittedTarget<O> {
+    /// Fill the connection's options in, with the account Access Control authorized
+    /// ([`crate::access_control::admit_account`]). Crate-only, like the capability itself.
+    pub(crate) fn with_target_options(
+        self,
+        change: impl FnOnce(&mut warpgate_common::TargetOptions),
+    ) -> Result<Self, WarpgateError> {
+        Ok(Self {
+            id: self.id,
+            approved: self.approved.with_target_options(change)?,
+        })
     }
 }
 

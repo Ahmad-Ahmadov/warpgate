@@ -1,16 +1,12 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use sea_orm::sea_query::IntoCondition;
-use sea_orm::{EntityTrait, QueryFilter};
 use tokio::sync::Mutex;
 use tracing::warn;
 use warpgate_common::auth::{ApprovalKind, RememberApprovalBy};
-use warpgate_common::{UserSessionId, WarpgateError};
+use warpgate_common::{FromTargetOptions, UserSessionId, WarpgateError};
 use warpgate_db_entities::SessionApprovalRequest;
-use warpgate_db_entities::SessionApprovalRequest::{
-    Advertised, UndecidedApprovalRequestStatus, close_request, mark_consumed,
-};
+use warpgate_db_entities::SessionApprovalRequest::{Advertised, mark_consumed};
 
 use super::*;
 use crate::cluster::ClusterNotification;
@@ -20,6 +16,7 @@ use crate::services::Services;
 use crate::{TargetSessionStart, WarpgateServerHandle};
 
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum GateOutcome<O = warpgate_common::TargetOptions> {
     Approved(ApprovedTarget<O>),
     Refused,
@@ -38,6 +35,7 @@ impl<O> GateOutcome<O> {
 
 /// Current state of an approval gate
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum PolledGate<O = warpgate_common::TargetOptions> {
     Approved(ApprovedTarget<O>),
     Refused,
@@ -71,6 +69,23 @@ impl GatedConnection {
     }
 }
 
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum Admission<O = warpgate_common::TargetOptions> {
+    Admitted(AdmittedTarget<O>),
+    Refused,
+    Expired,
+}
+
+impl<O> Admission<O> {
+    pub fn admitted(self) -> Result<AdmittedTarget<O>, WarpgateError> {
+        match self {
+            Self::Admitted(admitted) => Ok(admitted),
+            Self::Refused | Self::Expired => Err(WarpgateError::SessionNotApproved),
+        }
+    }
+}
+
 /// Start a target session, waiting for approval if needed
 /// and handle approval result. This is the only transition path from "authorized" to "admitted" for protocols that can wait for approval.
 ///
@@ -78,18 +93,19 @@ impl GatedConnection {
 ///
 /// `notify_waiting` is called if waiting for an administrator (TODO use a more explicit event sender)
 ///
-/// Refusal return WarpgateError::SessionNotApproved
-///
 /// This wraps require_admin_approval()
+///
+/// Protocols that can communicate with the user during the wait must drive
+/// `require_admin_approval()` + `poll_admin_approval()` themselves.
 pub async fn admit_target_session<O, F, Fut>(
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<O>,
     connection: GatedConnection,
     notify_waiting: F,
-) -> Result<AdmittedTarget<O>, WarpgateError>
+) -> Result<Admission<O>, WarpgateError>
 where
-    O: Send + Sync,
+    O: FromTargetOptions + Send + Sync,
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), WarpgateError>>,
 {
@@ -99,26 +115,39 @@ where
         .start_target_session(authorization)
         .await?;
     let authorization = match started {
-        TargetSessionStart::Started(started) => return Ok(started),
+        TargetSessionStart::Started(admitted) => {
+            handle.lock().await.confirm();
+            return Ok(Admission::Admitted(admitted));
+        }
         TargetSessionStart::NeedsApproval(authorization) => authorization,
     };
 
     let session_id = handle.lock().await.user_session_id();
 
-    let outcome: GateOutcome<O> = services
-        .require_admin_approval(authorization, session_id, connection, notify_waiting)
-        .await?;
+    let outcome: GateOutcome<O> = Box::pin(services.require_admin_approval(
+        authorization,
+        session_id,
+        connection,
+        notify_waiting,
+    ))
+    .await?;
 
-    let Some(approved) = outcome.approved() else {
-        warn!(%session_id, "Session was not approved by an administrator");
-        return Err(WarpgateError::SessionNotApproved);
+    let approved = match outcome {
+        GateOutcome::Approved(approved) => approved,
+        GateOutcome::Refused => {
+            warn!(%session_id, "Session was refused by an administrator");
+            return Ok(Admission::Refused);
+        }
+        GateOutcome::Expired => {
+            warn!(%session_id, "Session approval expired without a decision");
+            return Ok(Admission::Expired);
+        }
     };
 
-    handle
-        .lock()
-        .await
-        .register_approved_target_session(approved)
-        .await
+    let mut handle = handle.lock().await;
+    let admitted = handle.register_approved_target_session(approved).await?;
+    handle.confirm();
+    Ok(Admission::Admitted(admitted))
 }
 
 impl Services {
@@ -136,28 +165,53 @@ impl Services {
         Fut: Future<Output = Result<(), E>>,
     {
         let subject = connection.subject_for(session_id, &authorization);
-        if !authorization.target().require_approval {
-            return Ok(GateOutcome::Approved(ApprovedTarget::new(authorization)));
-        }
+        // None: this connection needs no approval. A policy's approvals are single use and
+        // bound to the account, so they are never remembered; the target's own setting still is.
+        let ask = match requirement_for(&self.db, &authorization).await? {
+            Requirement::None => {
+                return Ok(GateOutcome::Approved(ApprovedTarget::new(authorization)));
+            }
+            Requirement::TargetSetting => None,
+            Requirement::Policy(ask) => Some(ask),
+        };
 
         let session_id = subject.session_id;
 
-        if self.admin_approval_is_remembered(&subject).await? {
+        // A target authorization means the user has authenticated, but a login
+        // without an auth state (a ticket) is still in its unauthenticated
+        // phase, whose deadline is shorter than the wait
+        if let Some(pre_auth) = self.pre_auth(&session_id).await {
+            pre_auth.credential_accepted();
+        }
+
+        if ask.is_none() && self.admin_approval_is_remembered(&subject).await? {
             subject.emit_bypassed_event();
             return Ok(GateOutcome::Approved(ApprovedTarget::new(authorization)));
         }
 
+        if let Some(ask) = &ask {
+            self.prepare_policy_request(&subject, ask).await?;
+        }
+
         let mut guard = PendingApproval::guarding(self.db.clone(), &subject);
-        if matches!(
-            self.announce_admin_request(&subject).await?,
-            Advertised::TicketExhausted
-        ) {
-            return Ok(GateOutcome::Refused);
+        match self.announce_admin_request(&subject).await? {
+            Advertised::TicketExhausted => return Ok(GateOutcome::Refused),
+            Advertised::Asked => {
+                if let Some(ask) = &ask {
+                    self.emit_policy_request(&authorization, &subject, ask)
+                        .await?;
+                }
+            }
+            Advertised::AlreadyAdvertised => {}
         }
 
         notify_waiting().await?;
 
-        let timeout = self.admin_approval_timeout().await?;
+        let timeout = if ask.is_some() {
+            self.policy_wait(&subject).await?
+        } else {
+            self.admin_approval_timeout().await?
+        };
         // audite event has already been emitted by the resolving code
         let decision = match await_row_decision(
             &self.db,
@@ -173,15 +227,46 @@ impl Services {
                 decision
             }
             DecisionWaitOutcome::TimedOut => {
+                // `Expired` ends the session, so the question is closed before
+                // returning rather than by the guard's drop task: a row left
+                // pending past this point could still be approved with nobody
+                // waiting on it.
                 guard.timed_out();
-                subject.emit_timed_out_event();
-                return Ok(GateOutcome::Expired);
+                if close_timed_out(&self.db, &subject).await? {
+                    return Ok(GateOutcome::Expired);
+                }
+                // A decision landed between the last poll and the close
+                match row_decision(
+                    &self.db,
+                    session_id,
+                    ApprovalKind::Admin,
+                    &subject.target_name,
+                )
+                .await?
+                {
+                    Some(decision) => {
+                        guard.decided();
+                        decision
+                    }
+                    None => return Ok(GateOutcome::Expired),
+                }
             }
             DecisionWaitOutcome::Ended => return Ok(GateOutcome::Expired),
         };
 
         match decision {
             ApprovalDecision::Approved(_) => {
+                if ask.is_some() {
+                    match self.spend_policy_approval(&authorization, &subject).await? {
+                        Spent::Yes => {}
+                        // Lapsed, spent, or for another account: it may be asked again.
+                        Spent::NeedsNewRequest => {
+                            self.discard_policy_request(&subject).await?;
+                            return Ok(GateOutcome::Expired);
+                        }
+                        Spent::Refused => return Ok(GateOutcome::Refused),
+                    }
+                }
                 Ok(GateOutcome::Approved(ApprovedTarget::new(authorization)))
             }
             ApprovalDecision::Rejected => Ok(GateOutcome::Refused),
@@ -209,15 +294,23 @@ impl Services {
         session_id: UserSessionId,
         connection: GatedConnection,
     ) -> Result<PolledGate<O>, WarpgateError> {
-        if !authorization.target().require_approval {
-            return Ok(PolledGate::Approved(ApprovedTarget::new(authorization)));
-        }
+        let ask = match requirement_for(&self.db, &authorization).await? {
+            Requirement::None => {
+                return Ok(PolledGate::Approved(ApprovedTarget::new(authorization)));
+            }
+            Requirement::TargetSetting => None,
+            Requirement::Policy(ask) => Some(ask),
+        };
 
         let subject = connection.subject_for(session_id, &authorization);
 
-        if self.admin_approval_is_remembered(&subject).await? {
+        if ask.is_none() && self.admin_approval_is_remembered(&subject).await? {
             subject.emit_bypassed_event();
             return Ok(PolledGate::Approved(ApprovedTarget::new(authorization)));
+        }
+
+        if let Some(ask) = &ask {
+            self.prepare_policy_request(&subject, ask).await?;
         }
 
         let key = SessionApprovalRequest::Key::new(
@@ -225,44 +318,53 @@ impl Services {
             ApprovalKind::Admin,
             &subject.target_name,
         );
-        let row = SessionApprovalRequest::Entity::find()
-            .filter(key.clone().into_condition())
-            .one(&self.db)
-            .await?;
-        let Some(row) = row else {
+        let Some(row) = find_row(
+            &self.db,
+            subject.session_id,
+            ApprovalKind::Admin,
+            &subject.target_name,
+        )
+        .await?
+        else {
             // A fresh question is paid for by the use taken at authentication,
             // so this cannot come back exhausted; matched anyway so the enum
             // stays honest.
             return Ok(match self.announce_admin_request(&subject).await? {
                 Advertised::TicketExhausted => PolledGate::Refused,
-                _ => PolledGate::Pending,
+                Advertised::Asked => {
+                    if let Some(ask) = &ask {
+                        self.emit_policy_request(&authorization, &subject, ask)
+                            .await?;
+                    }
+                    PolledGate::Pending
+                }
+                Advertised::AlreadyAdvertised => PolledGate::Pending,
             });
         };
 
-        match row_state(&row)? {
+        match row_state(&row) {
             RowState::Ended => {
                 // request again, spending the ticket if needed
                 Ok(match self.announce_admin_request(&subject).await? {
                     Advertised::TicketExhausted => PolledGate::Refused,
-                    _ => PolledGate::Pending,
+                    Advertised::Asked => {
+                        if let Some(ask) = &ask {
+                            self.emit_policy_request(&authorization, &subject, ask)
+                                .await?;
+                        }
+                        PolledGate::Pending
+                    }
+                    Advertised::AlreadyAdvertised => PolledGate::Pending,
                 })
             }
+            // A policy request's expiry was applied just above, by `prepare_policy_request`.
+            RowState::Pending if ask.is_some() => Ok(PolledGate::Pending),
             RowState::Pending => {
                 let timeout = self.admin_approval_timeout().await?;
                 #[allow(clippy::cast_possible_wrap)]
                 let window = time::Duration::seconds(timeout.as_secs() as i64);
                 if time::OffsetDateTime::now_utc() - row.started >= window {
-                    if close_request(
-                        &self.db,
-                        subject.session_id,
-                        ApprovalKind::Admin,
-                        &subject.target_name,
-                        UndecidedApprovalRequestStatus::TimedOut,
-                    )
-                    .await?
-                    {
-                        subject.emit_timed_out_event();
-                    }
+                    close_timed_out(&self.db, &subject).await?;
                     if matches!(
                         self.announce_admin_request(&subject).await?,
                         Advertised::TicketExhausted
@@ -276,7 +378,29 @@ impl Services {
                 mark_consumed(&self.db, key).await?;
                 match decision {
                     ApprovalDecision::Approved(_) => {
-                        Ok(PolledGate::Approved(ApprovedTarget::new(authorization)))
+                        let Some(ask) = &ask else {
+                            return Ok(PolledGate::Approved(ApprovedTarget::new(authorization)));
+                        };
+                        match self.spend_policy_approval(&authorization, &subject).await? {
+                            Spent::Yes => {
+                                Ok(PolledGate::Approved(ApprovedTarget::new(authorization)))
+                            }
+                            Spent::Refused => Ok(PolledGate::Refused),
+                            // Lapsed, spent, or for another account: ask again.
+                            Spent::NeedsNewRequest => {
+                                self.discard_policy_request(&subject).await?;
+                                self.prepare_policy_request(&subject, ask).await?;
+                                Ok(match self.announce_admin_request(&subject).await? {
+                                    Advertised::TicketExhausted => PolledGate::Refused,
+                                    Advertised::Asked => {
+                                        self.emit_policy_request(&authorization, &subject, ask)
+                                            .await?;
+                                        PolledGate::Pending
+                                    }
+                                    Advertised::AlreadyAdvertised => PolledGate::Pending,
+                                })
+                            }
+                        }
                     }
                     ApprovalDecision::Rejected => Ok(PolledGate::Refused),
                 }

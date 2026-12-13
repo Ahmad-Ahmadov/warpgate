@@ -1,9 +1,11 @@
+#![recursion_limit = "256"]
 pub mod api;
 mod approval_gate;
 mod catchall;
 mod client_cache;
 mod common;
 mod middleware;
+mod path_matcher;
 pub mod proxy;
 mod session;
 mod session_handle;
@@ -15,32 +17,34 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use common::inject_request_authorization;
 pub use common::{PROTOCOL_NAME, SsoLoginState};
+use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::{FutureExt, future, stream};
 use http::HeaderValue;
 use poem::endpoint::{EmbeddedFileEndpoint, EmbeddedFilesEndpoint};
-use poem::listener::{AcceptorExt, Listener, RustlsConfig};
 use poem::middleware::SetHeader;
-use poem::session::ServerSession;
+use poem::session::{ServerSession, Session};
 use poem::web::Data;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoEndpoint, IntoResponse, Route, Server};
 use poem_openapi::OpenApiService;
 use tokio::sync::Mutex;
-use tracing::{Instrument, debug, warn};
+use tracing::{Instrument, warn};
 use warpgate_admin::admin_api_app;
-use warpgate_common::ListenEndpoint;
-use warpgate_common::helpers::proxy_protocol::MaybeProxyProtocolAcceptor;
 use warpgate_common::version::warpgate_version;
+use warpgate_common::{ListenEndpoint, Protocol};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
+use warpgate_common_http::cluster_tls::{ClusterAwareTlsConfigs, cluster_aware_tls_acceptor};
 use warpgate_common_http::errors::render_errors;
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_common_http::logging::{
     get_client_ip, log_request_error, log_request_result, span_for_request,
 };
-use warpgate_common_http::warpgate_csp_with_connect_src;
+use warpgate_common_http::{
+    HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, WARPGATE_PLAYGROUND_CSP, cluster_peer_extension,
+    tls_connection_info_extension, warpgate_csp_with_connect_src,
+};
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
-use warpgate_tls::{TlsCertificateAndPrivateKey, TlsCertificateBundle, TlsPrivateKey};
+use warpgate_tls::TlsCertificateAndPrivateKey;
 use warpgate_web::Assets;
 use warpgate_web_desktop::WebDesktopClientManager;
 use warpgate_web_desktop::api::ws_handler as desktop_web_client_ws_handler;
@@ -48,15 +52,16 @@ use warpgate_web_ssh::WebSshClientManager;
 use warpgate_web_ssh::api::ws_handler as ssh_web_client_ws_handler;
 
 use crate::api::common::forward_ws_to_session_owner;
-use crate::client_cache::{HTTP_CLIENT_CACHE_VACUUM_INTERVAL, HttpClientCache};
-use crate::common::{endpoint_auth, page_auth};
+use crate::client_cache::HttpClientCache;
+use crate::common::{SessionExt, endpoint_auth, page_auth};
 use crate::middleware::{
-    ContentSecurityPolicyMiddleware, CookieHostMiddleware, TicketMiddleware,
-    WARPGATE_PLAYGROUND_CSP,
+    CookieHostMiddleware, SecurityHeadersMiddleware, TicketMiddleware, limit_request_body,
 };
 use crate::session::SessionStore;
-use crate::session_handle::warpgate_server_handle_for_request;
 use crate::session_storage::SharedSessionStorage;
+
+/// Where the admin API sits under `/@warpgate`
+const ADMIN_API_MOUNT: &str = "/admin/api";
 
 pub struct HTTPProtocolServer {
     services: Services,
@@ -70,36 +75,24 @@ impl HTTPProtocolServer {
     }
 }
 
-/// The S3 bucket origin to allow-list in the admin document CSP, or `None` when
+/// The object storage origin to allow-list in the admin document CSP, or `None` when
 /// recordings are on disk (or the config can't be read). Read live so a storage
 /// config change takes effect on the next admin page load.
-async fn recordings_s3_browser_origin(ctx: &UnauthenticatedRequestContext) -> Option<String> {
-    match ctx
-        .parameters()
-        .await
-        .ok()?
+async fn recordings_storage_browser_origin(ctx: &UnauthenticatedRequestContext) -> Option<String> {
+    let parameters = ctx.parameters().await.ok()?;
+    match parameters
         .recordings_storage_config()
         .ok()?
+        .for_connection(&parameters.post_quantum_policy())
     {
+        // Streaming through Warpgate keeps the fetch same-origin, so storage
+        // only needs allow-listing when the browser is redirected to it.
+        RecordingsStorageConfig::S3(s3) if s3.serve_through_warpgate => None,
+        RecordingsStorageConfig::Azure(azure) if azure.serve_through_warpgate => None,
         RecordingsStorageConfig::S3(s3) => s3.browser_origin(),
+        RecordingsStorageConfig::Azure(azure) => azure.browser_origin(),
         RecordingsStorageConfig::Disk(_) => None,
     }
-}
-
-fn make_rustls_config(tls: Vec<TlsCertificateAndPrivateKey>) -> Result<RustlsConfig> {
-    let mut certificates = tls.into_iter();
-    let primary = certificates
-        .next()
-        .context("HTTP requires a TLS certificate and key")?;
-
-    let mut cfg = RustlsConfig::new().fallback(primary.into());
-    for certificate_and_key in certificates {
-        for name in certificate_and_key.certificate.sni_names()? {
-            debug!(?name, "Adding SNI certificate");
-            cfg = cfg.certificate(name, certificate_and_key.clone().into());
-        }
-    }
-    Ok(cfg)
 }
 
 impl ProtocolServer for HTTPProtocolServer {
@@ -107,25 +100,24 @@ impl ProtocolServer for HTTPProtocolServer {
         self,
         address: ListenEndpoint,
         proxy_protocol: bool,
-        mut tls: Vec<TlsCertificateAndPrivateKey>,
+        tls: Vec<TlsCertificateAndPrivateKey>,
     ) -> Result<BoxFuture<'static, Result<()>>> {
-        // Present the cluster identity certificate along other SNI certs
-        if !tls.is_empty() {
-            // catch the weird case of no cert at all
-            let identity = &self.services.cluster.tls_identity;
-            tls.push(TlsCertificateAndPrivateKey {
-                certificate: TlsCertificateBundle::from_bytes(
-                    identity.certificate_pem.clone().into_bytes(),
-                )?,
-                private_key: TlsPrivateKey::from_bytes(
-                    identity.private_key_pem.clone().into_bytes(),
-                )?,
-            });
+        if tls.is_empty() {
+            anyhow::bail!("HTTP requires a TLS certificate and key");
         }
+        // Public certificates by SNI; the cluster identity (with mandatory
+        // client auth) under its own SNI name
+        let tls_configs = ClusterAwareTlsConfigs::new(
+            tls,
+            &self.services.cluster.tls_identity,
+            self.services
+                .post_quantum_required_for_clients(Protocol::Http),
+        )
+        .context("rustls setup")?;
 
         let session_storage = SharedSessionStorage::new(self.services.db.clone());
         let session_store = SessionStore::new();
-        let http_client_cache = HttpClientCache::default();
+        let http_client_cache = HttpClientCache::new(std::time::Duration::MAX);
 
         let cache_bust = || {
             SetHeader::new().overriding(
@@ -221,7 +213,7 @@ impl ProtocolServer for HTTPProtocolServer {
                     EmbeddedFilesEndpoint::<Assets>::new().with(cache_static()),
                 )
                 .nest(
-                    "/admin/api",
+                    ADMIN_API_MOUNT,
                     endpoint_auth(admin_api_app).with(cache_bust()),
                 )
                 .at(
@@ -236,7 +228,7 @@ impl ProtocolServer for HTTPProtocolServer {
                             // via presigned URLs, so the bucket origin must be allow-listed
                             // in this document's CSP.
                             let origin = match Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req).await {
-                                Ok(ctx) => recordings_s3_browser_origin(ctx.0).await,
+                                Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
                                 Err(_) => None,
                             };
                             let mut resp = ep.call(req).await?.into_response();
@@ -247,6 +239,11 @@ impl ProtocolServer for HTTPProtocolServer {
                             }
                             Ok(resp)
                         }),
+                )
+                .at("/api/logo", poem::get(api::logo::api_get_logo))
+                .at(
+                    api::gitops_webhook::PATH,
+                    poem::post(api::gitops_webhook::api_post_gitops_webhook),
                 )
                 .at(
                     "/api/auth/web-auth-requests/stream",
@@ -263,8 +260,15 @@ impl ProtocolServer for HTTPProtocolServer {
                 .at(
                     "",
                     EmbeddedFileEndpoint::<Assets>::new("src/gateway/index.html")
-                        .with(cache_bust()),
+                        .with(cache_bust())
+                        // #/authorize-terminal hands its token to a client
+                        // listening on the loopback address.
+                        .with(SetHeader::new().overriding(
+                            http::header::CONTENT_SECURITY_POLICY,
+                            warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
+                        )),
                 )
+                .around(limit_request_body)
                 .around({
                     let services = services;
                     move |ep, req| {
@@ -290,7 +294,7 @@ impl ProtocolServer for HTTPProtocolServer {
                 })
                 .data(web_ssh_manager)
                 .data(web_desktop_manager)
-                .with(ContentSecurityPolicyMiddleware)
+                .with(SecurityHeadersMiddleware)
         };
 
         let app = Route::new()
@@ -310,14 +314,12 @@ impl ProtocolServer for HTTPProtocolServer {
                     .clone();
 
                 let req = { sm.lock().await.process_request(req).await? };
-                let handle = warpgate_server_handle_for_request(&req).await.ok();
-                let span = match handle {
-                    Some(ref handle) => {
-                        let handle = handle.lock().await;
-                        span_for_request(&req, ctx.services(), Some(&*handle)).await?
-                    }
-                    None => span_for_request(&req, ctx.services(), None).await?,
-                };
+                // The user joins in `inject_request_authorization`, which can
+                // still reject the cookie
+                let session_id = <&Session>::from_request_without_body(&req)
+                    .await?
+                    .get_session_id();
+                let span = span_for_request(&req, ctx.services(), session_id, None).await;
 
                 ep.call(req).instrument(span).await
             })
@@ -331,6 +333,8 @@ impl ProtocolServer for HTTPProtocolServer {
                 session_storage.clone(),
             ))
             .with(CookieHostMiddleware::new(base_cookie_domain))
+            .with(cluster_peer_extension())
+            .with(tls_connection_info_extension())
             .data(UnauthenticatedRequestContext::new(self.services.clone()).await)
             .data(http_client_cache.clone())
             .data(session_store.clone())
@@ -354,21 +358,25 @@ impl ProtocolServer for HTTPProtocolServer {
                 if let Err(error) = session_storage.gc(cookie_max_age).await {
                     warn!(%error, "Failed to expire stored HTTP sessions");
                 }
-                http_client_cache.vacuum().await;
-                tokio::time::sleep(HTTP_CLIENT_CACHE_VACUUM_INTERVAL).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
 
-        let rustls_config = make_rustls_config(tls).context("rustls setup")?;
-
         // Bind the socket now (errors here are non-fatal to the supervisor); the
         // returned future drives the accept loop (errors there restart the listener).
-        let acceptor = address.poem_listener()?.into_acceptor().await?;
-        let acceptor = MaybeProxyProtocolAcceptor::new(acceptor, proxy_protocol)
-            .rustls(stream::once(future::ready(rustls_config)));
+        let acceptor = address.poem_acceptor().await?;
+        let acceptor = cluster_aware_tls_acceptor(
+            acceptor,
+            proxy_protocol,
+            tls_configs,
+            self.services.cluster.clone(),
+        );
 
         Ok(async move {
-            Server::new_with_acceptor(acceptor).run(app).await?;
+            Server::new_with_acceptor(acceptor)
+                .http2_max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN)
+                .run(app)
+                .await?;
             Ok(())
         }
         .boxed())

@@ -1,9 +1,12 @@
+pub mod access_migration_preview;
 pub mod check;
 pub mod client_keys;
 mod common;
+pub mod config;
 pub mod copy_database;
 pub mod create_user;
 pub mod healthcheck;
+pub mod internal_install_files;
 pub mod migrate;
 pub mod recover_access;
 pub mod run;

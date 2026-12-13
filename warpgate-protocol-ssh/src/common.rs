@@ -1,8 +1,9 @@
 use std::fmt::{Display, Formatter};
 
 use bytes::Bytes;
-use russh::{ChannelId, Pty, Sig};
+use russh::{ChannelId, Preferred, Pty, Sig, cipher};
 use serde::{Deserialize, Serialize};
+use warpgate_core::sane_terminal_size;
 
 #[derive(Clone, Debug)]
 pub struct PtyRequest {
@@ -15,12 +16,12 @@ pub struct PtyRequest {
 }
 
 impl PtyRequest {
-    /// Terminal dimensions as `(cols, rows)`, clamped to `u16` with a
-    /// conventional 80x24 fallback for out-of-range values.
+    /// Terminal dimensions as `(cols, rows)`, bounded by
+    /// [`sane_terminal_size`] so a client cannot pick an allocation size.
     pub fn screen_size(&self) -> (u16, u16) {
-        (
-            u16::try_from(self.col_width).unwrap_or(80),
-            u16::try_from(self.row_height).unwrap_or(24),
+        sane_terminal_size(
+            u16::try_from(self.col_width).unwrap_or(u16::MAX),
+            u16::try_from(self.row_height).unwrap_or(u16::MAX),
         )
     }
 }
@@ -99,4 +100,24 @@ pub enum SshRecordingMetadata {
     ForwardedTcpIp { host: String, port: u16 },
     #[serde(rename = "ssh-forwarded-socket")]
     ForwardedSocket { path: String },
+}
+
+/// Post-quantum key exchanges, and only ciphers with 256-bit keys. Grover's
+/// algorithm halves the strength of a cipher key, so AES-128 is left with
+/// 64 bits
+pub fn post_quantum_only_algorithms() -> Preferred {
+    const CIPHERS: &[cipher::Name] = &[
+        cipher::CHACHA20_POLY1305,
+        cipher::AES_256_GCM,
+        cipher::AES_256_CTR,
+    ];
+    Preferred {
+        cipher: Preferred::POST_QUANTUM
+            .cipher
+            .iter()
+            .filter(|name| CIPHERS.contains(name))
+            .copied()
+            .collect(),
+        ..Preferred::POST_QUANTUM
+    }
 }

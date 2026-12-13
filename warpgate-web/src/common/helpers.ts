@@ -31,6 +31,12 @@ export function navigateToExternalUrl(url: string): void {
     location.href = url
 }
 
+/** `values` with `value` added or removed */
+export function withMember<T>(values: T[], value: T, included: boolean): T[] {
+    const others = values.filter(v => v !== value)
+    return included ? [...others, value] : others
+}
+
 export function downloadBlob(content: string, filename: string): void {
     const blob = new Blob([content], { type: 'text/plain' })
     const url = URL.createObjectURL(blob)
@@ -84,4 +90,25 @@ export function uuid(): string {
         const v = c === 'x' ? r : (r & 0x3) | 0x8
         return v.toString(16)
     })
+}
+
+export function logoUrl(etag: string): string {
+    return `/@warpgate/api/logo?v=${encodeURIComponent(etag)}`
+}
+
+export async function preloadImage(url: string): Promise<void> {
+    const image = new Image()
+    image.src = url
+    await Promise.race([
+        image.decode().catch(() => undefined),
+        new Promise(resolve => setTimeout(resolve, 1000)),
+    ])
+}
+
+/**
+ * match the `datetime-local` input format
+ */
+export function toLocalISO(date: Date): string {
+    const tzOffset = date.getTimezoneOffset() * 60000
+    return new Date(date.getTime() - tzOffset).toISOString().slice(0, -5)
 }

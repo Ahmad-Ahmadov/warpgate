@@ -3,15 +3,16 @@ use std::time::Duration;
 use sea_orm::DatabaseConnection;
 use sea_orm::sea_query::IntoCondition;
 use time::OffsetDateTime;
-use tracing::{info, warn};
+use tracing::warn;
 use warpgate_common::auth::ApprovalKind;
-use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{NodeId, UserSessionId, WarpgateError};
+use warpgate_db_entities::AccessApprovalContext;
 use warpgate_db_entities::SessionApprovalRequest::{
     self, Advertised, ApprovalActor, close_request, mark_consumed, upsert_request,
 };
 
 use super::*;
+use crate::logging::AuditEvent;
 
 // An "owning" close-on-drop guard for an approval
 pub(super) struct PendingApproval {
@@ -108,20 +109,69 @@ pub(super) enum RowState {
     Ended,
 }
 
-pub(super) fn row_state(row: &SessionApprovalRequest::Model) -> Result<RowState, WarpgateError> {
+pub(super) fn row_state(row: &SessionApprovalRequest::Model) -> RowState {
     use SessionApprovalRequest::ApprovalRequestStatus;
 
     let decision = match row.status {
-        ApprovalRequestStatus::Pending => return Ok(RowState::Pending),
+        ApprovalRequestStatus::Pending => return RowState::Pending,
         ApprovalRequestStatus::TimedOut | ApprovalRequestStatus::Abandoned => {
-            return Ok(RowState::Ended);
+            return RowState::Ended;
         }
         ApprovalRequestStatus::Rejected => ApprovalDecision::Rejected,
         ApprovalRequestStatus::Approved => {
             ApprovalDecision::Approved(row.scope.unwrap_or(ApprovalScope::Once))
         }
     };
-    Ok(RowState::Decided(decision))
+    RowState::Decided(decision)
+}
+
+pub(super) async fn find_row(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    kind: ApprovalKind,
+    target: &str,
+) -> Result<Option<SessionApprovalRequest::Model>, WarpgateError> {
+    Ok(SessionApprovalRequest::Entity::find()
+        .filter(SessionApprovalRequest::Key::new(session_id, kind, target).into_condition())
+        .one(db)
+        .await?)
+}
+
+/// The decision recorded on the row, if there is one
+pub(super) async fn row_decision(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    kind: ApprovalKind,
+    target: &str,
+) -> Result<Option<ApprovalDecision>, WarpgateError> {
+    let Some(row) = find_row(db, session_id, kind, target).await? else {
+        return Ok(None);
+    };
+    Ok(match row_state(&row) {
+        RowState::Decided(decision) => Some(decision),
+        RowState::Pending | RowState::Ended => None,
+    })
+}
+
+/// Close the request as timed out. Returns whether this close is what ended
+/// it, in which case the timeout is also audited; `false` means a decision or
+/// another close got there first.
+pub(super) async fn close_timed_out(
+    db: &DatabaseConnection,
+    subject: &ApprovalSubject,
+) -> Result<bool, WarpgateError> {
+    let closed = close_request(
+        db,
+        subject.session_id,
+        ApprovalKind::Admin,
+        &subject.target_name,
+        SessionApprovalRequest::UndecidedApprovalRequestStatus::TimedOut,
+    )
+    .await?;
+    if closed {
+        subject.emit_timed_out_event();
+    }
+    Ok(closed)
 }
 
 pub(super) async fn await_row_decision(
@@ -139,10 +189,8 @@ pub(super) async fn await_row_decision(
             () = tokio::time::sleep_until(deadline) => return Ok(DecisionWaitOutcome::TimedOut),
             // The first tick is immediate
             _ = ticker.tick() => {
-                match SessionApprovalRequest::Entity::find().filter(
-                    SessionApprovalRequest::Key::new(session_id, kind, target).into_condition()
-                ).one(db).await {
-                    Ok(Some(row)) => match row_state(&row)? {
+                match find_row(db, session_id, kind, target).await {
+                    Ok(Some(row)) => match row_state(&row) {
                         RowState::Pending => {}
                         RowState::Decided(decision) => {
                             return Ok(DecisionWaitOutcome::Decided(decision));
@@ -172,20 +220,58 @@ pub async fn record_decision(
 ) -> Result<bool, WarpgateError> {
     use SessionApprovalRequest::ApprovalRequestStatus;
 
-    let (status, scope) = match decision {
+    let (status, mut scope) = match decision {
         ApprovalDecision::Approved(scope) => (ApprovalRequestStatus::Approved, Some(scope)),
         ApprovalDecision::Rejected => (ApprovalRequestStatus::Rejected, None),
     };
 
-    let Some(row) = SessionApprovalRequest::Entity::find()
-        .filter(SessionApprovalRequest::Key::new(session_id, kind, target).into_condition())
-        .one(db)
+    let Some(row) = find_row(db, session_id, kind, target)
         .await?
         .filter(|row| row.status == ApprovalRequestStatus::Pending)
     else {
         // entry is gone or already decided
         return Ok(false);
     };
+
+    // A request an access policy asked for carries its own rules (see `policy.rs`): it lapses
+    // unanswered, only its named approvers may approve it, nobody approves their own, and what
+    // is approved is one connection, never a remembered grant.
+    if matches!(kind, ApprovalKind::Admin)
+        && let Some(context) = AccessApprovalContext::find(db, session_id, kind, target).await?
+    {
+        let now = OffsetDateTime::now_utc();
+        if context.expires_at <= now {
+            close_request(
+                db,
+                session_id,
+                kind,
+                target,
+                SessionApprovalRequest::UndecidedApprovalRequestStatus::TimedOut,
+            )
+            .await?;
+            return Ok(false);
+        }
+        if status == ApprovalRequestStatus::Approved {
+            if actor.user_id == row.user_id {
+                return Err(WarpgateError::AccessPolicyDenied(
+                    "You cannot approve your own access request.".into(),
+                ));
+            }
+            if !crate::access_policy::approver_allowed(
+                db,
+                &context.approver_constraints(),
+                actor.user_id.0,
+            )
+            .await?
+            {
+                return Err(WarpgateError::AccessPolicyDenied(
+                    "You are not one of the approvers the access policy names.".into(),
+                ));
+            }
+            scope = Some(ApprovalScope::Once);
+            AccessApprovalContext::mark_approved(db, session_id, kind, target, now).await?;
+        }
+    }
 
     let recorded = SessionApprovalRequest::settle_request(db, &row, status, scope, &actor).await?;
     if recorded {
@@ -204,26 +290,20 @@ pub(super) fn emit_resolved_event(
     actor: &ApprovalActor,
     approved: bool,
 ) {
-    // A user approving their own session is both parties — don't list twice.
-    let mut related = vec![row.user_id];
-
-    if actor.user_id != row.user_id {
-        related.push(actor.user_id);
+    AuditEvent::SessionApprovalResolved {
+        session_id: row.session_id,
+        client_ip: row
+            .remote_address
+            .clone()
+            .unwrap_or_else(|| "<unknown>".into()),
+        user_id: row.user_id,
+        username: row.username.clone(),
+        protocol: row.protocol.clone(),
+        target_name: row.target.clone(),
+        kind: row.kind,
+        resolved_by: actor.username.clone().unwrap_or_else(|| "<unknown>".into()),
+        resolved_by_user_id: actor.user_id,
+        approved,
     }
-
-    info!(
-        target: "audit",
-        _type = "SessionApprovalResolved1",
-        session = %row.session_id,
-        client_ip = %row.remote_address.as_deref().unwrap_or("<unknown>"),
-        user_id = %row.user_id,
-        username = %row.username,
-        protocol = %row.protocol,
-        target = %row.target,
-        kind = ?row.kind,
-        resolved_by = %actor.username.clone().unwrap_or("<unknown>".into()),
-        approved = approved,
-        related_users = %format_related_ids(&related),
-        "Session approval resolved",
-    );
+    .emit();
 }

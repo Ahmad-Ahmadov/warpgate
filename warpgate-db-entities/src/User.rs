@@ -7,7 +7,8 @@ use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Func, IntoCondition};
 use serde::Serialize;
 use uuid::Uuid;
-use warpgate_common::{User, UserDetails, WarpgateError};
+use warpgate_common::auth::CredentialKind;
+use warpgate_common::{ProviderId, User, UserDetails, UserId, WarpgateError};
 
 use crate::{
     CertificateCredential, OtpCredential, PasswordCredential, PublicKeyCredential, Role,
@@ -19,7 +20,7 @@ use crate::{
 #[oai(rename = "User")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub id: Uuid,
+    pub id: UserId,
     #[sea_orm(unique)]
     pub username: String,
     pub credential_policy: serde_json::Value,
@@ -31,6 +32,7 @@ pub struct Model {
     pub ldap_object_uuid: Option<Uuid>,
     #[sea_orm(column_type = "Text", nullable)]
     pub allowed_ip_ranges: serde_json::Value,
+    pub provider: Option<ProviderId>,
 }
 
 impl Related<super::Role::Entity> for Entity {
@@ -147,8 +149,48 @@ impl ActiveModelBehavior for ActiveModel {}
 
 impl Entity {
     pub fn username_eq_ci(username: &str) -> impl IntoCondition {
+        // Imported here because `ExprTrait::is_null` shadows `serde_json::Value::is_null`.
+        use sea_orm::sea_query::ExprTrait;
         Expr::expr(Func::lower(Expr::col(Column::Username))).eq(username.to_lowercase())
     }
+}
+
+impl Model {
+    /// The LDAP server that checks this user's password, if one does.
+    ///
+    /// That is the server the user is linked to, when it has
+    /// `authenticate_users` on. Such a user's password is checked only by
+    /// binding to that server — whether or not the server is currently
+    /// enabled or reachable — and never against local password credentials,
+    /// which would let a password the directory has since disabled, locked or
+    /// changed keep working. Warpgate stores no password for these users.
+    ///
+    /// A user linked to a server that no longer exists has nothing to bind
+    /// to and keeps local passwords, as before; deleting a server that
+    /// authenticates its linked users is refused for that reason.
+    pub async fn ldap_password_server<C: ConnectionTrait>(
+        &self,
+        db: &C,
+    ) -> Result<Option<crate::LdapServer::Model>, DbErr> {
+        let Some(server_id) = self.ldap_server_id else {
+            return Ok(None);
+        };
+        Ok(crate::LdapServer::Entity::find_by_id(server_id)
+            .one(db)
+            .await?
+            .filter(|server| server.authenticate_users))
+    }
+}
+
+/// Parse a user's allowed source ranges.
+///
+/// The column is read on every login (through `list_users`), so one entry that does not parse
+/// fails authentication for everyone. Every writer has to validate through this before storing.
+pub fn parse_allowed_ip_ranges(ranges: Vec<String>) -> Result<Vec<IpNet>, WarpgateError> {
+    ranges
+        .into_iter()
+        .map(|x| IpNet::from_str(&x).map_err(|_| WarpgateError::InvalidNetworkAddress(x)))
+        .collect()
 }
 
 impl TryFrom<Model> for User {
@@ -159,14 +201,7 @@ impl TryFrom<Model> for User {
             None
         } else {
             let ranges: Vec<String> = serde_json::from_value(model.allowed_ip_ranges)?;
-            Some(
-                ranges
-                    .into_iter()
-                    .map(|x| {
-                        IpNet::from_str(&x).map_err(|_| WarpgateError::InvalidNetworkAddress(x))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
+            Some(parse_allowed_ip_ranges(ranges)?)
         };
 
         Ok(Self {
@@ -236,29 +271,30 @@ impl Model {
             credentials,
         })
     }
-}
 
-impl TryFrom<User> for ActiveModel {
-    type Error = WarpgateError;
-
-    fn try_from(user: User) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: Set(user.id),
-            username: Set(user.username),
-            credential_policy: Set(serde_json::to_value(&user.credential_policy)?),
-            description: Set(user.description),
-            rate_limit_bytes_per_second: Set(user.rate_limit_bytes_per_second),
-            ldap_server_id: Set(None),
-            ldap_object_uuid: Set(None),
-            allowed_ip_ranges: Set(match user.allowed_ip_ranges {
-                Some(ranges) => serde_json::to_value(
-                    ranges
-                        .into_iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>(),
-                )?,
-                None => serde_json::Value::Null,
-            }),
-        })
+    pub async fn require_otp_in_policy(self, db: &DatabaseConnection) -> Result<(), WarpgateError> {
+        let password_from_ldap = self.ldap_password_server(db).await?.is_some();
+        let details = self.load_details(db).await?;
+        let mut existing_kinds: Vec<CredentialKind> = details
+            .credentials
+            .iter()
+            .map(warpgate_common::UserAuthCredential::kind)
+            .collect();
+        if password_from_ldap {
+            existing_kinds.push(CredentialKind::Password);
+        }
+        let credential_policy = details
+            .inner
+            .credential_policy
+            .unwrap_or_default()
+            .upgrade_to_otp(&existing_kinds);
+        ActiveModel {
+            id: Set(details.inner.id),
+            credential_policy: Set(serde_json::to_value(Some(credential_policy))?),
+            ..Default::default()
+        }
+        .update(db)
+        .await?;
+        Ok(())
     }
 }

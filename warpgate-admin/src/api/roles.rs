@@ -1,25 +1,20 @@
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
-use poem_openapi::{ApiResponse, Object, OpenApi};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, ModelTrait, QueryFilter, QueryOrder, Set,
-};
-use uuid::Uuid;
+use poem_openapi::{ApiResponse, OpenApi};
+use sea_orm::{EntityTrait, ModelTrait, QueryFilter, QueryOrder};
+use tracing::warn;
 use warpgate_common::{
-    AdminPermission, Role as RoleConfig, Target as TargetConfig, User as UserConfig, WarpgateError,
+    AdminPermission, Role as RoleConfig, RoleId, Target as TargetConfig, User as UserConfig,
+    WarpgateError,
 };
 use warpgate_common_http::errors::invalid_field;
-use warpgate_db_entities::{Role, Target, TargetRoleAssignment, User, UserRoleAssignment};
+use warpgate_core::resources::roles::{self as store, RoleDataRequest};
+use warpgate_core::resources::{Actor, ResourceError};
+use warpgate_db_entities::{Role, Target, User};
 
 use super::AdminContext;
-use crate::api::common::case_insensitive_search;
-
-#[derive(Object)]
-struct RoleDataRequest {
-    name: String,
-    description: Option<String>,
-    is_default: Option<bool>,
-}
+use super::targets::maybe_redacted_target;
+use crate::api::common::{audited, case_insensitive_search};
 
 #[derive(ApiResponse)]
 enum GetRolesResponse {
@@ -67,29 +62,18 @@ impl ListApi {
         admin: AdminContext,
         body: Json<RoleDataRequest>,
     ) -> Result<CreateRoleResponse, WarpgateError> {
-        use warpgate_db_entities::Role;
-
         admin.require(AdminPermission::AccessRolesCreate)?;
 
-        if body.name.is_empty() {
-            return Ok(CreateRoleResponse::BadRequest(invalid_field(
+        match store::create(&admin.services().db, Actor::Admin, &body).await {
+            Ok(role) => Ok(CreateRoleResponse::Created(Json(
+                audited(&admin, role).await.into(),
+            ))),
+            Err(ResourceError::EmptyName) => Ok(CreateRoleResponse::BadRequest(invalid_field(
                 "name",
                 "role name is empty",
-            )));
+            ))),
+            Err(err) => Err(err.into()),
         }
-
-        let db = &admin.services().db;
-
-        let values = Role::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            name: Set(body.name.clone()),
-            description: Set(body.description.clone().unwrap_or_default()),
-            is_default: Set(body.is_default.unwrap_or(false)),
-        };
-
-        let role = values.insert(db).await.map_err(WarpgateError::from)?;
-
-        Ok(CreateRoleResponse::Created(Json(role.into())))
     }
 }
 
@@ -105,6 +89,10 @@ enum GetRoleResponse {
 enum UpdateRoleResponse {
     #[oai(status = 200)]
     Ok(Json<RoleConfig>),
+    #[oai(status = 400)]
+    BadRequest,
+    #[oai(status = 409)]
+    Conflict(Json<String>),
     #[oai(status = 404)]
     NotFound,
 }
@@ -113,6 +101,8 @@ enum UpdateRoleResponse {
 enum DeleteRoleResponse {
     #[oai(status = 204)]
     Deleted,
+    #[oai(status = 409)]
+    Conflict(Json<String>),
     #[oai(status = 404)]
     NotFound,
 }
@@ -141,7 +131,7 @@ impl DetailApi {
     async fn api_get_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<RoleId>,
     ) -> Result<GetRoleResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -153,58 +143,67 @@ impl DetailApi {
         })
     }
 
+    #[oai(
+        path = "/role/:id/release",
+        method = "post",
+        operation_id = "release_role"
+    )]
+    async fn api_release_role(
+        &self,
+        admin: AdminContext,
+        id: Path<RoleId>,
+    ) -> Result<GetRoleResponse, WarpgateError> {
+        super::gitops::release_managed::<Role::Entity>(&admin, id.0).await?;
+        self.api_get_role(admin, id).await
+    }
+
     #[oai(path = "/role/:id", method = "put", operation_id = "update_role")]
     async fn api_update_role(
         &self,
         admin: AdminContext,
         body: Json<RoleDataRequest>,
-        id: Path<Uuid>,
+        id: Path<RoleId>,
     ) -> Result<UpdateRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesEdit)?;
 
-        let db = &admin.services().db;
-
-        let Some(role) = Role::Entity::find_by_id(id.0).one(db).await? else {
-            return Ok(UpdateRoleResponse::NotFound);
-        };
-
-        let current_is_default = role.is_default;
-        let mut model: Role::ActiveModel = role.into();
-        model.name = Set(body.name.clone());
-        model.description = Set(body.description.clone().unwrap_or_default());
-        model.is_default = Set(body.is_default.unwrap_or(current_is_default));
-        let role = model.update(db).await?;
-
-        Ok(UpdateRoleResponse::Ok(Json(role.into())))
+        match store::update(&admin.services().db, Actor::Admin, id.0, &body).await {
+            Ok(role) => Ok(UpdateRoleResponse::Ok(Json(
+                audited(&admin, role).await.into(),
+            ))),
+            Err(ResourceError::EmptyName) => {
+                warn!("Rejecting request: role name is empty");
+                Ok(UpdateRoleResponse::BadRequest)
+            }
+            Err(ResourceError::NotFound) => Ok(UpdateRoleResponse::NotFound),
+            Err(err @ ResourceError::OwnedBy(_)) => {
+                Ok(UpdateRoleResponse::Conflict(Json(err.to_string())))
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     #[oai(path = "/role/:id", method = "delete", operation_id = "delete_role")]
     async fn api_delete_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<RoleId>,
     ) -> Result<DeleteRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesDelete)?;
 
-        let db = &admin.services().db;
-
-        let Some(role) = Role::Entity::find_by_id(id.0).one(db).await? else {
-            return Ok(DeleteRoleResponse::NotFound);
-        };
-
-        // Clean up referencing assignments before deleting the role
-        UserRoleAssignment::Entity::delete_many()
-            .filter(UserRoleAssignment::Column::RoleId.eq(id.0))
-            .exec(db)
-            .await?;
-
-        TargetRoleAssignment::Entity::delete_many()
-            .filter(TargetRoleAssignment::Column::RoleId.eq(id.0))
-            .exec(db)
-            .await?;
-
-        role.delete(db).await?;
-        Ok(DeleteRoleResponse::Deleted)
+        match store::delete(&admin.services().db, Actor::Admin, id.0).await {
+            Ok(role) => {
+                audited(&admin, role).await;
+                // As an access group it may have been all that let members in: their
+                // sessions end now rather than at the next sweep.
+                admin.services().close_sessions_without_access().await?;
+                Ok(DeleteRoleResponse::Deleted)
+            }
+            Err(ResourceError::NotFound) => Ok(DeleteRoleResponse::NotFound),
+            Err(err @ ResourceError::OwnedBy(_)) => {
+                Ok(DeleteRoleResponse::Conflict(Json(err.to_string())))
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     #[oai(
@@ -215,7 +214,7 @@ impl DetailApi {
     async fn api_get_role_targets(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<RoleId>,
     ) -> Result<GetRoleTargetsResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -228,8 +227,8 @@ impl DetailApi {
         Ok(GetRoleTargetsResponse::Ok(Json(
             targets
                 .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<Vec<_>, serde_json::Error>>()?,
+                .map(|t| maybe_redacted_target(&admin, t))
+                .collect::<Result<Vec<_>, _>>()?,
         )))
     }
 
@@ -241,7 +240,7 @@ impl DetailApi {
     async fn api_get_role_users(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<RoleId>,
     ) -> Result<GetRoleUsersResponse, WarpgateError> {
         let db = &admin.services().db;
 

@@ -1,14 +1,19 @@
 /// The credential (re)encryption state machinery
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    PrimaryKeyTrait, QueryFilter, QuerySelect, Set, TryGetableMany,
 };
-use tracing::{error, info};
-use warpgate_common::encryption::{
-    Keyring, env_keyring, idempotent_maybe_decrypt, maybe_reencrypt_str,
+use tracing::{error, info, warn};
+use warpgate_common::encryption::{Keyring, env_keyring};
+use warpgate_common::{
+    SshHostKeyKind, StoredSecrets, TargetAccountCredential, TargetOptions, WarpgateError,
+    emit_runtime_warning,
 };
-use warpgate_common::{SshHostKeyKind, WarpgateError, emit_runtime_warning, map_target_secrets};
-use warpgate_db_entities::{Parameters, SshClientKey, Target};
+use warpgate_db_entities::Parameters::RecordingsStorageConfig;
+use warpgate_db_entities::{
+    Parameters, SecretBackend, SshClientKey, Target, TargetAccount, begin_write,
+};
 
 use crate::cluster::alive_nodes;
 
@@ -127,10 +132,11 @@ async fn advance_key_state(
             _ => {}
         }
 
-        if cas_key_state(db, &current, own).await? {
-            match &current {
-                Some(retiring) => info!("Rotating the cluster encryption key: {retiring} -> {own}"),
-                None => info!("Cluster encryption key set to {own}"),
+        if cas_key_state(db, current.as_deref(), own).await? {
+            if let Some(retiring) = &current {
+                info!("Rotating the cluster encryption key: {retiring} -> {own}");
+            } else {
+                info!("Cluster encryption key set to {own}");
             }
             return Ok(Position::InSync);
         }
@@ -142,11 +148,11 @@ async fn advance_key_state(
 /// UPDATE parameters SET current = own, retiring = current WHERE current = <current>
 async fn cas_key_state(
     db: &DatabaseConnection,
-    current: &Option<String>,
+    current: Option<&str>,
     own: &str,
 ) -> Result<bool, WarpgateError> {
     let guard = match current {
-        Some(fp) => Parameters::Column::EncryptionKeyFp.eq(fp.clone()),
+        Some(fp) => Parameters::Column::EncryptionKeyFp.eq(fp),
         None => Parameters::Column::EncryptionKeyFp.is_null(),
     };
     let result = Parameters::Entity::update_many()
@@ -154,10 +160,7 @@ async fn cas_key_state(
             Parameters::Column::EncryptionKeyFp,
             Expr::value(Some(own.to_owned())),
         )
-        .col_expr(
-            Parameters::Column::RetiringKeyFp,
-            Expr::value(current.clone()),
-        )
+        .col_expr(Parameters::Column::RetiringKeyFp, Expr::value(current))
         .filter(guard)
         .exec(db)
         .await?;
@@ -166,31 +169,75 @@ async fn cas_key_state(
     Ok(result.rows_affected > 0)
 }
 
+fn parsed_options(target: &Target::Model) -> Option<TargetOptions> {
+    serde_json::from_value(target.options.clone())
+        .map_err(|error| warn!(target = %target.name, %error, "Skipping a target with unreadable options"))
+        .ok()
+}
+
+fn parsed_account_credential(account: &TargetAccount::Model) -> Option<TargetAccountCredential> {
+    account
+        .credential()
+        .map_err(|error| warn!(account = %account.id, %error, "Skipping a target account with an unreadable credential"))
+        .ok()
+        .flatten()
+}
+
+fn parsed_recordings_storage(parameters: &Parameters::Model) -> Option<RecordingsStorageConfig> {
+    parameters
+        .recordings_storage_config()
+        .map_err(|error| warn!(%error, "Skipping unreadable recordings storage settings"))
+        .ok()
+}
+
 /// Display names of the rows whose credentials cannot be decrypted
 async fn probe_undecryptable(db: &DatabaseConnection) -> Result<Vec<String>, WarpgateError> {
     let mut undecryptable = vec![];
 
     for target in Target::Entity::find().all(db).await? {
-        let mut probe = target.options.clone();
-        if map_target_secrets(&mut probe, &mut |secret| idempotent_maybe_decrypt(secret)).is_err() {
+        if parsed_options(&target).is_some_and(|mut options| !options.all_decryptable()) {
             undecryptable.push(format!("target `{}`", target.name));
         }
     }
 
+    for account in TargetAccount::Entity::find().all(db).await? {
+        if parsed_account_credential(&account)
+            .is_some_and(|mut credential| !credential.all_decryptable())
+        {
+            undecryptable.push(format!("target account `{}`", account.display_name()));
+        }
+    }
+
     for key in SshClientKey::Entity::find().all(db).await? {
-        if idempotent_maybe_decrypt(&key.secret_key).is_err() {
+        if !key.secret_key.clone().all_decryptable() {
             undecryptable.push(format!("SSH client key `{}`", key.label));
         }
     }
 
+    for backend in SecretBackend::Entity::find().all(db).await? {
+        if !backend.auth.clone().all_decryptable() {
+            undecryptable.push(format!("secret backend `{}`", backend.name));
+        }
+    }
+
     let parameters = Parameters::Entity::get(db).await?;
-    for (kind, key) in [
-        (SshHostKeyKind::Ed25519, &parameters.ssh_host_key_ed25519),
-        (SshHostKeyKind::Rsa, &parameters.ssh_host_key_rsa),
-    ] {
-        if idempotent_maybe_decrypt(key).is_err() {
+    for kind in SshHostKeyKind::ALL {
+        if parameters.ssh_host_key(kind).reveal().is_err() {
             undecryptable.push(format!("SSH host key ({kind:?})"));
         }
+    }
+    if let Some(mut source) = parameters.gitops_source.clone()
+        && !source.all_decryptable()
+    {
+        undecryptable.push("GitOps source password".into());
+    }
+    if let Some(secret) = &parameters.gitops_webhook_secret
+        && secret.reveal().is_err()
+    {
+        undecryptable.push("GitOps webhook secret".into());
+    }
+    if parsed_recordings_storage(&parameters).is_some_and(|mut config| !config.all_decryptable()) {
+        undecryptable.push("recordings storage".into());
     }
 
     Ok(undecryptable)
@@ -214,28 +261,93 @@ fn report_undecryptable(undecryptable: &[String], ring: &Keyring) {
     });
 }
 
+type RowId<E> = <<E as EntityTrait>::PrimaryKey as PrimaryKeyTrait>::ValueType;
+
+async fn row_ids<E: EntityTrait>(
+    db: &DatabaseConnection,
+    id: E::Column,
+) -> Result<Vec<RowId<E>>, DbErr>
+where
+    RowId<E>: TryGetableMany,
+{
+    E::find()
+        .select_only()
+        .column(id)
+        .into_tuple()
+        .all(db)
+        .await
+}
+
+/// Reads a row under `FOR UPDATE`. The returned transaction holds the lock.
+/// `None` means the row is gone. The lock makes the rewrite start from the
+/// row's latest state: an earlier read would overwrite an admin edit or a
+/// GitOps apply made during the pass.
+async fn lock_row<E>(
+    db: &DatabaseConnection,
+    id: RowId<E>,
+) -> Result<Option<(DatabaseTransaction, E::Model)>, DbErr>
+where
+    E: EntityTrait,
+{
+    let txn = begin_write(db).await?;
+    let row = E::find_by_id(id).lock_exclusive().one(&txn).await?;
+    Ok(row.map(|row| (txn, row)))
+}
+
 async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
     let mut rewritten = 0;
 
-    for target in Target::Entity::find().all(db).await? {
-        let mut options = target.options.clone();
-        if map_target_secrets(&mut options, &mut |secret| maybe_reencrypt_str(secret)).is_err() {
+    for id in row_ids::<Target::Entity>(db, Target::Column::Id).await? {
+        let Some((txn, target)) = lock_row::<Target::Entity>(db, id).await? else {
             continue;
-        }
-        if options != target.options {
+        };
+        let Some(mut options) = parsed_options(&target) else {
+            continue;
+        };
+        if matches!(options.reencrypt_all(), Ok(true)) {
             let mut model: Target::ActiveModel = target.into();
-            model.options = Set(options);
-            rewritten += update_unless_deleted(model.update(db).await)?;
+            model.options = Set(serde_json::to_value(options)?);
+            model.update(&txn).await?;
+            txn.commit().await?;
+            rewritten += 1;
         }
     }
 
-    for key in SshClientKey::Entity::find().all(db).await? {
-        let Ok(secret_key) = maybe_reencrypt_str(&key.secret_key) else {
+    for id in row_ids::<TargetAccount::Entity>(db, TargetAccount::Column::Id).await? {
+        let Some((txn, account)) = lock_row::<TargetAccount::Entity>(db, id).await? else {
             continue;
         };
-        if secret_key != key.secret_key {
+        let Some(mut credential) = parsed_account_credential(&account) else {
+            continue;
+        };
+        if matches!(credential.reencrypt_all(), Ok(true)) {
+            let mut model: TargetAccount::ActiveModel = account.into();
+            model.credential = Set(Some(serde_json::to_value(credential)?));
+            model.update(&txn).await?;
+            txn.commit().await?;
+            rewritten += 1;
+        }
+    }
+
+    for id in row_ids::<SshClientKey::Entity>(db, SshClientKey::Column::Id).await? {
+        let Some((txn, key)) = lock_row::<SshClientKey::Entity>(db, id).await? else {
+            continue;
+        };
+        let mut secret_key = key.secret_key.clone();
+        if matches!(secret_key.reencrypt_all(), Ok(true)) {
             let mut model: SshClientKey::ActiveModel = key.into();
             model.secret_key = Set(secret_key);
+            model.update(&txn).await?;
+            txn.commit().await?;
+            rewritten += 1;
+        }
+    }
+
+    for backend in SecretBackend::Entity::find().all(db).await? {
+        let mut auth = backend.auth.clone();
+        if matches!(auth.reencrypt_all(), Ok(true)) {
+            let mut model: SecretBackend::ActiveModel = backend.into();
+            model.auth = Set(auth);
             rewritten += update_unless_deleted(model.update(db).await)?;
         }
     }
@@ -246,20 +358,30 @@ async fn rewrite_all(db: &DatabaseConnection) -> Result<usize, WarpgateError> {
         ..Default::default()
     };
     let mut changed = false;
-    for (key, slot) in [
-        (
-            &parameters.ssh_host_key_ed25519,
-            &mut model.ssh_host_key_ed25519,
-        ),
-        (&parameters.ssh_host_key_rsa, &mut model.ssh_host_key_rsa),
-    ] {
-        let Ok(rewritten_key) = maybe_reencrypt_str(key) else {
-            continue;
-        };
-        if &rewritten_key != key {
-            *slot = Set(rewritten_key);
+    for kind in SshHostKeyKind::ALL {
+        let mut key = parameters.ssh_host_key(kind).clone();
+        if matches!(key.reencrypt_all(), Ok(true)) {
+            model.set(Parameters::Column::ssh_host_key(kind), key.into());
             changed = true;
         }
+    }
+    if let Some(mut source) = parameters.gitops_source.clone()
+        && matches!(source.reencrypt_all(), Ok(true))
+    {
+        model.gitops_source = Set(Some(source));
+        changed = true;
+    }
+    if let Some(mut secret) = parameters.gitops_webhook_secret.clone()
+        && matches!(secret.reencrypt_all(), Ok(true))
+    {
+        model.gitops_webhook_secret = Set(Some(secret));
+        changed = true;
+    }
+    if let Some(mut config) = parsed_recordings_storage(&parameters)
+        && matches!(config.reencrypt_all(), Ok(true))
+    {
+        model.recordings_storage = Set(serde_json::to_string(&config)?);
+        changed = true;
     }
     if changed {
         rewritten += update_unless_deleted(model.update(db).await)?;

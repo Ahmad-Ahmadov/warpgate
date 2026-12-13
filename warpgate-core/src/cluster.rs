@@ -3,31 +3,35 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use futures::future::join_all;
 use futures::{SinkExt, StreamExt};
 use poem::IntoResponse;
 use poem::web::websocket::{Message, WebSocket};
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::{Expr, IntoCondition, OnConflict};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition, OnConflict};
+use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 use tokio::time::timeout;
 use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_ca::{CLUSTER_TLS_SNI_NAME, ClusterTlsIdentity};
-use warpgate_common::http_headers::X_WARPGATE_CLUSTER_TOKEN;
-use warpgate_common::{NodeId, Protocol, Secret, UserSessionId, WarpgateError};
+use warpgate_common::http_headers::X_WARPGATE_CLUSTER_NODE;
+use warpgate_common::{NodeId, Protocol, UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{HttpSession, Node, Parameters, TargetSession, UserSession};
 use warpgate_tls::configure_cluster_tls_connector;
 
+use crate::SessionsFilter;
+
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-const REAP_INTERVAL: Duration = Duration::from_secs(15);
+pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const NOTIFICATIONS_ROUTE: &str = "/cluster/notifications";
+pub const CLOSE_SESSIONS_ROUTE: &str = "/cluster/close-sessions";
 
 /// A refresh notification sent between nodes, used to feed UI update websockets
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,7 +41,7 @@ pub enum ClusterNotification {
     SessionApprovalsChanged,
     WebAuthRequested {
         session_id: UserSessionId,
-        user_id: Uuid,
+        user_id: UserId,
     },
 }
 
@@ -75,7 +79,6 @@ pub struct Cluster {
     pub node_id: NodeId,
     /// Peer auth certificate issued for this process
     pub tls_identity: ClusterTlsIdentity,
-    pub cluster_token: Arc<Secret<String>>,
     db: DatabaseConnection,
     /// Peer address (host:port)
     address: String,
@@ -83,6 +86,9 @@ pub struct Cluster {
     /// cached warpgate root CA
     ca_certificate_pem: String,
     notifications: broadcast::Sender<ClusterNotification>,
+    /// Held across every write of this node's row. A heartbeat racing
+    /// `shutdown` would otherwise re-register the node after its row is deleted
+    deregistered: Mutex<bool>,
 }
 
 impl Cluster {
@@ -94,11 +100,11 @@ impl Cluster {
                 &params.ca_certificate_pem,
                 &params.ca_private_key_pem,
             )?,
-            cluster_token: Arc::new(resolve_cluster_token(&db, &params).await?),
             address: advertised_peer_address(http_port)?,
             hostname: std::net::hostname()?.to_string_lossy().to_string(),
             ca_certificate_pem: params.ca_certificate_pem,
             notifications: broadcast::channel(256).0,
+            deregistered: Mutex::new(false),
             db,
         })
     }
@@ -107,7 +113,7 @@ impl Cluster {
         self.deliver_local(msg.clone());
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            this.for_each_peer(|peer| this.post_notification(peer.into(), &msg))
+            this.for_each_peer(|peer| this.post_to_peer(peer.into(), NOTIFICATIONS_ROUTE, &msg))
                 .await;
         });
     }
@@ -120,19 +126,25 @@ impl Cluster {
         self.notifications.subscribe()
     }
 
+    pub async fn close_sessions_on_peers(&self, scope: &SessionsFilter) {
+        self.for_each_peer(|peer| self.post_to_peer(peer.into(), CLOSE_SESSIONS_ROUTE, scope))
+            .await;
+    }
+
     // TODO: client pool
-    async fn post_notification(
+    async fn post_to_peer(
         &self,
         peer: RemoteNode,
-        msg: &ClusterNotification,
+        route: &str,
+        body: &impl Serialize,
     ) -> Result<(), WarpgateError> {
         self.peer_request(
             &peer,
             reqwest::Method::POST,
-            &format!("/@warpgate/admin/api{NOTIFICATIONS_ROUTE}"),
+            &format!("/@warpgate/admin/api{route}"),
         )
         .await?
-        .json(msg)
+        .json(body)
         .send()
         .await?
         .error_for_status()?;
@@ -187,6 +199,7 @@ impl Cluster {
         path: &str,
     ) -> Result<reqwest::RequestBuilder, WarpgateError> {
         let PeerConnection { tls, addrs, port } = self.peer_connection(peer).await?;
+        #[allow(clippy::disallowed_methods)] // peers use the cluster's pinned TLS
         let client = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .resolve_to_addrs(CLUSTER_TLS_SNI_NAME, &addrs)
@@ -196,10 +209,20 @@ impl Cluster {
                 method,
                 format!("https://{CLUSTER_TLS_SNI_NAME}:{port}{path}"),
             )
-            .header(
-                X_WARPGATE_CLUSTER_TOKEN.clone(),
-                self.cluster_token.expose_secret(),
-            ))
+            .header(X_WARPGATE_CLUSTER_NODE.clone(), self.node_id.to_string()))
+    }
+
+    pub async fn lookup_by_mtls_fingerprint(
+        &self,
+        spki_sha256_hex: &str,
+    ) -> Result<Option<NodeId>, WarpgateError> {
+        Ok(alive_nodes(&self.db)
+            .await?
+            .into_iter()
+            .find(|node| {
+                node.id != self.node_id && node.tls_spki_sha256.as_deref() == Some(spki_sha256_hex)
+            })
+            .map(|node| node.id))
     }
 
     /// resolve a node UUID into an [Owner::Local]/[Owner::Remote],
@@ -228,7 +251,11 @@ impl Cluster {
                 peer.address
             )));
         };
-        let tls = configure_cluster_tls_connector(self.ca_certificate_pem.as_bytes(), pin)?;
+        let tls = configure_cluster_tls_connector(
+            self.ca_certificate_pem.as_bytes(),
+            pin,
+            &self.tls_identity,
+        )?;
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&peer.address)
             .await
             .map_err(|error| {
@@ -247,7 +274,8 @@ impl Cluster {
         Ok(PeerConnection { tls, addrs, port })
     }
 
-    /// Register this node and spawn heartbeat + reaper tasks
+    /// Registers this node and spawns the heartbeat. The reaper runs in
+    /// [`crate::Services::start_cluster`] so it can close what it ends.
     pub async fn start(self: &Arc<Self>) -> Result<(), WarpgateError> {
         self.heartbeat().await?;
         info!(node_id = %self.node_id, address = %self.address, "Joined cluster");
@@ -255,7 +283,11 @@ impl Cluster {
         tokio::spawn({
             let this = Arc::clone(self);
             async move {
-                let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+                // The first beat was sent above, so skip the interval's immediate tick.
+                let mut interval = tokio::time::interval_at(
+                    tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                    HEARTBEAT_INTERVAL,
+                );
                 loop {
                     interval.tick().await;
                     if let Err(error) = this.heartbeat().await {
@@ -265,23 +297,14 @@ impl Cluster {
             }
         });
 
-        tokio::spawn({
-            let db = self.db.clone();
-            async move {
-                let mut interval = tokio::time::interval(REAP_INTERVAL);
-                loop {
-                    interval.tick().await;
-                    if let Err(error) = reap(&db).await {
-                        warn!(%error, "Node reaper failed");
-                    }
-                }
-            }
-        });
-
         Ok(())
     }
 
     async fn heartbeat(&self) -> Result<(), WarpgateError> {
+        let deregistered = self.deregistered.lock().await;
+        if *deregistered {
+            return Ok(());
+        }
         let model = Node::ActiveModel {
             id: Set(self.node_id),
             address: Set(self.address.clone()),
@@ -320,37 +343,13 @@ impl Cluster {
         end_connection_bound_sessions(&self.db, UserSession::Column::NodeId.eq(self.node_id))
             .await?;
         end_children_of_ended_parents(&self.db).await?;
+        let mut deregistered = self.deregistered.lock().await;
+        *deregistered = true;
         Node::Entity::delete_by_id(self.node_id)
             .exec(&self.db)
             .await?;
         Ok(())
     }
-}
-
-async fn resolve_cluster_token(
-    db: &DatabaseConnection,
-    params: &Parameters::Model,
-) -> Result<Secret<String>, WarpgateError> {
-    if let Some(token) = &params.cluster_token {
-        return Ok(Secret::new(token.clone()));
-    }
-
-    Parameters::Entity::update_many()
-        .col_expr(
-            Parameters::Column::ClusterToken,
-            Expr::value(Secret::<String>::random().expose_secret().clone()),
-        )
-        .filter(Parameters::Column::ClusterToken.is_null())
-        .exec(db)
-        .await?;
-
-    Parameters::Entity::get(db)
-        .await?
-        .cluster_token
-        .map(Secret::new)
-        .ok_or_else(|| {
-            WarpgateError::InconsistentState("cluster token missing after generation".into())
-        })
 }
 
 /// Websocket that serves refresh notifications for a page from a cluster notification stream
@@ -393,49 +392,43 @@ pub fn refresh_notification_stream(
 /// ending a session mid-birth.
 const SHARED_SESSION_ORPHAN_GRACE: time::Duration = time::Duration::minutes(5);
 
-/// bound sessions reap 1/2: mark user sessions matching filter as ended
+/// bound sessions reap 1/2: end user sessions matching filter
 async fn end_connection_bound_sessions(
     db: &DatabaseConnection,
     node_filter: impl IntoCondition,
-) -> Result<(), WarpgateError> {
-    UserSession::Entity::update_many()
-        .col_expr(
-            UserSession::Column::Ended,
-            Expr::value(OffsetDateTime::now_utc()),
-        )
-        .filter(node_filter)
-        .filter(UserSession::Column::NodeId.is_not_null())
-        .filter(UserSession::Column::Ended.is_null())
-        .exec(db)
-        .await?;
-    Ok(())
+) -> Result<Vec<UserSessionId>, WarpgateError> {
+    crate::user_sessions::revoke_open_matching(
+        db,
+        Condition::all()
+            .add(node_filter.into_condition())
+            .add(UserSession::Column::NodeId.is_not_null()),
+    )
+    .await
 }
 
 /// End unowned (HTTP browser) sessions whose backing is gone: they are kept
 /// alive by their stored cookie sessions, not by any node.
-async fn end_sessions_without_cookie(db: &DatabaseConnection) -> Result<(), WarpgateError> {
+async fn end_sessions_without_cookie(
+    db: &DatabaseConnection,
+) -> Result<Vec<UserSessionId>, WarpgateError> {
     let grace_cutoff = OffsetDateTime::now_utc() - SHARED_SESSION_ORPHAN_GRACE;
-    UserSession::Entity::update_many()
-        .col_expr(
-            UserSession::Column::Ended,
-            Expr::value(OffsetDateTime::now_utc()),
-        )
-        .filter(UserSession::Column::Protocol.eq(Protocol::Http.name()))
-        .filter(UserSession::Column::NodeId.is_null())
-        .filter(UserSession::Column::Ended.is_null())
-        .filter(UserSession::Column::Started.lt(grace_cutoff))
-        .filter(
-            UserSession::Column::Id.not_in_subquery(
-                sea_orm::sea_query::Query::select()
-                    .column(HttpSession::Column::UserSessionId)
-                    .from(HttpSession::Entity)
-                    .and_where(Expr::col(HttpSession::Column::UserSessionId).is_not_null())
-                    .to_owned(),
+    crate::user_sessions::revoke_open_matching(
+        db,
+        Condition::all()
+            .add(UserSession::Column::Protocol.eq(Protocol::Http.name()))
+            .add(UserSession::Column::NodeId.is_null())
+            .add(UserSession::Column::Started.lt(grace_cutoff))
+            .add(
+                UserSession::Column::Id.not_in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(HttpSession::Column::UserSessionId)
+                        .from(HttpSession::Entity)
+                        .and_where(Expr::col(HttpSession::Column::UserSessionId).is_not_null())
+                        .to_owned(),
+                ),
             ),
-        )
-        .exec(db)
-        .await?;
-    Ok(())
+    )
+    .await
 }
 
 /// Safety net: no target access may read as open past its parent. The normal
@@ -470,7 +463,9 @@ pub async fn alive_nodes(db: &DatabaseConnection) -> Result<Vec<Node::Model>, Wa
         .await?)
 }
 
-async fn reap(db: &DatabaseConnection) -> Result<(), WarpgateError> {
+/// Returns the ids of the sessions it ended. Other nodes may still hold live
+/// views of them, which the caller closes.
+pub async fn reap(db: &DatabaseConnection) -> Result<Vec<UserSessionId>, WarpgateError> {
     let cutoff = OffsetDateTime::now_utc() - HEARTBEAT_TIMEOUT;
     // reap dead nodes
     let dead = Node::Entity::delete_many()
@@ -491,35 +486,43 @@ async fn reap(db: &DatabaseConnection) -> Result<(), WarpgateError> {
 
     // At least the current node should have been present - bail
     // intead of ending all sessions
-    if !live.is_empty() {
-        end_connection_bound_sessions(db, UserSession::Column::NodeId.is_not_in(live)).await?;
-    }
+    let mut ended = if live.is_empty() {
+        vec![]
+    } else {
+        end_connection_bound_sessions(db, UserSession::Column::NodeId.is_not_in(live)).await?
+    };
 
-    end_sessions_without_cookie(db).await?;
+    ended.extend(end_sessions_without_cookie(db).await?);
     end_children_of_ended_parents(db).await?;
-    Ok(())
+    Ok(ended)
 }
 
 /// Fallback order
 /// * WARPGATE_PEER_ADDRESS
 /// * POD_IP (kubernetes)
 /// * local outbound IP
-fn advertised_peer_address(http_port: u16) -> std::io::Result<String> {
+fn advertised_peer_address(http_port: u16) -> anyhow::Result<String> {
     if let Some(addr) = non_empty_env("WARPGATE_PEER_ADDRESS") {
         return Ok(addr);
     }
-    if let Some(ip) = non_empty_env("POD_IP") {
-        return Ok(format!("{ip}:{http_port}"));
-    }
+    let ip = match non_empty_env("POD_IP") {
+        Some(ip) => ip.parse().context("Invalid POD_IP")?,
+        None => local_ip()?,
+    };
 
-    let ip = local_ip()?;
-    Ok(format!("{ip}:{http_port}"))
+    Ok(SocketAddr::new(ip, http_port).to_string())
 }
 
-fn local_ip() -> std::io::Result<IpAddr> {
-    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
-    socket.connect(("1.1.1.1", 80))?; // no traffic here yet, just a route resolve
-    socket.local_addr().map(|a| a.ip())
+fn local_ip() -> anyhow::Result<IpAddr> {
+    let probe = |bind_ip: &str, peer_ip: &str| -> std::io::Result<IpAddr> {
+        let socket = UdpSocket::bind((bind_ip, 0))?;
+        socket.connect((peer_ip, 80))?; // no traffic here yet, just a route resolve
+        socket.local_addr().map(|a| a.ip())
+    };
+
+    probe("0.0.0.0", "1.1.1.1")
+        .or_else(|_| probe("::", "2606:4700:4700::1111"))
+        .context("Failed to determine local IP address; set WARPGATE_PEER_ADDRESS")
 }
 
 /// An environment variable's value, trimmed, or `None` if unset or blank.
@@ -534,7 +537,7 @@ fn non_empty_env(key: &str) -> Option<String> {
 mod tests {
     use sea_orm::ActiveValue::NotSet;
     use sea_orm::Database;
-    use warpgate_common::Protocol;
+    use warpgate_common::{Protocol, TargetId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_migrations::migrate_database;
 
@@ -547,13 +550,25 @@ mod tests {
         db
     }
 
+    #[tokio::test]
+    async fn heartbeat_after_shutdown_does_not_reregister() {
+        let db = migrated_db().await;
+        let cluster = Cluster::new(db.clone(), 1).await.unwrap();
+        cluster.heartbeat().await.unwrap();
+        assert_eq!(Node::Entity::find().all(&db).await.unwrap().len(), 1);
+
+        cluster.shutdown().await.unwrap();
+        cluster.heartbeat().await.unwrap();
+        assert!(Node::Entity::find().all(&db).await.unwrap().is_empty());
+    }
+
     async fn target_session(db: &DatabaseConnection, parent: Uuid, node_id: Option<Uuid>) -> Uuid {
         let id = Uuid::new_v4();
         TargetSession::Entity::insert(TargetSession::ActiveModel {
             id: Set(warpgate_common::TargetSessionId(id)),
             user_session_id: Set(warpgate_common::UserSessionId(parent)),
             target_snapshot: Set(r#"{"name":"web"}"#.into()),
-            target_id: Set(Uuid::new_v4()),
+            target_id: Set(TargetId(Uuid::new_v4())),
             started: Set(OffsetDateTime::now_utc()),
             ended: Set(None),
             ticket_id: Set(None),
@@ -585,7 +600,7 @@ mod tests {
         UserSession::Entity::insert(UserSession::ActiveModel {
             id: Set(warpgate_common::UserSessionId(id)),
             username: Set(Some("alice".into())),
-            user_id: Set(Some(Uuid::new_v4())),
+            user_id: Set(Some(UserId(Uuid::new_v4()))),
             remote_address: Set("127.0.0.1:1".into()),
             started: Set(started),
             ended: Set(None),
@@ -614,6 +629,7 @@ mod tests {
             data: Set("{}".into()),
             updated: Set(OffsetDateTime::now_utc()),
             user_session_id: Set(Some(warpgate_common::UserSessionId(user_session_id))),
+            ..Default::default()
         })
         .exec_without_returning(db)
         .await
@@ -632,7 +648,7 @@ mod tests {
 
     #[test]
     fn notification_wire_format_is_tagged_by_type() {
-        let user_id = Uuid::new_v4();
+        let user_id = UserId(Uuid::new_v4());
         let msg = ClusterNotification::WebAuthRequested {
             session_id: UserSessionId(Uuid::nil()),
             user_id,
@@ -659,13 +675,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cluster_token_is_shared_across_nodes() {
+    async fn registered_peer_matches_live_pins_of_other_nodes_only() {
         let db = migrated_db().await;
-        let a = Cluster::new(db.clone(), 0).await.unwrap();
-        let b = Cluster::new(db, 0).await.unwrap();
+        let a = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
+        let b = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+
         assert_eq!(
-            a.cluster_token.expose_secret(),
-            b.cluster_token.expose_secret()
+            a.lookup_by_mtls_fingerprint(&b.tls_identity.spki_sha256_hex)
+                .await
+                .unwrap(),
+            Some(b.node_id)
+        );
+        // A node never counts itself as a peer
+        assert_eq!(
+            a.lookup_by_mtls_fingerprint(&a.tls_identity.spki_sha256_hex)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            a.lookup_by_mtls_fingerprint("not-a-pin").await.unwrap(),
+            None
+        );
+
+        // A stale heartbeat drops the node out of the peer set
+        Node::Entity::update_many()
+            .col_expr(
+                Node::Column::LastSeen,
+                Expr::value(OffsetDateTime::now_utc() - HEARTBEAT_TIMEOUT * 2),
+            )
+            .filter(Node::Column::Id.eq(b.node_id))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            a.lookup_by_mtls_fingerprint(&b.tls_identity.spki_sha256_hex)
+                .await
+                .unwrap(),
+            None
         );
     }
 
@@ -756,5 +805,54 @@ mod tests {
 
         assert!(is_user_session_open(&db, ticket_session).await);
         assert!(is_open(&db, ticket_child).await);
+    }
+
+    async fn admitted_by(db: &DatabaseConnection, target_session: Uuid, ticket: Uuid) {
+        TargetSession::Entity::update_many()
+            .col_expr(TargetSession::Column::TicketId, Expr::value(Some(ticket)))
+            .filter(TargetSession::Column::Id.eq(warpgate_common::TargetSessionId(target_session)))
+            .exec(db)
+            .await
+            .unwrap();
+    }
+
+    /// Revoking or expiring a ticket must find exactly the open sessions it
+    /// admitted: not a password session, not one under another live ticket,
+    /// and not one that has already ended.
+    #[tokio::test]
+    async fn ticket_lookup_finds_only_the_sessions_it_admitted() {
+        use warpgate_db_entities::Ticket;
+
+        use crate::approvals::tests::seed_ticket;
+        let db = migrated_db().await;
+        let now = OffsetDateTime::now_utc();
+        let expired = seed_ticket(&db, None, Some(now - time::Duration::minutes(1))).await;
+        let live = seed_ticket(&db, None, Some(now + time::Duration::minutes(1))).await;
+
+        let under_expired = user_session_started(&db, None, Protocol::Ssh, now).await;
+        admitted_by(&db, target_session(&db, under_expired, None).await, expired).await;
+        let under_live = user_session_started(&db, None, Protocol::Ssh, now).await;
+        admitted_by(&db, target_session(&db, under_live, None).await, live).await;
+        let password = user_session_started(&db, None, Protocol::Ssh, now).await;
+        target_session(&db, password, None).await;
+        let ended = user_session_started(&db, None, Protocol::Ssh, now).await;
+        admitted_by(&db, target_session(&db, ended, None).await, expired).await;
+        crate::user_sessions::revoke(&db, UserSessionId(ended))
+            .await
+            .unwrap();
+
+        let by_expiry = TargetSession::open_user_sessions_admitted_by_tickets(
+            &db,
+            Ticket::Column::Expiry.lt(now),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_expiry, vec![UserSessionId(under_expired)]);
+
+        let by_id =
+            TargetSession::open_user_sessions_admitted_by_tickets(&db, Ticket::Column::Id.eq(live))
+                .await
+                .unwrap();
+        assert_eq!(by_id, vec![UserSessionId(under_live)]);
     }
 }
