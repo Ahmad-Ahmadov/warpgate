@@ -21,7 +21,7 @@
     import Input from 'ui/Input.svelte'
     import 'ui/layout.css'
     import Textarea from 'ui/Textarea.svelte'
-    import { VALID_CHOICES } from './common'
+    import { COLOR_LABELS, VALID_CHOICES } from './common'
 
     let name = $state('')
     let description = $state('')
@@ -93,7 +93,7 @@
                             onchange={() => (color = value)}
                         >
                         <GroupColorIcon color={value} />
-                        <span>{value || 'None'}</span>
+                        <span>{COLOR_LABELS[value]}</span>
                     </label>
                 {/each}
             </div>
