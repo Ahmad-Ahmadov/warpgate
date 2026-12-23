@@ -118,8 +118,11 @@
     .log-page {
         display: flex;
         flex-direction: column;
-        height: 100%;
-        min-height: 0;
+        /* A definite height, so that the log below takes what is left of the
+           window. `100%` had nothing to resolve against. */
+        height: calc(
+            100dvh - var(--wg-topbar-height) - 2 * var(--wg-content-padding)
+        );
     }
 
     .head {

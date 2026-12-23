@@ -45,6 +45,9 @@
     let loadOlderButton: HTMLButtonElement | undefined = $state()
     let reloadInterval: ReturnType<typeof setInterval>
     let searchQuery = $state('')
+    // Bumped by every new search, so that the answer to an older one, arriving
+    // late, is dropped instead of replacing what is on screen.
+    let searchGeneration = 0
     let scrollEl: HTMLDivElement | undefined = $state()
 
     let virtualizerStore = createVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -111,11 +114,15 @@
 
     async function loadNewer() {
         loading = true
+        const generation = searchGeneration
         try {
             const newItems = await getLogs({
                 after: items?.at(0)?.timestamp,
                 limit: PAGE_SIZE,
             })
+            if (generation !== searchGeneration) {
+                return
+            }
             addItems(newItems)
             visibleItems = items
         } finally {
@@ -128,11 +135,15 @@
             return
         }
         loading = true
+        const generation = searchMode ? ++searchGeneration : searchGeneration
         try {
             const newItems = await getLogs({
                 before: searchMode ? undefined : items?.at(-1)?.timestamp,
                 limit: PAGE_SIZE,
             })
+            if (generation !== searchGeneration) {
+                return
+            }
             if (searchMode) {
                 endReached = false
                 items = []
@@ -163,8 +174,13 @@
         }
     }
 
-    function search() {
-        loadOlder(true)
+    async function search() {
+        error = null
+        try {
+            await loadOlder(true)
+        } catch (e) {
+            error = await stringifyError(e)
+        }
     }
 
     function stringifyDate(date: Date) {
@@ -538,7 +554,7 @@
             size="compact"
             placeholder="Search…"
             bind:value={searchQuery}
-            onkeyup={() => search()}
+            oninput={() => search()}
         />
     </div>
 
@@ -1150,7 +1166,13 @@
                 {/if}
             {:else}
                 <div class="end-of-log text-muted small py-2">
-                    End of the log
+                    {#if visibleItems?.length}
+                        End of the log
+                    {:else if searchQuery}
+                        Nothing in the log matches “{searchQuery}”
+                    {:else}
+                        Nothing logged yet
+                    {/if}
                 </div>
             {/if}
         </div>

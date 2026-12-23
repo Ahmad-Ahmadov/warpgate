@@ -63,6 +63,7 @@
 
     async function update() {
         if (!role) return
+        error = null
         try {
             role = await api.updateRole({
                 id: params.id,
@@ -94,7 +95,7 @@
             <div class="page-summary-bar">
                 <div>
                     <h1>{role.name}</h1>
-                    <div class="text-muted">access group</div>
+                    <div class="text-muted">Access group</div>
                     <ManagedObjectStatus provider={role.provider} {release} />
                 </div>
             </div>

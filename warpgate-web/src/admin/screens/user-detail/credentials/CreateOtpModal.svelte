@@ -29,6 +29,7 @@
      * validates; the URI copyable for password managers that take it directly.
      */
     import base32Encode from 'base32-encode'
+    import { stringifyError } from 'common/errors'
     import * as OTPAuth from 'otpauth'
     import QRCode from 'qrcode'
     import Button from 'ui/Button.svelte'
@@ -40,7 +41,7 @@
     interface Props {
         isOpen: boolean
         username: string
-        create: (secretKey: number[]) => void
+        create: (secretKey: number[]) => Promise<void> | void
     }
 
     let { isOpen = $bindable(true), username, create }: Props = $props()
@@ -113,12 +114,19 @@
         validate()
     })
 
-    function save() {
+    let saveError: string | undefined = $state()
+
+    async function save() {
         if (!secretKey.length || !totpValid) {
             return
         }
-        isOpen = false
-        create(secretKey)
+        saveError = undefined
+        try {
+            await create(secretKey)
+            isOpen = false
+        } catch (e) {
+            saveError = await stringifyError(e)
+        }
     }
 </script>
 
@@ -158,12 +166,18 @@
     <Callout title="The code is checked before this is saved">
         Warpgate verifies the code against the secret now, so an enrolment that
         would not have worked cannot be saved. Keep the recovery path in mind if
-        this is the user's only second factor.
+        this is the only second factor on the account.
     </Callout>
+
+    {#if saveError}
+        <Callout tone="danger" title="The one-time password was not saved">
+            {saveError}
+        </Callout>
+    {/if}
 
     {#snippet footer()}
         <Button onclick={() => (isOpen = false)}>Cancel</Button>
-        <Button variant="primary" disabled={!totpValid} onclick={save}>
+        <Button variant="primary" disabled={!totpValid} click={save}>
             Confirm
         </Button>
     {/snippet}

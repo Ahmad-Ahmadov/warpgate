@@ -116,7 +116,7 @@
     {#snippet footer()}
         <Button onclick={cancel}>Cancel</Button>
         <Button variant="primary" disabled={!password} click={save}>
-            Create
+            Save
         </Button>
     {/snippet}
 </Modal>

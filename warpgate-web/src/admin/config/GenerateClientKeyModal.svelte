@@ -9,7 +9,9 @@
      * seeding at construction — the caller mounts this behind {#if}.
      */
     import { SSHClientKeyKind } from 'admin/lib/api'
+    import { stringifyError } from 'common/errors'
     import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
     import Input from 'ui/Input.svelte'
     import 'ui/layout.css'
     import Modal from 'ui/Modal.svelte'
@@ -17,7 +19,7 @@
 
     interface Props {
         isOpen: boolean
-        save: (label: string, kind: SSHClientKeyKind) => void
+        save: (label: string, kind: SSHClientKeyKind) => Promise<void>
     }
 
     let { isOpen = $bindable(true), save }: Props = $props()
@@ -25,12 +27,19 @@
     let label = $state('')
     let kind = $state<SSHClientKeyKind>(SSHClientKeyKind.Ed25519)
 
-    function commit() {
+    let saveError: string | undefined = $state()
+
+    async function commit() {
         if (!label) {
             return
         }
-        isOpen = false
-        save(label, kind)
+        saveError = undefined
+        try {
+            await save(label, kind)
+            isOpen = false
+        } catch (e) {
+            saveError = await stringifyError(e)
+        }
     }
 
     function cancel() {
@@ -66,6 +75,10 @@
                 },
             ]}
         />
+
+        {#if saveError}
+            <Callout tone="danger" title="The key was not generated">{saveError}</Callout>
+        {/if}
     </form>
 
     {#snippet footer()}
@@ -73,6 +86,7 @@
         <Button
             variant="primary"
             type="submit"
+            click={commit}
             form="wg-generate-key-form"
             disabled={!label}
         >

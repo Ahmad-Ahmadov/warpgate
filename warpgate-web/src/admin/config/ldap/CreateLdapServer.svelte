@@ -103,7 +103,7 @@
     {/if}
 
     <div class="page-summary-bar">
-        <h1>add an LDAP server</h1>
+        <h1>Add an LDAP server</h1>
     </div>
 
     <form onsubmit={e => {e.preventDefault(); create()}}>

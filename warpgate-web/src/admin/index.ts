@@ -1,5 +1,6 @@
 import { mount } from 'svelte'
 import '../theme'
+import { reportUnhandledApiErrors } from 'common/unhandledErrors'
 import 'common/modifiedLinkClicks'
 import App from './AppNew.svelte'
 
@@ -11,6 +12,8 @@ import App from './AppNew.svelte'
  * rots. Rolling back is `git revert` of the flip commit, which is honest about
  * what it costs.
  */
+reportUnhandledApiErrors()
+
 mount(App, {
     // biome-ignore lint/style/noNonNullAssertion: x
     target: document.getElementById('app')!,

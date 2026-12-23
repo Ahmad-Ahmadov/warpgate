@@ -1,10 +1,6 @@
 <script lang="ts">
     /**
-     * Destructive confirmation.
-     *
-     * NOTE: this is a NEW pattern, not an existing one. Every destructive flow
-     * in the product today uses native `window.confirm()` — nine call sites,
-     * all one Enter away from committing. Phase 4 migrates them here.
+     * Confirmation, destructive unless `tone` says otherwise.
      *
      * Two modes:
      *   - default: a plain confirm/cancel dialog, same weight as the
@@ -28,8 +24,10 @@
     interface Props {
         open?: boolean
         title: string
-        /** Label on the destructive button, e.g. "Delete target". */
+        /** Label on the confirming button, e.g. "Delete target". */
         confirmLabel: string
+        /** `primary` for a question whose "yes" removes nothing. */
+        tone?: 'destructive' | 'primary'
         /** When set, this exact string must be typed to enable confirmation. */
         confirmText?: string
         /** What the operator types to confirm, e.g. "target name". */
@@ -43,6 +41,7 @@
         open = $bindable(false),
         title,
         confirmLabel,
+        tone = 'destructive',
         confirmText,
         confirmTextLabel = 'name',
         onconfirm,
@@ -102,7 +101,7 @@
 
     {#snippet footer()}
         <Button onclick={cancel}>Cancel</Button>
-        <Button variant="destructive" disabled={!matches} click={runConfirm}>
+        <Button variant={tone} disabled={!matches} click={runConfirm}>
             {confirmLabel}
         </Button>
     {/snippet}

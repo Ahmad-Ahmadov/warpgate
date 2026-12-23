@@ -20,7 +20,7 @@
     } from 'admin/lib/api'
     import { stringifyError } from 'common/errors'
     import ProtocolLabel from 'common/ProtocolLabel.svelte'
-    import { protocolName } from 'common/targetKinds'
+    import { TARGET_KIND_LABELS, protocolName } from 'common/targetKinds'
     import Badge from 'ui/Badge.svelte'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
@@ -135,7 +135,7 @@
         { value: '', label: 'Select a target…' },
         ...[...targets]
             .sort((a, b) => a.name.localeCompare(b.name))
-            .map(t => ({ value: t.id, label: `${t.name} (${t.options.kind})` })),
+            .map(t => ({ value: t.id, label: `${t.name} (${TARGET_KIND_LABELS[t.options.kind]})` })),
     ])
     const accountOptions = $derived([
         { value: '', label: 'Select an account…' },

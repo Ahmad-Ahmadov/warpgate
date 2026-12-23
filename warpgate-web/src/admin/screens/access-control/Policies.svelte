@@ -12,6 +12,7 @@
      * validity among them, and by approvers every policy accepts); otherwise
      * Allow. The server decides all of it, in each policy's own timezone.
      */
+    import { TARGET_KIND_LABELS } from 'common/targetKinds'
     import {
         type AccessPolicy,
         AccessRuleAction,
@@ -181,7 +182,7 @@
             .map(target => ({
                 value: target.id,
                 label: target.name,
-                description: target.options.kind,
+                description: TARGET_KIND_LABELS[target.options.kind],
             })),
     )
     const accountOptions = $derived<ComboboxOption[]>(
@@ -529,7 +530,7 @@
                     />
                 {/if}
             </div>
-            {#if scopeProblem}
+            {#if scopeProblem && name.trim()}
                 <p class="problem" role="alert">{scopeProblem}</p>
             {/if}
         </section>
@@ -599,7 +600,7 @@
 
 <ConfirmDialog
     open={!!deleting}
-    title="Delete this policy?"
+    title="Delete the policy {deleting?.name}?"
     confirmLabel="Delete"
     onconfirm={remove}
     oncancel={() => (deleting = null)}

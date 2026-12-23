@@ -25,6 +25,7 @@
     import Fa from 'svelte-fa'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import Modal from 'ui/Modal.svelte'
     import RelativeDate from 'ui/RelativeDate.svelte'
 
@@ -135,6 +136,11 @@
         !!durationError || descriptionMissing || !!unavailableTarget,
     )
 
+    // Only known once server info has arrived; until then assume it is on.
+    let selfServiceOff = $derived(
+        $serverInfo?.ticketSelfServiceEnabled === false,
+    )
+
     async function load() {
         const [r, t, trt] = await Promise.all([
             api.getMyTicketRequests(),
@@ -151,6 +157,8 @@
     }
 
     const initPromise = load()
+    // <Loadable> shows the failure; with self-service off it is never drawn
+    initPromise.catch(() => {})
 
     async function createRequest() {
         if (formInvalid) {
@@ -226,16 +234,19 @@
 
 <div class="page-summary-bar">
     <h1>Ticket requests</h1>
-    <button
-        type="button"
-        class="btn btn-primary ms-auto"
-        onclick={openRequestForm}
-    >
-        Request a ticket
-    </button>
+    {#if !selfServiceOff}
+        <button
+            type="button"
+            class="btn btn-primary ms-auto"
+            onclick={openRequestForm}
+        >
+            Request a ticket
+        </button>
+    {/if}
 </div>
 
-{#if error}
+<!-- While the form is open it shows the error itself -->
+{#if error && !showForm}
     <Callout tone="danger" title="Something went wrong">{error}</Callout>
 {/if}
 
@@ -266,13 +277,19 @@
     {/if}
 {/if}
 
-<Loadable promise={initPromise}>
+{#snippet content()}
     <Modal
         open={showForm}
         title="Request a ticket"
         size="md"
         onclose={() => (showForm = false)}
     >
+        {#if error}
+            <Callout tone="danger" title="Could not send the request">
+                {error}
+            </Callout>
+        {/if}
+
         {#if ticketRequestTargets?.length}
             {#if unavailableTarget}
                 <Callout tone="warning">
@@ -458,7 +475,13 @@
                         <Button
                             variant="ghost"
                             size="compact"
-                            onclick={() => deleteTicket(ticket)}
+                            onclick={() =>
+                                    askToConfirm({
+                                        title: 'Delete this ticket?',
+                                        body: 'Anything still connecting with its secret is refused.',
+                                        confirmLabel: 'Delete ticket',
+                                        run: () => deleteTicket(ticket),
+                                    })}
                         >
                             {expired ? 'Dismiss' : 'Revoke'}
                         </Button>
@@ -469,7 +492,18 @@
             <EmptyState title="No active self-service tickets" />
         {/if}
     {/if}
-</Loadable>
+{/snippet}
+
+{#if selfServiceOff}
+    <EmptyState
+        title="Self-service tickets are turned off"
+        hint="Ask an administrator for access, or to turn ticket requests on."
+    />
+{:else}
+    <Loadable promise={initPromise}>
+        {@render content()}
+    </Loadable>
+{/if}
 
 <style lang="scss">
     .list-group-item {

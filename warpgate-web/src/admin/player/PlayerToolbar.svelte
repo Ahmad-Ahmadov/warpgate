@@ -34,6 +34,9 @@
             return false
         }
         return (
+            // Space presses a focused button or link itself
+            el.tagName === 'BUTTON' ||
+            el.tagName === 'A' ||
             el.tagName === 'TEXTAREA' ||
             (el.tagName === 'INPUT' &&
                 (el as HTMLInputElement).type !== 'range')
@@ -52,7 +55,13 @@
 <svelte:window on:keydown={onKeydown} />
 
 <div class="toolbar" class:invisible={hidden}>
-    <button type="button" class="btn btn-link" on:click={onTogglePlaying}>
+    <button
+        type="button"
+        class="btn btn-link"
+        aria-label={playing ? 'Pause' : 'Play'}
+        title={playing ? 'Pause' : 'Play'}
+        on:click={onTogglePlaying}
+    >
         <Fa icon={playing ? faPause : faPlay} fw />
     </button>
     <pre
@@ -97,7 +106,13 @@
             on:input={() => onSeek(seekInputValue)}
         >
     </div>
-    <button type="button" class="btn btn-link" on:click={onToggleFullscreen}>
+    <button
+        type="button"
+        class="btn btn-link"
+        aria-label="Full screen"
+        title="Full screen"
+        on:click={onToggleFullscreen}
+    >
         <Fa icon={faExpand} fw />
     </button>
 </div>

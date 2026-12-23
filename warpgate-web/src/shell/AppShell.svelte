@@ -8,6 +8,7 @@
      * The content canvas is capped at 1600px and padded 24px, per DESIGN.md.
      */
     import { type Snippet, tick } from 'svelte'
+    import ConfirmHost from 'ui/ConfirmHost.svelte'
     import ToastHost from 'ui/ToastHost.svelte'
     import {
         CREATE_ACTIONS,
@@ -170,6 +171,7 @@
 />
 
 <ToastHost />
+<ConfirmHost />
 
 <style>
     .wg-shell {

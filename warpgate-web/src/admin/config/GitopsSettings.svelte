@@ -19,6 +19,7 @@
     import { link } from 'svelte-spa-router'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import Input from 'ui/Input.svelte'
     import Select from 'ui/Select.svelte'
     import Toggle from 'ui/Toggle.svelte'
@@ -149,14 +150,17 @@
         webhookGenerated = true
     }
 
+    function askToExport(): void {
+        askToConfirm({
+            title: 'Download the export?',
+            body: 'It contains the credentials of every unmanaged target and SSH client key, in plain text unless encryption at rest is on.',
+            confirmLabel: 'Download',
+            tone: 'primary',
+            run: exportUnmanaged,
+        })
+    }
+
     async function exportUnmanaged(): Promise<void> {
-        if (
-            !confirm(
-                'The export contains the credentials of every unmanaged target and SSH client key in plain text unless encryption at rest is on. Download it?',
-            )
-        ) {
-            return
-        }
         error = undefined
         try {
             downloadBlob(
@@ -357,7 +361,7 @@
 
                 <StickyActionBar>
                     {#snippet start()}
-                        <Button click={exportUnmanaged}>
+                        <Button onclick={askToExport}>
                             Export unmanaged
                         </Button>
                     {/snippet}

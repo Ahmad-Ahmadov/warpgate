@@ -105,7 +105,15 @@
     const userOptions = $derived(
         (users ?? []).map(u => ({ value: u.id, label: u.username })),
     )
-    const ready = $derived(!!selectedTarget && !!selectedUser)
+    // The API would take a past date and issue a ticket that never works.
+    const expiryProblem = $derived(
+        expiry && new Date(expiry).getTime() <= Date.now()
+            ? 'This time has passed. Choose a later one, or leave it blank.'
+            : undefined,
+    )
+    const ready = $derived(
+        !!selectedTarget && !!selectedUser && !expiryProblem,
+    )
 </script>
 
 <div class="page">
@@ -161,7 +169,7 @@
                     options={userOptions}
                     placeholder="Choose a user…"
                     bind:value={selectedUserId}
-                    hint="The ticket connects as this user, with their roles."
+                    hint="The ticket connects as this user."
                 />
 
                 <Select
@@ -183,6 +191,7 @@
                     label="Expires"
                     type="datetime-local"
                     bind:value={expiry}
+                    error={expiryProblem}
                     hint="Optional. Leave blank for a ticket that never expires on time alone."
                 />
 

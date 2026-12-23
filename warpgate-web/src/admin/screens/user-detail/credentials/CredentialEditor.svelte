@@ -79,6 +79,7 @@
     } from 'common/protocols'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import ConfirmDialog from 'ui/ConfirmDialog.svelte'
     import EmptyState from 'ui/EmptyState.svelte'
     import Input from 'ui/Input.svelte'
@@ -197,7 +198,12 @@
             revokeOpen = true
             return
         }
-        deleteCredential(credential)
+        askToConfirm({
+            title: 'Delete this credential?',
+            body: `${username} can no longer sign in with it. A new one has to be set up to replace it.`,
+            confirmLabel: 'Delete credential',
+            run: () => deleteCredential(credential),
+        })
     }
 
     /**
@@ -296,15 +302,19 @@
         email: string | null,
         subject: string | null,
     ) {
-        if (editingSsoCredentialInstance) {
-            editingSsoCredentialInstance.provider = provider ?? undefined
-            editingSsoCredentialInstance.email = email ?? undefined
-            editingSsoCredentialInstance.subject = subject ?? undefined
+        const editing = editingSsoCredentialInstance
+        if (editing) {
+            const changes = {
+                provider: provider ?? undefined,
+                email: email ?? undefined,
+                subject: subject ?? undefined,
+            }
             await api.updateSsoCredential({
                 userId,
-                id: editingSsoCredentialInstance.id,
-                newSsoCredential: editingSsoCredentialInstance,
+                id: editing.id,
+                newSsoCredential: { ...editing, ...changes },
             })
+            Object.assign(editing, changes)
         } else {
             const credential = await api.createSsoCredential({
                 userId,
@@ -324,15 +334,15 @@
         label: string,
         opensshPublicKey: string,
     ) {
-        if (editingPublicKeyCredentialInstance) {
-            editingPublicKeyCredentialInstance.label = label
-            editingPublicKeyCredentialInstance.opensshPublicKey =
-                opensshPublicKey
+        const editing = editingPublicKeyCredentialInstance
+        if (editing) {
+            const changes = { label, opensshPublicKey }
             await api.updatePublicKeyCredential({
                 userId,
-                id: editingPublicKeyCredentialInstance.id,
-                newPublicKeyCredential: editingPublicKeyCredentialInstance,
+                id: editing.id,
+                newPublicKeyCredential: { ...editing, ...changes },
             })
+            Object.assign(editing, changes)
         } else {
             const credential = await api.createPublicKeyCredential({
                 userId,

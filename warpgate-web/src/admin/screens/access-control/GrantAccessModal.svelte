@@ -18,6 +18,7 @@
      * The simple grant (a user, a target, an account) is three fields and a
      * button; the rest is behind switches. The server checks everything again.
      */
+    import { TARGET_KIND_LABELS } from 'common/targetKinds'
     import { untrack } from 'svelte'
     import {
         AccessAssignmentSource,
@@ -223,8 +224,8 @@
                 value: target.id,
                 label: target.name,
                 description: target.description
-                    ? `${target.options.kind}, ${target.description}`
-                    : target.options.kind,
+                    ? `${TARGET_KIND_LABELS[target.options.kind]}, ${target.description}`
+                    : TARGET_KIND_LABELS[target.options.kind],
                 keywords: target.options.kind,
             })),
     )

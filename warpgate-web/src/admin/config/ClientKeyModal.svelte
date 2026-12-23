@@ -18,7 +18,9 @@
         loadSecretBackends,
     } from 'common/SecretRefInput.svelte'
     import { untrack } from 'svelte'
+    import { stringifyError } from 'common/errors'
     import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
     import Input from 'ui/Input.svelte'
     import 'ui/layout.css'
     import Modal from 'ui/Modal.svelte'
@@ -29,7 +31,7 @@
     interface Props {
         isOpen: boolean
         instance?: SSHClientKey
-        save: (label: string, secretKey: string, isDefault: boolean) => void
+        save: (label: string, secretKey: string, isDefault: boolean) => Promise<void>
     }
 
     let { isOpen = $bindable(true), instance, save }: Props = $props()
@@ -53,12 +55,19 @@
         { value: 'reference' as const, label: 'Referencing a secret' },
     ]
 
-    function commit() {
+    let saveError: string | undefined = $state()
+
+    async function commit() {
         if (!ready) {
             return
         }
-        isOpen = false
-        save(label, secretKey, isDefault)
+        saveError = undefined
+        try {
+            await save(label, secretKey, isDefault)
+            isOpen = false
+        } catch (e) {
+            saveError = await stringifyError(e)
+        }
     }
 
     function cancel() {
@@ -111,6 +120,10 @@
             label="Offer to targets by default if no specific key is selected"
             bind:checked={isDefault}
         />
+
+        {#if saveError}
+            <Callout tone="danger" title="The key was not saved">{saveError}</Callout>
+        {/if}
     </form>
 
     {#snippet footer()}
@@ -118,6 +131,7 @@
         <Button
             variant="primary"
             type="submit"
+            click={commit}
             form="wg-client-key-form"
             disabled={!ready}
         >

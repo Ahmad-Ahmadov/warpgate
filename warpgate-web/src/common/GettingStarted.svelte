@@ -15,6 +15,7 @@
     import { api, type SetupState } from 'gateway/lib/api'
     import { reloadServerInfo } from 'gateway/lib/store'
     import Button from 'ui/Button.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
 
     interface Props {
         setupState: SetupState
@@ -22,15 +23,17 @@
 
     let { setupState }: Props = $props()
 
-    async function dismiss() {
-        if (
-            confirm(
-                'Dismissing the tutorial will hide the green hints throughout the UI',
-            )
-        ) {
-            await api.dismissTutorial()
-            await reloadServerInfo()
-        }
+    function dismiss() {
+        askToConfirm({
+            title: 'Dismiss getting started?',
+            body: 'The green hints are hidden everywhere.',
+            confirmLabel: 'Dismiss',
+            tone: 'primary',
+            run: async () => {
+                await api.dismissTutorial()
+                await reloadServerInfo()
+            },
+        })
     }
 
     const steps = $derived([
@@ -61,7 +64,7 @@
 <section class="getting-started">
     <header>
         <h2>Getting started</h2>
-        <Button variant="ghost" size="compact" click={dismiss}>Dismiss</Button>
+        <Button variant="ghost" size="compact" onclick={dismiss}>Dismiss</Button>
     </header>
 
     <ul>

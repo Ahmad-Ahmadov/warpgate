@@ -14,6 +14,7 @@
      * Columns follow warpgate_targets minus the four with no backing data:
      * Health, TLS, Last used and Sessions. See IMPLEMENTATION-NOTES D7.
      */
+    import { TARGET_KIND_LABELS } from 'common/targetKinds'
     import { api, type Target, type TargetGroup } from 'admin/lib/api'
     import ManagedIcon from 'admin/lib/ManagedIcon.svelte'
     import { autosave } from 'common/autosave'
@@ -40,16 +41,6 @@
     import Select from 'ui/Select.svelte'
     import Table, { type Column } from 'ui/Table.svelte'
     import { adminPermissions } from '../lib/store'
-
-    const PROTOCOL_LABELS: Record<string, string> = {
-        [TargetKind.Http]: 'HTTP',
-        [TargetKind.MySql]: 'MySQL',
-        [TargetKind.Postgres]: 'PostgreSQL',
-        [TargetKind.Ssh]: 'SSH',
-        [TargetKind.Kubernetes]: 'Kubernetes',
-        [TargetKind.Vnc]: 'VNC',
-        [TargetKind.Rdp]: 'RDP',
-    }
 
     let error: string | undefined = $state()
     let groups: TargetGroup[] = $state([])
@@ -220,7 +211,7 @@
             <td class="wg-mono muted">{addressOf(target)}</td>
             <td>
                 <ProtocolLabel protocol={target.options.kind}>
-                    {PROTOCOL_LABELS[target.options.kind] ?? target.options.kind}
+                    {TARGET_KIND_LABELS[target.options.kind]}
                 </ProtocolLabel>
             </td>
             <td>

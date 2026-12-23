@@ -125,6 +125,7 @@
 
     async function update() {
         if (!role) return
+        error = null
         try {
             normalizePermissions(role)
             role = await api.updateAdminRole({

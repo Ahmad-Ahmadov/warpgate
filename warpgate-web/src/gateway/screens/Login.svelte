@@ -92,6 +92,8 @@
     let otp = $state('')
     let busy = $state(false)
     let credentialRejected = $state(false)
+    // Which of the two was turned down, for the message
+    let rejectedCode = $state(false)
     let otpInput: HTMLInputElement | undefined = $state()
     let authState: ApiAuthState | undefined = $state()
     const ssoProvidersPromise = api.getSsoProviders()
@@ -214,8 +216,9 @@
     async function _login() {
         error = null
         credentialRejected = false
+        const sendingCode = authState === ApiAuthState.OtpNeeded
         try {
-            if (authState === ApiAuthState.OtpNeeded) {
+            if (sendingCode) {
                 await api.otpLogin({ otpLoginRequest: { otp } })
             } else {
                 await api.login({ loginRequest: { username, password } })
@@ -230,6 +233,7 @@
                     )
                     authState = failure.state
                     credentialRejected = failure.credentialRejected ?? false
+                    rejectedCode = sendingCode
 
                     // Don't auto-advance to another auth method (e.g. SSO) when
                     // the submitted credential was rejected — show the error and
@@ -302,7 +306,14 @@
 
         <div class="login-main">
             <div class="login-card">
-                <h1>{atStart ? 'Sign in' : 'Continue signing in'}</h1>
+                <!-- A mistyped password leaves them where they started -->
+                <h1>
+                    {atStart ||
+                    (credentialRejected &&
+                        authState === ApiAuthState.PasswordNeeded)
+                        ? 'Sign in'
+                        : 'Continue signing in'}
+                </h1>
 
                 {#if authState === ApiAuthState.OtpNeeded}
                     <form
@@ -388,7 +399,9 @@
                 {#if credentialRejected || authState === ApiAuthState.Failed}
                     <div class="message">
                         <Callout tone="danger" title="Incorrect credentials">
-                            Check the username and password and try again.
+                            {rejectedCode
+                                ? 'Check the one-time code and try again.'
+                                : 'Check the username and password and try again.'}
                         </Callout>
                     </div>
                 {/if}

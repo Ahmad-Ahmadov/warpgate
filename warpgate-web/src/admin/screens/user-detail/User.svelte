@@ -106,6 +106,12 @@
 
     let tab = $state('general')
 
+    // A message about the last action does not follow the reader to another tab.
+    $effect(() => {
+        void tab
+        error = null
+    })
+
     // Drives getExpiryStatus so a countdown does not go stale on screen.
     let _tick = $state(0)
     let _tickInterval: ReturnType<typeof setInterval> | null = null
@@ -542,42 +548,44 @@
             {/snippet}
         </Tabs>
 
-        <section class="danger-zone" aria-labelledby="danger-zone-heading">
-            <h2 id="danger-zone-heading">Danger zone</h2>
-            <div class="danger-row">
-                <div>
-                    <p class="danger-title">Sign out everywhere</p>
-                    <p class="danger-hint">
-                        Ends this user's web sign-ins and every open session.
-                        They can sign in again.
-                    </p>
+        {#if tab === 'general'}
+            <section class="danger-zone" aria-labelledby="danger-zone-heading">
+                <h2 id="danger-zone-heading">Danger zone</h2>
+                <div class="danger-row">
+                    <div>
+                        <p class="danger-title">Sign out everywhere</p>
+                        <p class="danger-hint">
+                            Ends this user's web sign-ins and every open session.
+                            They can sign in again.
+                        </p>
+                    </div>
+                    <Button
+                        variant="destructive"
+                        disabled={!$adminPermissions.sessionsTerminate}
+                        onclick={() => (signOutOpen = true)}
+                    >
+                        Sign out
+                    </Button>
                 </div>
-                <Button
-                    variant="destructive"
-                    disabled={!$adminPermissions.sessionsTerminate}
-                    onclick={() => (signOutOpen = true)}
-                >
-                    Sign out
-                </Button>
-            </div>
-            <div class="danger-row">
-                <div>
-                    <p class="danger-title">Delete this user</p>
-                    <p class="danger-hint">
-                        Removes the account, its credentials and its role
-                        assignments. Past sessions and audit entries are kept
-                        but will no longer link to a user.
-                    </p>
+                <div class="danger-row">
+                    <div>
+                        <p class="danger-title">Delete this user</p>
+                        <p class="danger-hint">
+                            Removes the account, its credentials and its role
+                            assignments. Past sessions and audit entries are kept
+                            but will no longer link to a user.
+                        </p>
+                    </div>
+                    <Button
+                        variant="destructive"
+                        disabled={!$adminPermissions.usersDelete}
+                        onclick={() => (deleteOpen = true)}
+                    >
+                        Delete user
+                    </Button>
                 </div>
-                <Button
-                    variant="destructive"
-                    disabled={!$adminPermissions.usersDelete}
-                    onclick={() => (deleteOpen = true)}
-                >
-                    Delete user
-                </Button>
-            </div>
-        </section>
+            </section>
+        {/if}
 
         <div class="action-bar">
             <Button
