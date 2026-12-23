@@ -93,7 +93,9 @@ impl ImportApi {
             return Ok(ImportLdapUsersResponse::NotFound);
         };
         let ldap_config = server.ldap_config(ldap_crypto_level(&admin).await?)?;
-        let all_users = warpgate_ldap::list_users(&ldap_config).await?;
+        let all_users = warpgate_ldap::list_users(&ldap_config).await.map_err(|e| {
+            WarpgateError::InvalidRequest(format!("Could not query the LDAP server: {e}"))
+        })?;
         let mut imported = Vec::new();
         for dn in &body.dns {
             if let Some(user) = all_users.iter().find(|u| &u.dn == dn) {
@@ -458,7 +460,14 @@ impl ListApi {
             .unwrap_or_default()
             .is_empty()
         {
-            warpgate_ldap::discover_base_dns(&ldap_config).await?
+            match warpgate_ldap::discover_base_dns(&ldap_config).await {
+                Ok(base_dns) => base_dns,
+                Err(e) => {
+                    return Ok(CreateLdapServerResponse::BadRequest(bad_request(format!(
+                        "Could not read from the LDAP server: {e}"
+                    ))));
+                }
+            }
         } else {
             vec![]
         };
