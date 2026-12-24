@@ -632,7 +632,7 @@ impl RemoteClient {
         // Only the command as command control read it reaches the target.
         let op = match (op, forward) {
             (ChannelOperation::RequestExec(_), Some(command)) => {
-                info!(channel=%channel_id, %command, "Command control forwards the command as read");
+                info!(channel=%channel_id, "Command control forwards the command as read");
                 ChannelOperation::RequestExec(command)
             }
             (op, _) => op,
