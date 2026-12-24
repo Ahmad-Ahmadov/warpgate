@@ -17,6 +17,8 @@
 //! The rules themselves are `warpgate_common::SshControlRules`; the SSH side that asks before
 //! it does anything is `warpgate_protocol_ssh`.
 
+use std::collections::{HashMap, HashSet};
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, QueryOrder, Set,
@@ -26,11 +28,12 @@ use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::{
     ControlPolicyKind, ControlPolicyMode, RoleId, SshControlRules, SshRequest, TargetGroupId,
-    TargetId, UserId,
+    TargetId, UserId, UserSessionId,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_db_entities::{
-    ControlPolicy, Role, Target, TargetAccount, TargetGroup, User, UserRoleAssignment,
+    ControlPolicy, Role, Target, TargetAccount, TargetGroup, TargetSession, User,
+    UserRoleAssignment, UserSession,
 };
 
 use crate::access_policy::{self, PolicyScope};
@@ -574,6 +577,66 @@ pub async fn delete_policy(
         .ok_or(ControlPolicyError::NotFound)?;
     ControlPolicy::Entity::delete_by_id(id).exec(db).await?;
     Ok(existing)
+}
+
+/// The open SSH sessions a scope covers and whose they are, for ending them so that they
+/// come back under the policies as they are now. A target session does not record its
+/// account, so a scope naming one covers every session of its user on the target.
+pub async fn sessions_covered_by(
+    db: &DatabaseConnection,
+    scope: ControlScope,
+) -> Result<Vec<(UserSessionId, String)>, DbErr> {
+    let targets: HashMap<TargetId, Option<TargetGroupId>> = Target::Entity::find()
+        .filter(Target::Column::Kind.eq(TargetKind::Ssh))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|target| (target.id, target.group_id))
+        .collect();
+    let members: Option<HashSet<Uuid>> = match scope.role_id {
+        None => None,
+        Some(role_id) => Some(
+            UserRoleAssignment::Entity::find_active()
+                .filter(UserRoleAssignment::Column::RoleId.eq(role_id))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|assignment| assignment.user_id.0)
+                .collect(),
+        ),
+    };
+    let open = TargetSession::Entity::find()
+        .filter(TargetSession::Column::Ended.is_null())
+        .find_also_related(UserSession::Entity)
+        .all(db)
+        .await?;
+    let mut seen = HashSet::new();
+    let mut covered = vec![];
+    for (target_session, user_session) in open {
+        let Some(user_session) = user_session.filter(|session| session.ended.is_none()) else {
+            continue;
+        };
+        let (Some(user_id), Some(group)) = (
+            user_session.user_id.map(|id| id.0),
+            targets.get(&target_session.target_id),
+        ) else {
+            continue;
+        };
+        let matches = scope.user_id.is_none_or(|id| id == user_id)
+            && members
+                .as_ref()
+                .is_none_or(|members| members.contains(&user_id))
+            && scope
+                .target_id
+                .is_none_or(|id| id == target_session.target_id.0)
+            && scope
+                .target_group_id
+                .is_none_or(|id| group.map(|group| group.0) == Some(id));
+        if matches && seen.insert(user_session.id) {
+            covered.push((user_session.id, user_session.username.unwrap_or_default()));
+        }
+    }
+    Ok(covered)
 }
 
 /// The names of the policies that cover targets through one of `groups`.

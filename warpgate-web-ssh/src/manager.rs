@@ -195,8 +195,21 @@ async fn relay_events(
                     .await;
             }
             // The channel, if it ends with this, is reported as closed next.
-            RCEvent::Refused { reason, .. } => {
-                session.push(ServerMessage::Error { message: reason }).await;
+            RCEvent::Refused {
+                channel,
+                reason,
+                ends,
+            } => {
+                session
+                    .push(if ends {
+                        ServerMessage::ChannelRefused {
+                            channel_id: channel,
+                            message: reason,
+                        }
+                    } else {
+                        ServerMessage::Error { message: reason }
+                    })
+                    .await;
             }
             RCEvent::Error(e) => {
                 session

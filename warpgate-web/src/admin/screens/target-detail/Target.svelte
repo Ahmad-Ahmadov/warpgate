@@ -79,6 +79,7 @@
     import TargetSshOptions from './ssh/Options.svelte'
     import TargetAccounts from './TargetAccounts.svelte'
     import TargetVncOptions from './vnc/Options.svelte'
+    import CommandRestrictions from '../access-control/CommandRestrictions.svelte'
 
     interface Props {
         params: { id: string }
@@ -418,6 +419,14 @@
                                 }}
                             />
                         </Section>
+
+                        {#if target.options.kind === 'Ssh' && $adminPermissions.accessRolesAssign}
+                            <Section id="command-control" title="Command control">
+                                <CommandRestrictions
+                                    target={{ id: target.id, groupId: target.groupId }}
+                                />
+                            </Section>
+                        {/if}
 
                         {#if $serverInfo?.ticketSelfServiceEnabled}
                             <Section

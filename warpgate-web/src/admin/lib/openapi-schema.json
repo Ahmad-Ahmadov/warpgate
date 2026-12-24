@@ -7043,6 +7043,58 @@
         "operationId": "delete_control_policy"
       }
     },
+    "/control-policies/{id}/end-sessions": {
+      "post": {
+        "summary": "End the open SSH sessions a policy covers, so that they come back under the\npolicies as they are now: a change does not reach a session that is already open.\nWith `dry_run`, only say whose they are.",
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "dry_run",
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlPolicySessions"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "end_control_policy_sessions"
+      }
+    },
     "/control-policies/evaluate": {
       "post": {
         "summary": "Ask what one request on one connection would get. Nothing is connected to, run or\nrecorded.",
@@ -8370,6 +8422,33 @@
           "enforce",
           "monitor"
         ]
+      },
+      "ControlPolicySessions": {
+        "type": "object",
+        "title": "ControlPolicySessions",
+        "description": "The open sessions a policy covers, and what was done about them.",
+        "required": [
+          "sessions",
+          "users",
+          "ended"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Whose they are."
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "`false` for a dry run."
+          }
+        }
       },
       "CreateLdapServerRequest": {
         "type": "object",

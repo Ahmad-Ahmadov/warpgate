@@ -1076,6 +1076,14 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         expected_statuses={404},
     ),
     AdminApiTestCase(
+        id="end_control_policy_sessions",
+        permission="sessions_terminate",
+        call=lambda api, r: api.end_control_policy_sessions_with_http_info(
+            str(uuid4()), dry_run=True
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
         id="evaluate_control_policies",
         permission="access_roles_assign",
         call=lambda api, r: api.evaluate_control_policies_with_http_info(

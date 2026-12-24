@@ -70,6 +70,7 @@
     import AdminRolePermissionsBadge from '../../config/AdminRolePermissionsBadge.svelte'
     import AllowedIpRangesEditor from '../../config/users/AllowedIpRangesEditor.svelte'
     import CredentialEditor from './credentials/CredentialEditor.svelte'
+    import CommandRestrictions from '../access-control/CommandRestrictions.svelte'
 
     interface Props {
         params: { id: string }
@@ -364,6 +365,9 @@
             badge: Object.values(adminRoleIsAllowed).filter(Boolean).length,
         },
         { value: 'network', label: 'Network' },
+        ...($adminPermissions.accessRolesAssign
+            ? [{ value: 'commands', label: 'Command control' }]
+            : []),
     ])
 </script>
 
@@ -525,6 +529,17 @@
                                 </li>
                             {/each}
                         </ul>
+                    </div>
+                {:else if active === 'commands'}
+                    <div class="panel">
+                        <CommandRestrictions
+                            user={{
+                                id: u.id,
+                                roleIds: userRoles
+                                    .filter(role => role.isActive)
+                                    .map(role => role.id),
+                            }}
+                        />
                     </div>
                 {:else if active === 'network'}
                     <div class="panel">

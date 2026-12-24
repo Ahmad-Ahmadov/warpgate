@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use poem_openapi::param::Path;
+use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
@@ -18,6 +18,7 @@ use warpgate_common::{
     AdminPermission, ControlPolicyKind, ControlPolicyMode, SshControlRules, SshRequest,
     SshRequestKind, TargetId, UserId, WarpgateError,
 };
+use warpgate_core::SessionsFilter;
 use warpgate_core::control_policy::{
     self, ControlPolicyData, ControlPolicyError, ControlScope, ControlSubject,
 };
@@ -166,6 +167,25 @@ enum EvaluateControlPoliciesResponse {
     Ok(Json<ControlEvaluation>),
     #[oai(status = 400)]
     BadRequest(Json<String>),
+}
+
+/// The open sessions a policy covers, and what was done about them.
+#[derive(Object)]
+#[oai(rename = "ControlPolicySessions")]
+struct ControlPolicySessions {
+    sessions: u64,
+    /// Whose they are.
+    users: Vec<String>,
+    /// `false` for a dry run.
+    ended: bool,
+}
+
+#[derive(ApiResponse)]
+enum EndControlPolicySessionsResponse {
+    #[oai(status = 200)]
+    Ok(Json<ControlPolicySessions>),
+    #[oai(status = 404)]
+    NotFound,
 }
 
 struct Names {
@@ -458,6 +478,55 @@ impl ControlPoliciesApi {
             }
             Err(ControlPolicyError::Database(error)) => Err(error.into()),
         }
+    }
+
+    /// End the open SSH sessions a policy covers, so that they come back under the
+    /// policies as they are now: a change does not reach a session that is already open.
+    /// With `dry_run`, only say whose they are.
+    #[oai(
+        path = "/control-policies/:id/end-sessions",
+        method = "post",
+        operation_id = "end_control_policy_sessions"
+    )]
+    async fn api_end_sessions(
+        &self,
+        admin: AdminContext,
+        id: Path<Uuid>,
+        dry_run: Query<Option<bool>>,
+    ) -> Result<EndControlPolicySessionsResponse, WarpgateError> {
+        admin.require(AdminPermission::SessionsTerminate)?;
+        let services = admin.services();
+        let db = &services.db;
+        let Some(policy) = control_policy::find_policy(db, id.0).await? else {
+            return Ok(EndControlPolicySessionsResponse::NotFound);
+        };
+        let covered =
+            control_policy::sessions_covered_by(db, control_policy::scope_of(&policy)).await?;
+        let ended = !dry_run.0.unwrap_or(false);
+        let (ids, mut users): (Vec<_>, Vec<_>) = covered.into_iter().unzip();
+        let sessions = ids.len() as u64;
+        users.sort();
+        users.dedup();
+        if ended && !ids.is_empty() {
+            services
+                .close_sessions(SessionsFilter::Sessions { ids })
+                .await?;
+            AuditEvent::ControlPolicySessionsEnded {
+                policy_id: policy.id,
+                policy_name: policy.name,
+                sessions,
+                users: users.join(", "),
+                actor_user_id: admin.auth.user_id().0,
+            }
+            .emit();
+        }
+        Ok(EndControlPolicySessionsResponse::Ok(Json(
+            ControlPolicySessions {
+                sessions,
+                users,
+                ended,
+            },
+        )))
     }
 
     /// Ask what one request on one connection would get. Nothing is connected to, run or

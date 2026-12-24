@@ -268,6 +268,15 @@ pub enum AuditEvent {
         rules: String,
         actor_user_id: Option<Uuid>,
     },
+    /// An administrator ended the open sessions a command control policy covers.
+    ControlPolicySessionsEnded {
+        policy_id: Uuid,
+        policy_name: String,
+        sessions: u64,
+        /// Whose sessions they were.
+        users: String,
+        actor_user_id: Uuid,
+    },
     /// A target moved between groups, one of which command control policies cover.
     ControlPolicyTargetMoved {
         target_id: Uuid,
@@ -1003,6 +1012,25 @@ impl AuditEvent {
                     actor_user_id = actor_user_id.map(|id| id.to_string()),
                     related_users = %format_related_ids(&related),
                     "Command control policy changed"
+                );
+            }
+            Self::ControlPolicySessionsEnded {
+                policy_id,
+                policy_name,
+                sessions,
+                users,
+                actor_user_id,
+            } => {
+                info!(
+                    target: "audit",
+                    _type = "ControlPolicySessionsEnded1",
+                    policy_id = %policy_id,
+                    policy_name = %policy_name,
+                    sessions = *sessions,
+                    users = %users,
+                    actor_user_id = %actor_user_id,
+                    related_users = %format_related_ids(&[*actor_user_id]),
+                    "Sessions covered by a command control policy were ended"
                 );
             }
             Self::ControlPolicyTargetMoved {

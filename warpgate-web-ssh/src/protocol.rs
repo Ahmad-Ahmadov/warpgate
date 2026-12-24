@@ -49,6 +49,11 @@ pub enum ServerMessage {
         channel_id: Uuid,
         code: u32,
     },
+    /// Command control does not allow what the channel was opened for. It is closed next.
+    ChannelRefused {
+        channel_id: Uuid,
+        message: String,
+    },
     /// A non-fatal notice; the session ends through [`ServerMessage::State`] alone.
     Error {
         message: String,

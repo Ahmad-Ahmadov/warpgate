@@ -543,7 +543,7 @@ class Test:
             notices, closed, output = [], False, b""
             while time.time() < deadline and not (notices and closed):
                 message = json.loads(ws.recv())
-                if message["type"] == "error":
+                if message["type"] == "channel_refused":
                     notices.append(message["message"])
                 elif message["type"] == "channel_closed":
                     closed = True
@@ -731,3 +731,39 @@ class Test:
             assert policy.name.encode() in stderr, stderr
         finally:
             client.kill()
+
+    def test_open_sessions_a_policy_covers_can_be_ended(
+        self,
+        processes: ProcessManager,
+        timeout,
+        ssh_server,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        user, target = _setup(processes, shared_wg, wg_c_ed25519_pubkey, ssh_server)
+        transport = _connect(shared_wg, user, target)
+        try:
+            channel = transport.open_session(timeout=timeout)
+            channel.settimeout(timeout)
+            channel.exec_command("echo up; sleep 60")
+            assert channel.recv(3) == b"up\n"
+
+            with admin_client(url) as api:
+                # A change does not reach the session that is already open.
+                policy = _policy(api, _rules(), user_id=user.id)
+                preview = api.end_control_policy_sessions(policy.id, dry_run=True)
+                assert (preview.sessions, preview.users, preview.ended) == (
+                    1,
+                    [user.username],
+                    False,
+                )
+                assert transport.is_active()
+
+                assert api.end_control_policy_sessions(policy.id).ended
+                deadline = time.time() + timeout
+                while transport.is_active():
+                    assert time.time() < deadline, "the session was not ended"
+                    time.sleep(0.2)
+        finally:
+            transport.close()

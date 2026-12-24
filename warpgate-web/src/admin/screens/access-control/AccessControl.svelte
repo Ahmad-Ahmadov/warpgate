@@ -5,7 +5,7 @@
      * The relationship is user → target → account. An assignment is both the
      * permission to reach the target and the permission to sign in there as
      * that account; nothing else grants access (a role alone does not, nor a
-     * credential on a target). Three tabs:
+     * credential on a target). The tabs:
      *
      *   - Assignments: every effective assignment, direct and group-derived,
      *     with where it comes from and whether it can be used now.
@@ -13,6 +13,8 @@
      *     group's settings and members stay on the role page.
      *   - Policies: when connections may start, and what is asked for outside
      *     those times (a schedule, an approval), for a user, group or target.
+     *   - Command control: what an open connection may do (shell, commands,
+     *     file transfer, forwarding).
      *   - Migration review: what the upgrade could not map without widening
      *     anyone's access, waiting for a decision.
      *
@@ -23,10 +25,16 @@
     import Tabs from 'ui/Tabs.svelte'
     import AccessGroups from './AccessGroups.svelte'
     import Assignments from './Assignments.svelte'
+    import ControlPolicies from './ControlPolicies.svelte'
     import MigrationReview from './MigrationReview.svelte'
     import Policies from './Policies.svelte'
 
-    type TabValue = 'assignments' | 'groups' | 'policies' | 'review'
+    type TabValue =
+        | 'assignments'
+        | 'groups'
+        | 'policies'
+        | 'commands'
+        | 'review'
 
     interface Props {
         params?: { tab?: string }
@@ -39,6 +47,7 @@
     function valid(value: string | undefined): TabValue {
         return value === 'groups' ||
             value === 'policies' ||
+            value === 'commands' ||
             value === 'review' ||
             value === 'assignments'
             ? value
@@ -73,6 +82,7 @@
         { value: 'assignments' as const, label: 'Assignments' },
         { value: 'groups' as const, label: 'Access groups' },
         { value: 'policies' as const, label: 'Policies' },
+        { value: 'commands' as const, label: 'Command control' },
         {
             value: 'review' as const,
             label: 'Migration review',
@@ -118,6 +128,8 @@
             <AccessGroups {initialGroup} />
         {:else if active === 'policies'}
             <Policies />
+        {:else if active === 'commands'}
+            <ControlPolicies />
         {:else}
             <MigrationReview onchange={refreshPending} />
         {/if}
