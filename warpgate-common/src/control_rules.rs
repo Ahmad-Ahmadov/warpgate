@@ -649,17 +649,16 @@ pub enum SftpAccess {
     Other,
 }
 
-/// `path` without trailing slashes; the root is empty.
-fn trimmed(path: &[u8]) -> &[u8] {
-    let end = path.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
-    path.get(..end).unwrap_or_default()
+/// The names along a path: a doubled or trailing slash adds none.
+fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.split(|&b| b == b'/').filter(|part| !part.is_empty())
 }
 
 /// Whether `path` is `directory` or somewhere under it.
 fn within(path: &[u8], directory: &[u8]) -> bool {
-    trimmed(path)
-        .strip_prefix(trimmed(directory))
-        .is_some_and(|rest| rest.first().is_none_or(|&b| b == b'/'))
+    let mut parts = components(path);
+    path.starts_with(b"/") == directory.starts_with(b"/")
+        && components(directory).all(|part| parts.next() == Some(part))
 }
 
 /// The kinds of request a control policy decides on.
@@ -944,11 +943,12 @@ impl SshControlRules {
                 let malformed = !path.starts_with('/')
                     || path.len() > MAX_CONTROL_COMMAND_LENGTH
                     || path.chars().any(char::is_control)
+                    || path.contains("//")
                     || path.split('/').any(|part| part == "." || part == "..");
                 if malformed {
                     return Err(
-                        "A path starts with \"/\" and is written out in full, without \".\" or \
-                         \"..\"."
+                        "A path starts with \"/\" and is written out in full, without \"//\", \
+                         \".\" or \"..\"."
                             .into(),
                     );
                 }
@@ -1597,6 +1597,17 @@ mod tests {
         let moving = |path: &[u8]| rules.decide_file(SftpAccess::Replace, Some(path));
         assert_eq!(moving(b"/srv/app"), Err(RuleRefusal::SftpPath));
         assert_eq!(moving(b"/srv/app/other"), Ok(()));
+        // A doubled slash, stored or asked for, names the same place.
+        let doubled = files(false, &[], &["/srv//app/secrets"]);
+        for (rules, path) in [
+            (&doubled, &b"/srv/app/secrets/key"[..]),
+            (&rules, &b"//srv/app/secrets"[..]),
+        ] {
+            assert_eq!(
+                rules.decide_file(SftpAccess::Read, Some(path)),
+                Err(RuleRefusal::SftpPath)
+            );
+        }
         // The root as a path covers everything.
         assert!(
             files(false, &["/"], &[])
@@ -1649,7 +1660,16 @@ mod tests {
     #[test]
     fn file_limits_that_could_not_work_are_refused_when_saved() {
         assert_eq!(files(true, &["/srv"], &["/srv/x/"]).validate(), Ok(()));
-        for path in ["", "srv", "~/x", "/srv/../etc", "/srv/./x", "/a\nb"] {
+        for path in [
+            "",
+            "srv",
+            "~/x",
+            "/srv/../etc",
+            "/srv/./x",
+            "/a\nb",
+            "//srv",
+            "/srv//x",
+        ] {
             assert!(files(false, &[path], &[]).validate().is_err(), "{path:?}");
             assert!(files(false, &[], &[path]).validate().is_err(), "{path:?}");
         }

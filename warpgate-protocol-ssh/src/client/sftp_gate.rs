@@ -9,8 +9,12 @@
 //! goes on, the gate asks the target to resolve its paths (`REALPATH`, under ids of its own),
 //! then to look at every step of what came back (`LSTAT`), and sends the request with the
 //! resolved paths. A link still standing in one is refused, so a target whose `REALPATH`
-//! does not follow links fails closed. Before the first request it also asks where the
-//! denied paths lead, and denies that too.
+//! does not follow links fails closed.
+//!
+//! Before the first request it also asks where each step of each denied path leads, and
+//! denies that too. A link there whose destination cannot be told ends the channel. A step
+//! the account may not look into is taken as written: the target keeps the account out of
+//! it, though not necessarily out of what a link hidden in it points to.
 //!
 //! What was judged can still change before it runs. The gate lets no link be made or moved,
 //! but someone with other access to the same files can, and moving a directory takes along
@@ -186,12 +190,15 @@ fn prefixes(path: &[u8]) -> Vec<Vec<u8>> {
     steps
 }
 
-/// Whether limits can be held to a path the target gave: absolute and written out in full.
+/// Whether limits can be held to a path the target gave: absolute and written out in full,
+/// with nothing that could make two readers take it differently, such as a doubled slash.
 fn is_resolved(path: &[u8]) -> bool {
-    let mut parts = path.split(|&b| b == b'/').filter(|part| !part.is_empty());
-    path.starts_with(b"/")
-        && parts.clone().count() <= MAX_DEPTH
-        && !parts.any(|part| part == b"." || part == b"..")
+    path == b"/"
+        || path.strip_prefix(b"/").is_some_and(|rest| {
+            let mut parts = rest.split(|&b| b == b'/');
+            parts.clone().count() <= MAX_DEPTH
+                && parts.all(|part| !matches!(part, b"" | b"." | b".."))
+        })
 }
 
 /// Which file an operation on a path is about.
@@ -726,57 +733,53 @@ impl SftpGate {
         self.asking = Some(Asking { task, ids, answers });
     }
 
-    /// Asks where the denied paths lead, before anything is judged against them.
+    /// Asks where each step of each denied path leads and what it is, before anything is
+    /// judged against them.
     fn prepare(&mut self, relay: &mut Relay) {
         let paths = self.controls.denied_file_paths();
-        let mut questions = vec![];
-        for path in &paths {
-            let path = path.as_bytes();
-            questions.push((REALPATH, path.to_vec()));
-            if let Some((directory, _)) = split(path) {
-                questions.push((REALPATH, directory.to_vec()));
-            }
-            // As written, to tell a target whose `REALPATH` does not follow links.
-            questions.extend(prefixes(path).into_iter().map(|step| (LSTAT, step)));
-        }
+        let questions = paths
+            .iter()
+            .flat_map(|path| prefixes(path.as_bytes()))
+            .flat_map(|step| [(REALPATH, step.clone()), (LSTAT, step)])
+            .collect::<Vec<_>>();
         if !questions.is_empty() {
             self.ask(Task::Prepare(paths), questions, relay);
         }
     }
 
-    /// Denies where each denied path really leads, beside how it is written. `answers` are
+    /// Denies where the denied paths really lead, beside how they are written. `answers` are
     /// in the order [`Self::prepare`] asked.
     fn prepared(&mut self, paths: &[String], answers: &[Answer]) -> Result<(), SftpViolation> {
-        let mut answers = answers.iter();
+        let mut answers = answers.chunks_exact(2);
         let mut aliases = vec![];
         for written in paths {
-            let path = written.as_bytes();
-            let whole = answers.next().and_then(Answer::found);
-            // The entry of that name is denied where its directory really is, too.
-            let entry = split(path).and_then(|(_, name)| {
-                let directory = answers.next().and_then(Answer::found)?;
-                Some(join(directory, name))
-            });
-            // Counted, not searched: every one of them has to be taken.
-            let links = answers
-                .by_ref()
-                .take(prefixes(path).len())
-                .filter(|answer| answer.is_link())
-                .count();
-            if links > 0 && whole.is_some_and(|whole| prefixes(whole) == prefixes(path)) {
-                return Err(SftpViolation(
-                    "the target does not follow links, so a denied path cannot be held",
-                ));
-            }
-            for found in whole.map(<[u8]>::to_vec).into_iter().chain(entry) {
-                if prefixes(&found) != prefixes(path) {
-                    let found = String::from_utf8(found).map_err(|_| {
-                        SftpViolation("a denied path leads to a name that is not text")
-                    })?;
-                    aliases.push((written.clone(), found));
+            let steps = prefixes(written.as_bytes());
+            let Some(full) = steps.last() else {
+                continue;
+            };
+            for (step, asked) in steps.iter().zip(answers.by_ref().take(steps.len())) {
+                let [leads, is] = asked else {
+                    return Err(SftpViolation("an answer is missing"));
+                };
+                let found = told(step, leads, is)?;
+                // What is below this step, where the step really is.
+                if let Some(found) = found {
+                    let below = full.strip_prefix(step.as_slice()).unwrap_or_default();
+                    let alias = match found {
+                        b"/" if !below.is_empty() => below.to_vec(),
+                        found => [found, below].concat(),
+                    };
+                    if alias != *full {
+                        let alias = String::from_utf8(alias).map_err(|_| {
+                            SftpViolation("a denied path leads to a name that is not text")
+                        })?;
+                        aliases.push((written.clone(), alias));
+                    }
                 }
             }
         }
+        aliases.sort();
+        aliases.dedup();
         self.controls.deny_also(&aliases);
         Ok(())
     }
@@ -978,6 +981,35 @@ impl SftpGate {
             self.forward(held.request.id, &held.packet, relay)
         }
     }
+}
+
+/// Where `step`, part of a denied path, leads: `None` for nowhere that is there to find.
+/// Anything that leaves it open whether something else has to be denied is a violation.
+fn told<'a>(
+    step: &[u8],
+    leads: &'a Answer,
+    is: &Answer,
+) -> Result<Option<&'a [u8]>, SftpViolation> {
+    let unknown = SftpViolation("the target cannot say where a denied path leads");
+    let found = match leads {
+        Answer::Path(_) => Some(leads.found().ok_or(unknown)?),
+        // Not there, or the account may not look.
+        Answer::Status(STATUS_NO_SUCH_FILE | STATUS_PERMISSION_DENIED) => None,
+        _ => return Err(unknown),
+    };
+    match is {
+        // A link has to lead somewhere else that can be named. One that seems not to is on a
+        // target whose `REALPATH` does not follow links.
+        Answer::Attributes(Some(_)) if is.is_link() => {
+            if found.is_none_or(|found| found == step) {
+                return Err(unknown);
+            }
+        }
+        Answer::Attributes(Some(_))
+        | Answer::Status(STATUS_NO_SUCH_FILE | STATUS_PERMISSION_DENIED) => {}
+        _ => return Err(unknown),
+    }
+    Ok(found)
 }
 
 /// The path being resolved, as the client wrote it.

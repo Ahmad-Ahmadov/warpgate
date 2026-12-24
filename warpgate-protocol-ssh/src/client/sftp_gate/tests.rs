@@ -128,6 +128,11 @@ impl Target {
         while let Some(part) = parts.next() {
             walked = format!("{walked}/{part}");
             if follow && let Some(to) = self.link(&walked) {
+                // A link into a directory that is not there leads nowhere.
+                let parent = to.rsplit_once('/').map_or("/", |(parent, _)| parent);
+                if !parent.is_empty() && !self.exists(parent) {
+                    return None;
+                }
                 walked = to.to_owned();
             }
             // Every name but the last has to be there.
@@ -500,7 +505,11 @@ fn what_a_denied_path_leads_to_is_denied_too() {
         ..Default::default()
     };
     let mut gate = gate_on(
-        files(false, &[], &["/srv/secret", "/var/run/keys"]),
+        files(
+            false,
+            &[],
+            &["/srv/secret", "/var/run/keys", "/var/run/app/secret"],
+        ),
         ControlPolicyMode::Enforce,
         &target,
     )
@@ -511,6 +520,8 @@ fn what_a_denied_path_leads_to_is_denied_too() {
         (2, about(REMOVE, 2, "/run/keys")),
         // The link itself, by the written path.
         (3, about(REMOVE, 3, "/srv/secret")),
+        // Below a directory that is not there yet.
+        (5, about(REMOVE, 5, "/run/app/secret")),
     ] {
         let relay = run(&mut gate, &target, &request);
         assert!(relay.to_target.is_empty(), "{id}");
@@ -518,6 +529,28 @@ fn what_a_denied_path_leads_to_is_denied_too() {
     }
     let allowed = open(4, "/data/other", OPEN_FOR_READING);
     assert_eq!(run(&mut gate, &target, &allowed).to_target, allowed);
+}
+
+#[test]
+fn a_denied_path_whose_link_cannot_be_followed_ends_the_channel() {
+    let target = Target {
+        files: &["/srv"],
+        links: &[("/srv/secret", "/nowhere/at/all")],
+        ..Default::default()
+    };
+    let denied = files(false, &[], &["/srv/secret/key"]);
+    assert!(gate_on(denied, ControlPolicyMode::Enforce, &target).is_err());
+}
+
+#[test]
+fn a_resolved_path_that_could_be_read_two_ways_is_not_used() {
+    let mut gate = enforced(files(false, &["/srv"], &[]));
+    gate.client_sent(&about(STAT, 1, "x")).expect("followed");
+    let relay = gate
+        .target_sent(&leads_to(u32::MAX, "//srv/x"))
+        .expect("followed");
+    assert!(relay.to_target.is_empty());
+    assert_eq!(status(&relay.to_client), (1, STATUS_FAILURE));
 }
 
 #[test]
