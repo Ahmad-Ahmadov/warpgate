@@ -189,7 +189,8 @@ impl DetailApi {
                 Ok(DeleteTargetGroupResponse::Deleted)
             }
             Err(ResourceError::NotFound) => Ok(DeleteTargetGroupResponse::NotFound),
-            Err(err @ ResourceError::OwnedBy(_)) => {
+            // Owned by a provider, or covered by command control policies.
+            Err(err @ (ResourceError::OwnedBy(_) | ResourceError::Invalid(_))) => {
                 Ok(DeleteTargetGroupResponse::Conflict(Json(err.to_string())))
             }
             Err(err) => Err(err.into()),

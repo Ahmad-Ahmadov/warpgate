@@ -6,6 +6,7 @@ mod admin_roles;
 mod certificate_credentials;
 pub mod cluster_notifications;
 pub mod cluster_proxy;
+mod control_policies;
 mod gitops;
 mod secret_backends;
 // The per-permission `require` gate, `PermissionGranted`, and the cluster variant are consumed
@@ -45,8 +46,6 @@ mod ticket_requests_list;
 mod tickets_detail;
 mod tickets_list;
 pub mod users;
-
-pub use warpgate_common::api::AnySecurityScheme;
 
 pub fn get() -> impl OpenApi {
     // The arrangement of brackets here is simply due to
@@ -105,6 +104,7 @@ pub fn get() -> impl OpenApi {
                 access_control::AccessGroupsApi,
                 access_control::MigrationReviewApi,
                 access_policies::AccessPoliciesApi,
+                control_policies::ControlPoliciesApi,
             ),
         ),
     )

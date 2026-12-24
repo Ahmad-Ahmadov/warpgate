@@ -23,6 +23,7 @@
         if (!username.trim()) {
             return
         }
+        error = null
         try {
             const user = await api.createUser({
                 createUserRequest: { username },

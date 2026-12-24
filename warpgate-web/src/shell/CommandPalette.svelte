@@ -12,8 +12,6 @@
 </script>
 
 <script lang="ts">
-    import Badge from 'ui/Badge.svelte'
-    import ConfirmDialog from 'ui/ConfirmDialog.svelte'
     /**
      * Command palette (Cmd/Ctrl+K).
      *
@@ -59,11 +57,7 @@
 
     let query = $state('')
     let activeIndex = $state(0)
-    let input: HTMLInputElement | undefined = $state()
     let listEl: HTMLElement | undefined = $state()
-
-    let pendingDangerous: PaletteAction | null = $state(null)
-    let confirmOpen = $state(false)
 
     const id = 'wg-palette'
 
@@ -166,15 +160,6 @@
     }
 
     function choose(row: Row) {
-        if (row.kind === 'action' && row.action.dangerous) {
-            pendingDangerous = row.action
-            confirmOpen = true
-            return
-        }
-        commit(row)
-    }
-
-    function commit(row: Row) {
         const href = row.kind === 'action' ? row.action.href : row.entity.href
         const run = row.kind === 'action' ? row.action.run : undefined
         close()
@@ -185,24 +170,6 @@
                 onnavigate(href)
             } else {
                 location.hash = href.replace(/^#/, '')
-            }
-        }
-    }
-
-    function confirmDangerous() {
-        const action = pendingDangerous
-        pendingDangerous = null
-        if (!action) {
-            return
-        }
-        close()
-        if (action.run) {
-            action.run()
-        } else if (action.href) {
-            if (onnavigate) {
-                onnavigate(action.href)
-            } else {
-                location.hash = action.href.replace(/^#/, '')
             }
         }
     }
@@ -279,7 +246,6 @@
                 />
             </svg>
             <input
-                bind:this={input}
                 bind:value={query}
                 data-autofocus
                 type="text"
@@ -352,9 +318,6 @@
                                         {row.entity.detail}
                                     </span>
                                 {/if}
-                                {#if row.kind === 'action' && row.action.dangerous}
-                                    <Badge tone="danger">Confirms</Badge>
-                                {/if}
                             </li>
                         {/each}
                     {/each}
@@ -368,24 +331,6 @@
             <span><kbd>esc</kbd> close</span>
         </div>
     </div>
-{/if}
-
-{#if pendingDangerous}
-    <ConfirmDialog
-        bind:open={confirmOpen}
-        title={pendingDangerous.label}
-        confirmLabel={pendingDangerous.label}
-        confirmText={pendingDangerous.label}
-        confirmTextLabel="action name"
-        onconfirm={confirmDangerous}
-        oncancel={() => (pendingDangerous = null)}
-    >
-        <p>
-            This action changes who can administer Warpgate. It was reached from
-            the command palette, so it asks you to type its name before
-            continuing.
-        </p>
-    </ConfirmDialog>
 {/if}
 
 <style>

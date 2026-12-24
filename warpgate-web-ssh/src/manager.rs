@@ -143,8 +143,8 @@ async fn run_session(
         |admitted| async {
             session.bind_target_session(admitted.id());
             let last_error = match resolve_approved_ssh_chain(&services, admitted).await {
-                Ok(chain) => {
-                    session.connect(chain.into_iter().map(|x| x.ssh_options).collect());
+                Ok(connection) => {
+                    session.connect(connection);
                     relay_events(&session, &mut event_rx, &services).await
                 }
                 Err(error) => Err(error.into()),
@@ -192,6 +192,23 @@ async fn relay_events(
                 session.end_channel(channel_id).await;
                 session
                     .push(ServerMessage::ChannelClosed { channel_id })
+                    .await;
+            }
+            // The channel, if it ends with this, is reported as closed next.
+            RCEvent::Refused {
+                channel,
+                reason,
+                ends,
+            } => {
+                session
+                    .push(if ends {
+                        ServerMessage::ChannelRefused {
+                            channel_id: channel,
+                            message: reason,
+                        }
+                    } else {
+                        ServerMessage::Error { message: reason }
+                    })
                     .await;
             }
             RCEvent::Error(e) => {

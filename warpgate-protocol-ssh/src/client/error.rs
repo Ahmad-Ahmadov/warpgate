@@ -12,6 +12,9 @@ pub enum SshClientError {
     Connection(#[from] ConnectionError),
     #[error(transparent)]
     Warpgate(#[from] WarpgateError),
+    /// A command control policy does not allow it; the text is for the user.
+    #[error("{0}")]
+    RefusedByPolicy(String),
 }
 
 impl UserFacingReason for SshClientError {
@@ -21,6 +24,7 @@ impl UserFacingReason for SshClientError {
             Self::Russh(_) => "SSH protocol error".into(),
             Self::Connection(e) => e.user_facing_reason(),
             Self::Warpgate(e) => e.user_facing_reason(),
+            Self::RefusedByPolicy(reason) => reason.clone(),
         }
     }
 }

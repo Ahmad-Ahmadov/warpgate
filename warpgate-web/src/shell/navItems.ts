@@ -79,7 +79,7 @@ export const NAV_SECTIONS: NavSection[] = [
                 label: 'Login protection',
                 href: '#/status/login-protection',
                 match: '/status/login-protection',
-                icon: ICONS.shield,
+                icon: ICONS.lock,
                 requires: 'configEdit',
             },
             {
@@ -145,7 +145,7 @@ export const NAV_SECTIONS: NavSection[] = [
                 label: 'Admin roles',
                 href: '#/config/admin-roles',
                 match: '/config/admin-roles',
-                icon: ICONS.shield,
+                icon: ICONS.badge,
                 requires: 'adminRolesManage',
             },
             {
@@ -172,10 +172,10 @@ export const NAV_SECTIONS: NavSection[] = [
             },
             {
                 id: 'policies',
-                label: 'Policies',
+                label: 'Sign-in policy',
                 href: '#/config/policies',
                 match: '/config/policies',
-                icon: ICONS.shield,
+                icon: ICONS.checklist,
                 requires: 'configEdit',
             },
             {

@@ -11,6 +11,7 @@
     import { link } from 'svelte-spa-router'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import 'ui/layout.css'
     import GitopsDryRunModal from './GitopsDryRunModal.svelte'
     import GitopsSyncEntry from './GitopsSyncEntry.svelte'
@@ -38,14 +39,13 @@
             const outcome = await api.syncGitops({
                 syncGitopsRequest: { forcePrune, yaml },
             })
-            if (
-                !forcePrune &&
-                outcome.needsForce &&
-                confirm(
-                    `This sync would delete more than half (${outcome.stats?.guarded}) of all managed objects. Sync anyway?`,
-                )
-            ) {
-                await sync(true, yaml)
+            if (!forcePrune && outcome.needsForce) {
+                askToConfirm({
+                    title: 'Delete more than half of the managed objects?',
+                    body: `This sync would delete ${outcome.stats?.guarded} of them.`,
+                    confirmLabel: 'Sync anyway',
+                    run: () => sync(true, yaml),
+                })
             }
         } catch (err) {
             error = await stringifyError(err)

@@ -26,16 +26,18 @@ export const ICONS = {
     /** Two chasing arrows: configuration synced from a repository. */
     sync: 'M13 6a5.2 5.2 0 00-9.5-.7M3.2 2.5v3h3M3 10a5.2 5.2 0 009.5.7M12.8 13.5v-3h-3',
 
+    /** A closed padlock: sign-in protection. */
+    lock: 'M3.5 7h9v7h-9zM5.5 7V5a2.5 2.5 0 015 0v2M8 9.8v1.4',
+    /** An identity card: what an administrator may do. */
+    badge: 'M2 3.5h12v9H2zM5.5 8.2a1.4 1.4 0 100-2.8 1.4 1.4 0 000 2.8zM3.8 10.8c.3-1 .9-1.4 1.7-1.4s1.4.4 1.7 1.4M9.5 6.5H12M9.5 9H12',
+    /** A ticked list: rules that apply. */
+    checklist: 'M2 4l1 1 2-2M2 11l1 1 2-2M7.5 4H14M7.5 11H14',
+
     // ---- access ----
     /** A shield with a check: who may connect (Access Control). */
     access: 'M8 2l5 2v4c0 3-2 5.5-5 6-3-.5-5-3-5-6V4l5-2zM5.8 8.2l1.6 1.6 3-3',
     /** Two people: a group of users. */
     users: 'M6 7.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5zM1.5 13.5c0-2.5 2-3.8 4.5-3.8s4.5 1.3 4.5 3.8M11 7.5a2 2 0 100-4M12.5 9.9c1.3.4 2 1.6 2 3.6',
-    /** A person with a padlock: a remote account on a target. */
-    account:
-        'M6 7a2.5 2.5 0 100-5 2.5 2.5 0 000 5zM1.5 13c0-2.4 2-3.7 4.5-3.7 1 0 1.8.2 2.5.5M10 10.5h4.5v3.5H10zM11 10.5V9.6a1.25 1.25 0 012.5 0v.9',
-    /** A pulse: a live session. */
-    activity: 'M1.5 8h3l1.5-4 3 8 1.5-4h4',
 
     // ---- actions ----
     plus: 'M8 3v10M3 8h10',
@@ -46,12 +48,11 @@ export const ICONS = {
     /** A strip of film: watch a recording. */
     recording:
         'M2 4h12v8H2zM5 4v8M11 4v8M2 6.5h3M11 6.5h3M2 9.5h3M11 9.5h3',
-    /** An arrow out of a box: opens elsewhere. */
-    external: 'M9 3h4v4M13 3 7.5 8.5M11 9.5V13H3V5h3.5',
     search: 'M7 12A5 5 0 107 2a5 5 0 000 10zM10.5 10.5 14 14',
     check: 'M3 8.5l3.5 3.5L13 5',
     close: 'M4 4l8 8M12 4l-8 8',
     /** An open tray: nothing here yet. */
+    chevron: 'M6 4l4 4-4 4',
     inbox: 'M2 9l2-6h8l2 6v4H2zM2 9h3.5l1 1.5h3l1-1.5H14',
 } as const
 

@@ -61,6 +61,7 @@
     import { serverInfo } from 'gateway/lib/store'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import ConfirmDialog from 'ui/ConfirmDialog.svelte'
     import Tooltip from 'ui/Tooltip.svelte'
 
@@ -106,6 +107,7 @@
         // Await the call before removing the row. The original removed it
         // first and never put it back on failure, so a rejected delete looked
         // like a successful one until the page was reloaded.
+        error = undefined
         try {
             await api.deleteMyPublicKey(credential)
             creds.publicKeys = creds.publicKeys.filter(
@@ -130,6 +132,7 @@
         if (!creds) {
             return
         }
+        error = undefined
         try {
             await api.deleteMyOtp(credential)
             creds.otp = creds.otp.filter(c => c.id !== credential.id)
@@ -153,6 +156,7 @@
         if (!creds || !credential) {
             return
         }
+        error = undefined
         try {
             await api.revokeMyCertificate(credential)
             // The locally stored private key is useless once the certificate
@@ -269,7 +273,13 @@
                             <Button
                                 variant="ghost"
                                 size="compact"
-                                click={() => deleteOtp(credential)}
+                                onclick={() =>
+                                    askToConfirm({
+                                        title: 'Remove this one-time password?',
+                                        body: 'Codes from that authenticator entry stop being accepted.',
+                                        confirmLabel: 'Remove',
+                                        run: () => deleteOtp(credential),
+                                    })}
                             >
                                 Delete
                             </Button>
@@ -336,7 +346,13 @@
                             <Button
                                 variant="ghost"
                                 size="compact"
-                                click={() => deletePublicKey(credential)}
+                                onclick={() =>
+                                    askToConfirm({
+                                        title: `Remove the key ${credential.label}?`,
+                                        body: 'Connections that sign in with it stop working.',
+                                        confirmLabel: 'Remove key',
+                                        run: () => deletePublicKey(credential),
+                                    })}
                             >
                                 Delete
                             </Button>

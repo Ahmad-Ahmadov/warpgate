@@ -177,9 +177,11 @@
     const issued = $derived(!!generatedCertificatePem)
 </script>
 
+<!-- The private key exists nowhere else: no stray Escape or click loses it. -->
 <Modal
     bind:open={isOpen}
     title={issued ? 'Certificate issued' : 'Issue a certificate'}
+    dismissable={!issued}
     size="md"
     onclose={closeModal}
 >

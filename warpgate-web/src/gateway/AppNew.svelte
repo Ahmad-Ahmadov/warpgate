@@ -53,6 +53,7 @@
         router,
     } from 'svelte-spa-router'
     import { wrap } from 'svelte-spa-router/wrap'
+    import Icon from 'ui/Icon.svelte'
     import Spinner from 'ui/Spinner.svelte'
     import { type AuthStateResponseInternal, api } from './lib/api'
 
@@ -153,6 +154,9 @@
                 doNotShowAuthRequests: true,
             },
         }),
+        '*': wrap({
+            asyncComponent: () => import('common/NotFound.svelte'),
+        }),
     }
 
     const initPromise = init()
@@ -185,6 +189,8 @@
 
     const path = $derived(router.location)
     const onTargets = $derived(path === '/' || path === '')
+    // Sign in has the window to itself, and brings its own brand.
+    const onLogin = $derived(path === '/login')
     const onTicketRequests = $derived(path.startsWith('/ticket-requests'))
     // The portal's own destinations are for a signed-in user past MFA setup;
     // before that, every route but the one they are on bounces back.
@@ -204,7 +210,7 @@
                 <Spinner delay={1000} label="Opening your session" />
             </div>
         {:else}
-            <header class="topbar">
+            <header class="topbar wg-ink" class:topbar-hidden={onLogin}>
                 <div class="topbar-inner">
                     <a
                         class="logo"
@@ -248,27 +254,7 @@
                                 href="/@warpgate/admin"
                                 aria-label="Admin"
                             >
-                                <svg
-                                    viewBox="0 0 16 16"
-                                    width="13"
-                                    height="13"
-                                    aria-hidden="true"
-                                >
-                                    <circle
-                                        cx="8"
-                                        cy="8"
-                                        r="2.25"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="1.5"
-                                    />
-                                    <path
-                                        d="M8 1.5v1.6M8 12.9v1.6M14.5 8h-1.6M3.1 8H1.5M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1M12.6 12.6l-1.1-1.1M4.5 4.5L3.4 3.4"
-                                        stroke="currentColor"
-                                        stroke-width="1.4"
-                                        stroke-linecap="round"
-                                    />
-                                </svg>
+                                <Icon name="shield" size={14} />
                                 <span class="admin-link-text">Admin</span>
                             </a>
                         {/if}
@@ -278,8 +264,14 @@
                 </div>
             </header>
 
-            <div class="portal" class:portal-wide={onTargets}>
-                {#if !doNotShowAuthRequests && !$serverInfo?.needsMfaSetup}
+            <div
+                class="portal"
+                class:portal-wide={onTargets}
+                class:portal-bare={onLogin}
+            >
+                {#if !onLogin &&
+                    !doNotShowAuthRequests &&
+                    !$serverInfo?.needsMfaSetup}
                     <div class="requests">
                         <RequestsButton />
                     </div>
@@ -336,8 +328,7 @@
         position: sticky;
         top: 0;
         z-index: 20;
-        background: var(--wg-surface-container-low);
-        border-bottom: var(--wg-border-width) solid var(--wg-border);
+        background: var(--wg-surface);
     }
 
     .topbar-inner {
@@ -360,6 +351,10 @@
 
     .portal-wide {
         max-width: var(--portal-wide);
+    }
+
+    .topbar-hidden {
+        display: none;
     }
 
     .logo {
@@ -404,11 +399,11 @@
         color: var(--wg-text);
     }
 
-    /* Where you are: full ink and a primary rule under the label, not colour
-     * alone. */
-    .nav-link-active {
-        color: var(--wg-text);
-        box-shadow: inset 0 -2px 0 var(--wg-primary);
+    /* Where you are: the same solid fill the admin rail uses. */
+    .nav-link-active,
+    .nav-link-active:hover {
+        background: var(--wg-ink-current);
+        color: #fff;
     }
 
     .header-actions {
@@ -464,6 +459,12 @@
             width: var(--wg-control-height-compact);
             padding: 0;
         }
+    }
+
+    /* After the padding rules above, the narrow window's included. */
+    .portal.portal-bare {
+        max-width: none;
+        padding: 0;
     }
 
     .redirecting {

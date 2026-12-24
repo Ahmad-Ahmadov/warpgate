@@ -16,6 +16,8 @@
  *   - clicks during progress are dropped rather than queued
  */
 
+import { failureCount } from './failureSignal'
+
 export enum AsyncState {
     Normal = 'n',
     Progress = 'p',
@@ -70,6 +72,7 @@ export class AsyncAction {
             }
         }
 
+        const hadFocus = document.activeElement === element
         this.lastWidth = element.offsetWidth
         this.lastHeight = element.offsetHeight
         this.state = AsyncState.Progress
@@ -79,13 +82,29 @@ export class AsyncAction {
             }
         }, SPINNER_DELAY_MS)
 
+        const failuresBefore = failureCount()
         try {
             await action()
-            this.state = AsyncState.Done
+            if (failureCount() === failuresBefore) {
+                this.state = AsyncState.Done
+            } else {
+                this.state = AsyncState.Failed
+                revealError()
+            }
         } catch (e) {
             this.state = AsyncState.Failed
+            revealError()
             throw e
         } finally {
+            // Disabling the busy control dropped its focus onto the page, and
+            // a dialog only hears Escape from inside. Give it back.
+            if (hadFocus) {
+                requestAnimationFrame(() => {
+                    if (document.activeElement === document.body) {
+                        element.focus()
+                    }
+                })
+            }
             setTimeout(() => {
                 if (
                     this.state === AsyncState.Done ||
@@ -98,4 +117,16 @@ export class AsyncAction {
             }, RESULT_HOLD_MS)
         }
     }
+}
+
+/**
+ * A form's error sits at its top and the button that failed may be far below,
+ * so bring it into view. `nearest` does nothing when it is already visible.
+ */
+function revealError(): void {
+    requestAnimationFrame(() => {
+        document
+            .querySelector('.wg-callout-danger')
+            ?.scrollIntoView({ block: 'nearest' })
+    })
 }

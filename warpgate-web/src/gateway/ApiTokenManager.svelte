@@ -36,6 +36,7 @@
     import Badge from 'ui/Badge.svelte'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import EmptyState from 'ui/EmptyState.svelte'
     import Spinner from 'ui/Spinner.svelte'
     import CreateApiTokenModal from './CreateApiTokenModal.svelte'
@@ -155,7 +156,13 @@
                 <Button
                     variant="ghost"
                     size="compact"
-                    click={() => deleteToken(token)}
+                    onclick={() =>
+                        askToConfirm({
+                            title: `Delete the token ${token.label}?`,
+                            body: 'Anything still using it loses access immediately.',
+                            confirmLabel: 'Delete token',
+                            run: () => deleteToken(token),
+                        })}
                 >
                     Delete
                 </Button>

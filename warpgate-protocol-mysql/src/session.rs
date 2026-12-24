@@ -11,9 +11,14 @@ use url::Url;
 use warpgate_common::auth::{AuthSelector, redacted_selector};
 use warpgate_common::helpers::rng::get_crypto_rng;
 use warpgate_common::{
-    PostQuantumService, Protocol, Secret, TargetMySqlOptions, UserSessionId, WarpgateError,
+    PostQuantumService, Protocol, Secret, SqlDialect, TargetMySqlOptions, UserSessionId,
+    WarpgateError,
 };
 use warpgate_common_http::ext::construct_external_url;
+use warpgate_core::access_control::ConnectionAccess;
+use warpgate_core::control_policy::{
+    ControlSubject, DatabaseControls, database_controls_for_connection,
+};
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthOkPermit, DbAuthTransport, Services, WarpgateServerHandle,
     run_db_authorization,
@@ -29,6 +34,7 @@ use warpgate_database_protocols::mysql::protocol::text::Query;
 use warpgate_tls::{PostQuantumPreferringServerConfig, ServerTlsStream};
 
 use crate::client::{ConnectionOptions, MySqlClient};
+use crate::control;
 use crate::error::MySqlError;
 use crate::relay::{Relayed, ResponseRelay};
 use crate::stream::MySqlStream;
@@ -227,6 +233,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
         Ok(())
     }
 
+    /// Ends a connection that has been told it is signed in: the reason answers the first
+    /// command the client sends, which is where it looks for an error.
+    async fn refuse_first_command(&mut self, code: u16, message: &str) -> Result<(), MySqlError> {
+        self.stream.reset_sequence_id();
+        if self.stream.recv().await?.is_some() {
+            self.send_error(code, message).await?;
+        }
+        Ok(())
+    }
+
     async fn send_access_denied(&mut self) -> Result<(), MySqlError> {
         self.send_error(1, "Warpgate access denied").await
     }
@@ -280,9 +296,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
 
         // The database account is the one Access Control authorized for the user (the only
         // one, or the one named after the target: `user#target#account`), decided now.
-        let admitted =
+        let (admitted, access) =
             match warpgate_core::access_control::admit_account(&self.services.db, admitted).await {
-                Ok((admitted, _)) => admitted,
+                Ok(found) => found,
                 Err(error) => {
                     warn!(%error, "No account to sign in to the target with");
                     let message = match &error {
@@ -294,14 +310,44 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 }
             };
 
-        self.run_authorized_inner(handshake, admitted).await
+        let subject = ControlSubject {
+            user_id: admitted.user_info().id.0,
+            username: admitted.user_info().username.clone(),
+            target_id: admitted.target().id.0,
+            target_name: admitted.target().name.clone(),
+            account_id: match &access {
+                ConnectionAccess::Account(authorized) => Some(authorized.account.id),
+                _ => None,
+            },
+            account: Some(admitted.options().username.clone()),
+            posix_shell: false,
+        };
+        let controls =
+            match database_controls_for_connection(&self.services.db, subject, SqlDialect::MySql)
+                .await
+            {
+                Ok(controls) => controls,
+                Err(refusal) => return self.refuse_first_command(1045, &refusal.0).await,
+            };
+
+        self.run_authorized_inner(handshake, admitted, controls)
+            .await
     }
 
     async fn run_authorized_inner(
         mut self,
         handshake: HandshakeResponse,
         admitted: AdmittedTarget<TargetMySqlOptions>,
+        controls: DatabaseControls,
     ) -> Result<(), MySqlError> {
+        if controls.is_covered()
+            && let Some(ref database) = handshake.database
+            && let Err(refusal) = controls.admit_database(self.id.0, database)
+        {
+            return self
+                .refuse_first_command(control::REFUSED, &refusal.0)
+                .await;
+        }
         self.database = handshake.database.clone();
         self.username = Some(redacted_selector(&handshake.username).to_owned());
         if let Some(ref database) = handshake.database {
@@ -337,6 +383,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
         self.stream.set_max_packet_size(handshake.max_packet_size);
         client.stream.set_max_packet_size(handshake.max_packet_size);
 
+        control::pin_session(&mut client, &controls).await?;
+
         loop {
             self.stream.reset_sequence_id();
             client.stream.reset_sequence_id();
@@ -352,6 +400,13 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 let query = Query::decode(payload)?;
                 info!(query=%query.0, "SQL");
 
+                if controls.is_covered()
+                    && let Err(refusal) = controls.admit_sql(self.id.0, &query.0)
+                {
+                    self.send_error(control::REFUSED, &refusal.0).await?;
+                    continue;
+                }
+
                 client.stream.push(&query, ())?;
                 client.stream.flush().await?;
 
@@ -365,6 +420,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 let mut buf = payload.clone();
                 buf.advance(1);
                 let db = buf.get_str(buf.len())?;
+                if controls.is_covered()
+                    && let Err(refusal) = controls.admit_database(self.id.0, &db)
+                {
+                    self.send_error(control::REFUSED, &refusal.0).await?;
+                    continue;
+                }
                 self.database = Some(db.clone());
                 info!("Selected database: {db}");
                 client.stream.push(&&payload[..], ())?;
@@ -373,10 +434,25 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MySqlSession<S> {
                 self.relay_response(&mut client, relay).await?;
             // COM_FIELD_LIST, COM_PING, COM_RESET_CONNECTION
             } else if com == Some(&0x04) || com == Some(&0x0e) || com == Some(&0x1f) {
+                if com == Some(&0x04) && controls.is_covered() {
+                    let Some(query) = control::field_list_query(&payload) else {
+                        self.send_error(control::REFUSED, "The table name cannot be read")
+                            .await?;
+                        continue;
+                    };
+                    if let Err(refusal) = controls.admit_sql(self.id.0, &query) {
+                        self.send_error(control::REFUSED, &refusal.0).await?;
+                        continue;
+                    }
+                }
                 client.stream.push(&&payload[..], ())?;
                 client.stream.flush().await?;
                 let relay = ResponseRelay::single(self.capabilities, client.capabilities);
                 self.relay_response(&mut client, relay).await?;
+                // A reset puts the settings back to the server's own.
+                if com == Some(&0x1f) {
+                    control::pin_session(&mut client, &controls).await?;
+                }
             } else if let Some(com) = com {
                 warn!("Unknown packet type {com}");
                 self.send_error(1047, "Not implemented").await?;

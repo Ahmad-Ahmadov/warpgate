@@ -5,6 +5,10 @@
     import { get } from 'svelte/store'
     import { currentThemeFile } from 'theme'
     import logo from '../../public/assets/brand.svg?raw'
+    import mark from '../../public/assets/favicon.svg'
+
+    /** Only the mark, where the wordmark does not fit. */
+    let { compact = false }: { compact?: boolean } = $props()
 
     let element: HTMLElement | undefined = $state()
 
@@ -25,7 +29,8 @@
     }
 
     function colorizeByTheme() {
-        if (get(currentThemeFile) === 'light') {
+        // Ink surfaces take the pale letters in either theme.
+        if (get(currentThemeFile) === 'light' && !element?.closest('.wg-ink')) {
             colorize(49, 57, 72, -1, 1, 3)
         } else {
             colorize(203, 212, 235, -3, -2, -1)
@@ -43,7 +48,14 @@
 </script>
 
 {#if $serverInfo?.logoEtag}
-    <img class="custom-logo" src={logoUrl($serverInfo.logoEtag)} alt="Logo">
+    <img
+        class="custom-logo"
+        class:compact
+        src={logoUrl($serverInfo.logoEtag)}
+        alt="Logo"
+    >
+{:else if compact}
+    <img class="mark" src={mark} alt="">
 {:else}
     <div bind:this={element} class="brand">
         {@html logo}
@@ -69,5 +81,31 @@
         max-width: 200px;
         object-fit: contain;
         object-position: left center;
+    }
+
+    // An uploaded logo may be drawn for a pale background.
+    :global(.wg-ink) .custom-logo {
+        padding: 3px 6px;
+        border-radius: 4px;
+        background: rgb(255 255 255 / 0.94);
+    }
+
+    .custom-logo.compact {
+        max-width: 24px;
+    }
+
+    .mark {
+        display: block;
+        width: 24px;
+        height: 24px;
+    }
+
+    // The mark is drawn dark, so on ink it sits on a pale plate.
+    :global(.wg-ink) .mark {
+        width: 28px;
+        height: 28px;
+        padding: 3px;
+        border-radius: 6px;
+        background: rgb(255 255 255 / 0.94);
     }
 </style>

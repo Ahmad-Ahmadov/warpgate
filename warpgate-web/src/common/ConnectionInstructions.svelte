@@ -201,7 +201,32 @@
     ) {
         return `${protocolHost(opts, protocol)}:${protocolPortString(opts, protocol)}`
     }
+
+    // The server only reports the port of a protocol it has turned on. Without
+    // one, the commands below would carry a placeholder that looks like a port.
+    const NATIVE_PROTOCOLS = {
+        [TargetKind.Ssh]: ['ssh', 'SSH'],
+        [TargetKind.MySql]: ['mysql', 'MySQL'],
+        [TargetKind.Postgres]: ['postgres', 'PostgreSQL'],
+        [TargetKind.Kubernetes]: ['kubernetes', 'Kubernetes'],
+        [TargetKind.Vnc]: ['vnc', 'VNC'],
+        [TargetKind.Rdp]: ['rdp', 'RDP'],
+    } as const
+    let disabledProtocol = $derived.by(() => {
+        const entry =
+            NATIVE_PROTOCOLS[targetKind as keyof typeof NATIVE_PROTOCOLS]
+        return entry && $serverInfo && $serverInfo.ports[entry[0]] == null
+            ? entry[1]
+            : undefined
+    })
 </script>
+
+{#if disabledProtocol}
+    <Callout tone="warning" title="{disabledProtocol} is turned off on this server">
+        Native clients cannot connect until an administrator enables it in the
+        Warpgate configuration file.
+    </Callout>
+{/if}
 
 {#if targetKind === TargetKind.Ssh}
     <CopyableTextArea
@@ -508,7 +533,7 @@
     />
 {/if}
 
-{#if targetKind === TargetKind.Rdp}
+{#if targetKind === TargetKind.Rdp && !disabledProtocol}
     <CopyableTextArea label="RDP endpoint" value={protocolEndpoint('rdp')} />
     <CopyableTextArea label="RDP username" value={commonSelectorUsername} />
     {#if !ticketSecret}
@@ -520,7 +545,7 @@
     {/if}
 {/if}
 
-{#if targetKind === TargetKind.Vnc}
+{#if targetKind === TargetKind.Vnc && !disabledProtocol}
     <CopyableTextArea label="VNC endpoint" value={protocolEndpoint('vnc')} />
     <CopyableTextArea label="VNC username" value={commonSelectorUsername} />
 {/if}

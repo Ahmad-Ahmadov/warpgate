@@ -27,6 +27,7 @@
         if (!role.name.trim()) {
             return
         }
+        error = null
         try {
             const r = await api.createAdminRole({ adminRoleDataRequest: role })
             replace(`/config/admin-roles/${r.id}`)

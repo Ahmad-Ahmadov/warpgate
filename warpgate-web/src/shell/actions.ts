@@ -31,12 +31,6 @@ export interface PaletteAction {
      * available to anyone who can open the admin UI.
      */
     requires?: AdminPermissionKey
-    /**
-     * Mirrors ADMIN_PERMISSIONS' own `dangerous` flag and is set on actions
-     * that destroy or grant. Dangerous actions are visually marked and, when
-     * invoked from the palette, routed through a typed-name confirmation.
-     */
-    dangerous?: boolean
 }
 
 /**
@@ -128,7 +122,6 @@ export const NAVIGATION_ACTIONS: PaletteAction[] = [
         group: 'Go to',
         href: '#/config/admin-roles',
         requires: 'adminRolesManage',
-        dangerous: true,
     },
     {
         id: 'nav.tickets',
@@ -148,9 +141,9 @@ export const NAVIGATION_ACTIONS: PaletteAction[] = [
     },
     {
         id: 'nav.policies',
-        label: 'Policies',
+        label: 'Sign-in policy',
         group: 'Go to',
-        keywords: 'auth authentication',
+        keywords: 'auth authentication policies',
         href: '#/config/policies',
         requires: 'configEdit',
     },
@@ -208,8 +201,9 @@ export const CREATE_ACTIONS: PaletteAction[] = [
     },
     {
         id: 'new.access-role',
-        label: 'Add an access role',
+        label: 'Add an access group',
         group: 'Create',
+        keywords: 'new role',
         href: '#/config/access-roles/create',
         requires: 'accessRolesCreate',
     },
@@ -219,7 +213,6 @@ export const CREATE_ACTIONS: PaletteAction[] = [
         group: 'Create',
         href: '#/config/admin-roles/create',
         requires: 'adminRolesManage',
-        dangerous: true,
     },
     {
         id: 'new.ticket',

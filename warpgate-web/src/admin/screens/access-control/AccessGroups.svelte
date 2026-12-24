@@ -20,6 +20,7 @@
     } from 'admin/lib/api'
     import { stringifyError } from 'common/errors'
     import ProtocolLabel from 'common/ProtocolLabel.svelte'
+    import { TARGET_KIND_LABELS, protocolName } from 'common/targetKinds'
     import Badge from 'ui/Badge.svelte'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
@@ -134,7 +135,7 @@
         { value: '', label: 'Select a target…' },
         ...[...targets]
             .sort((a, b) => a.name.localeCompare(b.name))
-            .map(t => ({ value: t.id, label: `${t.name} (${t.options.kind})` })),
+            .map(t => ({ value: t.id, label: `${t.name} (${TARGET_KIND_LABELS[t.options.kind]})` })),
     ])
     const accountOptions = $derived([
         { value: '', label: 'Select an account…' },
@@ -358,7 +359,7 @@
                                         </td>
                                         <td class="wg-mono">
                                             <ProtocolLabel protocol={grant.protocol}>
-                                                {grant.protocol.toUpperCase()}
+                                                {protocolName(grant.protocol)}
                                             </ProtocolLabel>
                                         </td>
                                         <td class="wg-mono">{grant.account ?? '—'}</td>
@@ -366,7 +367,7 @@
                                         <td class="actions">
                                             <Button
                                                 icon="trash"
-                                                variant="destructive"
+                                                variant="quiet-destructive"
                                                 size="compact"
                                                 disabled={!$adminPermissions.accessRolesAssign}
                                                 onclick={() => previewRemove(grant)}
@@ -620,9 +621,11 @@
     }
 
     .table-wrap {
+        position: relative;
         overflow-x: auto;
         border: var(--wg-border-width) solid var(--wg-border);
         border-radius: var(--wg-radius-panel);
+        background: var(--wg-sheet-bg);
     }
 
     table {

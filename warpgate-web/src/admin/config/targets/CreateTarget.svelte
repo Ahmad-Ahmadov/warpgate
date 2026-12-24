@@ -36,6 +36,7 @@
     let selectedGroupId = $state('')
 
     async function create() {
+        error = null
         try {
             const options: TargetOptions | undefined = {
                 Ssh: {
@@ -146,6 +147,7 @@
     }
 
     onMount(async () => {
+        error = null
         try {
             groups = await api.listTargetGroups()
         } catch (err) {

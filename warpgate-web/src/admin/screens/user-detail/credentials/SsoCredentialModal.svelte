@@ -22,6 +22,7 @@
     import 'ui/layout.css'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { stringifyError } from 'common/errors'
     import Input from 'ui/Input.svelte'
     import Modal from 'ui/Modal.svelte'
     import Select from 'ui/Select.svelte'
@@ -33,7 +34,7 @@
             provider: string | null,
             email: string | null,
             subject: string | null,
-        ) => void
+        ) => Promise<void> | void
     }
 
     let { isOpen = $bindable(true), instance, save }: Props = $props()
@@ -63,12 +64,23 @@
         matchesBySubject ? !!subject.trim() : !!email.trim(),
     )
 
-    function commit() {
+    let saveError: string | undefined = $state()
+
+    async function commit() {
         if (!complete) {
             return
         }
-        isOpen = false
-        save(provider || null, email.trim() || null, subject.trim() || null)
+        saveError = undefined
+        try {
+            await save(
+                provider || null,
+                email.trim() || null,
+                subject.trim() || null,
+            )
+            isOpen = false
+        } catch (e) {
+            saveError = await stringifyError(e)
+        }
     }
 </script>
 
@@ -121,11 +133,15 @@
                 {/if}
             {/snippet}
         </Loadable>
+
+        {#if saveError}
+            <Callout tone="danger" title="The credential was not saved">{saveError}</Callout>
+        {/if}
     </div>
 
     {#snippet footer()}
         <Button onclick={() => (isOpen = false)}>Cancel</Button>
-        <Button variant="primary" disabled={!complete} onclick={commit}>
+        <Button variant="primary" disabled={!complete} click={commit}>
             Save
         </Button>
     {/snippet}

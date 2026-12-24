@@ -1,6 +1,6 @@
 <script lang="ts">
     /**
-     * Add an access role — restyled in place.
+     * Add an access group (a role in the API).
      *
      * Behaviour preserved: createRole with isDefault false, then replace() to
      * the new role's detail page so Back does not return to an empty form.
@@ -20,6 +20,7 @@
         if (!name.trim()) {
             return
         }
+        error = null
         try {
             const role = await api.createRole({
                 roleDataRequest: { name, isDefault: false },
@@ -33,12 +34,12 @@
 
 <div class="wg-page-narrow">
     <div class="wg-page-head">
-        <h1>Add a role</h1>
+        <h1>Add an access group</h1>
     </div>
 
     {#if error}
         <div class="notice">
-            <Callout tone="danger" title="Could not create the role">
+            <Callout tone="danger" title="Could not create the access group">
                 {error}
             </Callout>
         </div>
@@ -59,7 +60,7 @@
                 disabled={!name.trim()}
                 click={create}
             >
-                Create role
+                Create access group
             </Button>
         </div>
     </form>

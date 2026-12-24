@@ -322,6 +322,7 @@
         <button
             type="button"
             class="pause-overlay"
+            aria-label="Play"
             on:click={() => player.togglePlaying()}
         >
             <Fa icon={faPlay} size="2x" fw />

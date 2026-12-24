@@ -16,6 +16,7 @@ macro_rules! with_every_entity {
             ApiToken,
             CertificateCredential,
             CertificateRevocation,
+            ControlPolicy,
             FailedLoginAttempt,
             HttpSession,
             IpBlock,

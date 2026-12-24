@@ -199,7 +199,8 @@ impl DetailApi {
                 Ok(DeleteRoleResponse::Deleted)
             }
             Err(ResourceError::NotFound) => Ok(DeleteRoleResponse::NotFound),
-            Err(err @ ResourceError::OwnedBy(_)) => {
+            // Owned by a provider, or covered by command control policies.
+            Err(err @ (ResourceError::OwnedBy(_) | ResourceError::Invalid(_))) => {
                 Ok(DeleteRoleResponse::Conflict(Json(err.to_string())))
             }
             Err(err) => Err(err.into()),

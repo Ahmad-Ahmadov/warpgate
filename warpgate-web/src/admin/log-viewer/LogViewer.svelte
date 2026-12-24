@@ -1,8 +1,4 @@
 <script lang="ts">
-    import {
-        faDownload,
-        faRotateRight,
-    } from '@fortawesome/free-solid-svg-icons'
     import { createVirtualizer } from '@tanstack/svelte-virtual'
     import { api, type GetLogsRequest, type LogEntry } from 'admin/lib/api'
     import { stringifyError } from 'common/errors'
@@ -49,6 +45,9 @@
     let loadOlderButton: HTMLButtonElement | undefined = $state()
     let reloadInterval: ReturnType<typeof setInterval>
     let searchQuery = $state('')
+    // Bumped by every new search, so that the answer to an older one, arriving
+    // late, is dropped instead of replacing what is on screen.
+    let searchGeneration = 0
     let scrollEl: HTMLDivElement | undefined = $state()
 
     let virtualizerStore = createVirtualizer<HTMLDivElement, HTMLDivElement>({
@@ -115,11 +114,15 @@
 
     async function loadNewer() {
         loading = true
+        const generation = searchGeneration
         try {
             const newItems = await getLogs({
                 after: items?.at(0)?.timestamp,
                 limit: PAGE_SIZE,
             })
+            if (generation !== searchGeneration) {
+                return
+            }
             addItems(newItems)
             visibleItems = items
         } finally {
@@ -132,11 +135,15 @@
             return
         }
         loading = true
+        const generation = searchMode ? ++searchGeneration : searchGeneration
         try {
             const newItems = await getLogs({
                 before: searchMode ? undefined : items?.at(-1)?.timestamp,
                 limit: PAGE_SIZE,
             })
+            if (generation !== searchGeneration) {
+                return
+            }
             if (searchMode) {
                 endReached = false
                 items = []
@@ -167,8 +174,13 @@
         }
     }
 
-    function search() {
-        loadOlder(true)
+    async function search() {
+        error = null
+        try {
+            await loadOlder(true)
+        } catch (e) {
+            error = await stringifyError(e)
+        }
     }
 
     function stringifyDate(date: Date) {
@@ -542,7 +554,7 @@
             size="compact"
             placeholder="Search…"
             bind:value={searchQuery}
-            onkeyup={() => search()}
+            oninput={() => search()}
         />
     </div>
 
@@ -1154,7 +1166,13 @@
                 {/if}
             {:else}
                 <div class="end-of-log text-muted small py-2">
-                    End of the log
+                    {#if visibleItems?.length}
+                        End of the log
+                    {:else if searchQuery}
+                        Nothing in the log matches “{searchQuery}”
+                    {:else}
+                        Nothing logged yet
+                    {/if}
                 </div>
             {/if}
         </div>
@@ -1180,6 +1198,9 @@
         max-width: 100%;
         overflow-x: auto;
         position: relative;
+        border: var(--wg-border-width) solid var(--wg-border);
+        border-radius: var(--wg-radius-panel);
+        background: var(--wg-sheet-bg);
     }
 
     .log-scroll {
@@ -1198,6 +1219,7 @@
         grid-template-columns: min-content min-content min-content minmax(0, 1fr);
         column-gap: 1rem;
         min-width: 100%;
+        padding: 0 var(--wg-space-md);
 
         &.session-context {
             grid-template-columns: min-content minmax(0, 1fr);
@@ -1215,7 +1237,7 @@
         position: sticky;
         top: 0;
         z-index: 1;
-        background: var(--wg-surface);
+        background: var(--wg-table-head);
         font-family: var(--wg-font-mono);
         font-size: 0.75rem;
         font-weight: 600;

@@ -2629,6 +2629,41 @@
         "operationId": "get_user_ldap_link"
       }
     },
+    "/users/{id}/sign-out": {
+      "post": {
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "description": "Ends every session of the user, their web sign-ins included. Terminating\na session ends access to targets only and leaves them signed in.",
+        "operationId": "sign_out_user"
+      }
+    },
     "/users/{id}/ldap-link/unlink": {
       "post": {
         "parameters": [
@@ -6793,6 +6828,365 @@
         "operationId": "list_access_approvals"
       }
     },
+    "/control-policies": {
+      "get": {
+        "summary": "Every command control policy.",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ControlPolicy"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "list_control_policies"
+      },
+      "post": {
+        "summary": "Create a policy. It applies to connections made from now on; sessions already open\nkeep what they had.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlPolicyDataRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "create_control_policy"
+      }
+    },
+    "/control-policies/{id}": {
+      "put": {
+        "summary": "Change a policy.",
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlPolicyDataRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "update_control_policy"
+      },
+      "delete": {
+        "summary": "Delete a policy.",
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "delete_control_policy"
+      }
+    },
+    "/control-policies/{id}/end-sessions": {
+      "post": {
+        "summary": "End the open SSH sessions a policy covers, so that they come back under the\npolicies as they are now: a change does not reach a session that is already open.\nWith `dry_run`, only say whose they are.",
+        "parameters": [
+          {
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          },
+          {
+            "name": "dry_run",
+            "schema": {
+              "type": "boolean"
+            },
+            "in": "query",
+            "required": false,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlPolicySessions"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "end_control_policy_sessions"
+      }
+    },
+    "/control-policies/evaluate": {
+      "post": {
+        "summary": "Ask what one request on one connection would get. Nothing is connected to, run or\nrecorded.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/ControlEvaluationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlEvaluation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "evaluate_control_policies"
+      }
+    },
+    "/control-policies/evaluate-sql": {
+      "post": {
+        "summary": "Ask what one query on one database connection would get. Nothing is connected to, run\nor recorded.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/SqlEvaluationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlEvaluation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "evaluate_sql_control_policies"
+      }
+    },
     "/gitops/sync": {
       "post": {
         "summary": "Syncs the GitOps source now and waits for the outcome",
@@ -7811,6 +8205,300 @@
           },
           "post_quantum": {
             "type": "boolean"
+          }
+        }
+      },
+      "ControlEvaluation": {
+        "type": "object",
+        "title": "ControlEvaluation",
+        "required": [
+          "allowed",
+          "policies"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "description": "Whether command control lets the request through. It does not say whether the user\nmay connect at all: that is Access Control."
+          },
+          "message": {
+            "type": "string",
+            "description": "What the user would be told."
+          },
+          "policies": {
+            "type": "array",
+            "description": "Every enabled policy that covers the connection.",
+            "items": {
+              "$ref": "#/components/schemas/ControlEvaluationPolicy"
+            }
+          }
+        }
+      },
+      "ControlEvaluationPolicy": {
+        "type": "object",
+        "title": "ControlEvaluationPolicy",
+        "description": "One policy covering the connection, and what it says about the request.",
+        "required": [
+          "id",
+          "name",
+          "mode",
+          "allows",
+          "readable"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ControlPolicyMode"
+          },
+          "allows": {
+            "type": "boolean"
+          },
+          "readable": {
+            "type": "boolean",
+            "description": "`false`: the stored rules cannot be read, so the policy allows nothing."
+          }
+        }
+      },
+      "ControlEvaluationRequest": {
+        "type": "object",
+        "title": "ControlEvaluationRequest",
+        "required": [
+          "user_id",
+          "target_id",
+          "request"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Needed when the target has more than one account."
+          },
+          "request": {
+            "$ref": "#/components/schemas/SshRequestKind"
+          },
+          "value": {
+            "type": "string",
+            "description": "The command, the subsystem or variable name, or the destination."
+          }
+        }
+      },
+      "ControlPolicy": {
+        "type": "object",
+        "title": "ControlPolicy",
+        "description": "A command control policy, with the names of what it covers.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "kind",
+          "mode",
+          "enabled",
+          "summary",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ControlPolicyKind"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ControlPolicyMode"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "user_name": {
+            "type": "string"
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "An access group."
+          },
+          "role_name": {
+            "type": "string"
+          },
+          "target_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_name": {
+            "type": "string"
+          },
+          "target_account_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "account": {
+            "type": "string"
+          },
+          "target_group_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_group_name": {
+            "type": "string"
+          },
+          "ssh": {
+            "$ref": "#/components/schemas/SshControlRules"
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseControlRules"
+          },
+          "summary": {
+            "type": "string",
+            "description": "The rules in words, without command lines."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ControlPolicyDataRequest": {
+        "type": "object",
+        "title": "ControlPolicyDataRequest",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "default": ""
+          },
+          "kind": {
+            "default": "ssh",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ControlPolicyKind"
+              },
+              {
+                "default": "ssh"
+              }
+            ]
+          },
+          "mode": {
+            "default": "enforce",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ControlPolicyMode"
+              },
+              {
+                "default": "enforce"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cover one user."
+          },
+          "role_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cover the members of an access group."
+          },
+          "target_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cover one target of the policy's kind."
+          },
+          "target_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cover one account on the target (needs `target_id`)."
+          },
+          "target_group_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Cover the targets in a target group."
+          },
+          "ssh": {
+            "$ref": "#/components/schemas/SshControlRules"
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseControlRules"
+          }
+        }
+      },
+      "ControlPolicyKind": {
+        "type": "string",
+        "description": "What kind of target a control policy restricts.",
+        "enum": [
+          "ssh",
+          "database"
+        ]
+      },
+      "ControlPolicyMode": {
+        "type": "string",
+        "description": "What a control policy does about a request its rules do not allow.",
+        "enum": [
+          "enforce",
+          "monitor"
+        ]
+      },
+      "ControlPolicySessions": {
+        "type": "object",
+        "title": "ControlPolicySessions",
+        "description": "The open sessions a policy covers, and what was done about them.",
+        "required": [
+          "sessions",
+          "users",
+          "ended"
+        ],
+        "properties": {
+          "sessions": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Whose they are."
+          },
+          "ended": {
+            "type": "boolean",
+            "description": "`false` for a dry run."
           }
         }
       },
@@ -11010,6 +11698,73 @@
           }
         }
       },
+      "SshControlRules": {
+        "type": "object",
+        "title": "SshControlRules",
+        "description": "What an SSH connection may do. Everything left out is refused.",
+        "required": [
+          "exec",
+          "forwarding"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "The rule format: 1.",
+            "default": 1
+          },
+          "shell": {
+            "type": "boolean",
+            "description": "An interactive shell.",
+            "default": false
+          },
+          "console": {
+            "type": "boolean",
+            "description": "A restricted console for people without a shell: they type commands one at a time, and\neach is checked and run on its own, like a command sent without a shell.",
+            "default": false
+          },
+          "exec": {
+            "$ref": "#/components/schemas/SshExecControl"
+          },
+          "sftp": {
+            "type": "boolean",
+            "description": "File transfer over the SFTP subsystem. Other subsystems are always refused. Unless it\nis allowed without limits, a shell or command also needs the target to be marked as\nhaving a POSIX shell.",
+            "default": false
+          },
+          "sftp_read_only": {
+            "type": "boolean",
+            "description": "SFTP may only read: nothing is uploaded, changed, moved or removed.",
+            "default": false
+          },
+          "sftp_paths": {
+            "type": "array",
+            "description": "The only directories and files SFTP may touch, as absolute paths; anywhere if empty.\nLinks are followed on the target first, so a path is judged by where it leads: write\nthese as the target resolves them, without links.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "sftp_denied_paths": {
+            "type": "array",
+            "description": "Directories and files SFTP may not touch, also inside the allowed ones. Compared with\nthe case as written. Where one is reached through a link, what it leads to is denied\ntoo.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "forwarding": {
+            "$ref": "#/components/schemas/SshForwardingControl"
+          },
+          "env": {
+            "type": "array",
+            "description": "Environment variables the client may set: a name, or the start of one followed by `*`.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "SshCryptoLevel": {
         "type": "string",
         "enum": [
@@ -11017,6 +11772,122 @@
           "Modern",
           "PostQuantumOnly"
         ]
+      },
+      "SshExecControl": {
+        "type": "object",
+        "title": "SshExecControl",
+        "description": "Commands run on their own, without an interactive shell.",
+        "properties": {
+          "mode": {
+            "default": "none",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SshExecMode"
+              },
+              {
+                "default": "none"
+              }
+            ]
+          },
+          "commands": {
+            "type": "array",
+            "description": "The commands allowed when `mode` is `list`, each compared exactly.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied": {
+            "type": "array",
+            "description": "Commands refused even if the rest of the rules would allow them. On a target marked\nas having a POSIX shell the same words written differently are refused too, also in a\npipe or a sequence and under sudo. With `mode` `any` this is only a guardrail: a\ncommand written so that it cannot be read (with variables, globs or redirections), or\nrun by another program such as `sh -c`, is matched only byte for byte.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "patterns": {
+            "type": "array",
+            "description": "With `mode` `list`, commands allowed by their words: a program, then its arguments,\nwhere `*` is one value that is not an option, `prefix*` a value starting so and\nwithout `..`, and `**` at the end anything.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied_programs": {
+            "type": "array",
+            "description": "Programs that may not be run, by name, whatever path they are given by. A guardrail:\na program that runs others gets round it.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "pipes": {
+            "type": "boolean",
+            "description": "With `mode` `list`: allowed commands may be joined with `|`.",
+            "default": false
+          },
+          "sequences": {
+            "type": "boolean",
+            "description": "With `mode` `list`: allowed commands may be joined with `;`, `&&` and `||`.",
+            "default": false
+          },
+          "sudo": {
+            "type": "boolean",
+            "description": "Allowed commands may be run as `sudo -n <command>`.",
+            "default": false
+          },
+          "scp_download": {
+            "type": "boolean",
+            "description": "Copying from the target with the legacy scp protocol.",
+            "default": false
+          },
+          "scp_upload": {
+            "type": "boolean",
+            "description": "Copying to the target with the legacy scp protocol.",
+            "default": false
+          }
+        }
+      },
+      "SshExecMode": {
+        "type": "string",
+        "description": "Which commands may be run on their own (`ssh host command`).",
+        "enum": [
+          "any",
+          "none",
+          "list"
+        ]
+      },
+      "SshForwardingControl": {
+        "type": "object",
+        "title": "SshForwardingControl",
+        "description": "Tunnels through the SSH connection.",
+        "properties": {
+          "local": {
+            "type": "boolean",
+            "description": "To addresses reached from the target (`ssh -L`, `-D`, `-W`, `-J`).",
+            "default": false
+          },
+          "remote": {
+            "type": "boolean",
+            "description": "Listening on the target (`ssh -R`).",
+            "default": false
+          },
+          "socket": {
+            "type": "boolean",
+            "description": "To and from Unix sockets on the target.",
+            "default": false
+          },
+          "agent": {
+            "type": "boolean",
+            "description": "The SSH agent (`ssh -A`).",
+            "default": false
+          },
+          "x11": {
+            "type": "boolean",
+            "description": "X11 (`ssh -X`).",
+            "default": false
+          }
+        }
       },
       "SshHostKeyVerificationMode": {
         "type": "string",
@@ -11026,6 +11897,24 @@
           "AutoAccept",
           "AutoReject",
           "Ignore"
+        ]
+      },
+      "SshRequestKind": {
+        "type": "string",
+        "description": "The kinds of request a control policy decides on.",
+        "enum": [
+          "shell",
+          "exec",
+          "subsystem",
+          "env",
+          "local_forward",
+          "local_socket_forward",
+          "remote_forward",
+          "remote_socket_forward",
+          "x11",
+          "agent_forward",
+          "sftp_read",
+          "sftp_write"
         ]
       },
       "SshTargetCertificateAuth": {
@@ -11993,6 +12882,11 @@
           "jump_host": {
             "type": "string",
             "format": "uuid"
+          },
+          "posix_shell": {
+            "type": "boolean",
+            "description": "The account's shell reads commands as a POSIX shell does (sh, bash, dash, zsh, ksh),\nnot cmd.exe, PowerShell, fish, csh or a network device. Command control needs it to\nallow a command by anything but its exact text.",
+            "default": false
           }
         }
       },
@@ -13545,6 +14439,161 @@
           },
           "approval": {
             "$ref": "#/components/schemas/AccessRuleApproval"
+          }
+        }
+      },
+      "DatabaseControlRules": {
+        "type": "object",
+        "title": "DatabaseControlRules",
+        "description": "What a database connection may send. Everything left out is refused.",
+        "required": [
+          "functions",
+          "tables"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "default": 1
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Nothing may change data or objects.",
+            "default": false
+          },
+          "databases": {
+            "type": "array",
+            "description": "The databases that may be used; any if empty.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "statements": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SqlStatementKind"
+            }
+          },
+          "functions": {
+            "$ref": "#/components/schemas/SqlFunctionControl"
+          },
+          "tables": {
+            "$ref": "#/components/schemas/SqlTableControl"
+          },
+          "copy": {
+            "default": "deny",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SqlCopyMode"
+              },
+              {
+                "default": "deny"
+              }
+            ]
+          }
+        }
+      },
+      "SqlCopyMode": {
+        "type": "string",
+        "description": "Which way PostgreSQL's `COPY` may move rows, to or from the client only.",
+        "enum": [
+          "deny",
+          "out",
+          "in",
+          "both"
+        ]
+      },
+      "SqlEvaluationRequest": {
+        "type": "object",
+        "title": "SqlEvaluationRequest",
+        "required": [
+          "user_id",
+          "target_id",
+          "sql"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Needed when the target has more than one account."
+          },
+          "sql": {
+            "type": "string",
+            "description": "The query to ask about. It is not sent anywhere and not recorded."
+          }
+        }
+      },
+      "SqlFunctionControl": {
+        "type": "object",
+        "title": "SqlFunctionControl",
+        "properties": {
+          "mode": {
+            "default": "safe_list",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SqlFunctionMode"
+              },
+              {
+                "default": "safe_list"
+              }
+            ]
+          },
+          "extra": {
+            "type": "array",
+            "description": "More functions for the safe list, as `name` or `schema.name`.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SqlFunctionMode": {
+        "type": "string",
+        "enum": [
+          "safe_list",
+          "any"
+        ]
+      },
+      "SqlStatementKind": {
+        "type": "string",
+        "description": "A kind of statement a rule can allow.",
+        "enum": [
+          "select",
+          "insert",
+          "update",
+          "delete",
+          "ddl",
+          "grant",
+          "transaction",
+          "session",
+          "show",
+          "explain",
+          "call",
+          "maintenance"
+        ]
+      },
+      "SqlTableControl": {
+        "type": "object",
+        "title": "SqlTableControl",
+        "properties": {
+          "deny": {
+            "type": "array",
+            "description": "Tables that may not be named: `table`, `schema.table` or `schema.*`. A guardrail only.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

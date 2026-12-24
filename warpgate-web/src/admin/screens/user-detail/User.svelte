@@ -70,6 +70,7 @@
     import AdminRolePermissionsBadge from '../../config/AdminRolePermissionsBadge.svelte'
     import AllowedIpRangesEditor from '../../config/users/AllowedIpRangesEditor.svelte'
     import CredentialEditor from './credentials/CredentialEditor.svelte'
+    import CommandRestrictions from '../access-control/CommandRestrictions.svelte'
 
     interface Props {
         params: { id: string }
@@ -105,6 +106,12 @@
     let deleteOpen = $state(false)
 
     let tab = $state('general')
+
+    // A message about the last action does not follow the reader to another tab.
+    $effect(() => {
+        void tab
+        error = null
+    })
 
     // Drives getExpiryStatus so a countdown does not go stale on screen.
     let _tick = $state(0)
@@ -174,6 +181,21 @@
             user = await api.updateUser({ id: params.id, userDataRequest: u })
             error = null
             toast.success('User saved')
+        } catch (err) {
+            error = await stringifyError(err)
+        }
+    }
+
+    let signOutOpen = $state(false)
+
+    async function signOut() {
+        const u = user
+        if (!u) {
+            return
+        }
+        try {
+            await api.signOutUser(u)
+            toast.success(`${u.username} signed out`)
         } catch (err) {
             error = await stringifyError(err)
         }
@@ -343,6 +365,9 @@
             badge: Object.values(adminRoleIsAllowed).filter(Boolean).length,
         },
         { value: 'network', label: 'Network' },
+        ...($adminPermissions.accessRolesAssign
+            ? [{ value: 'commands', label: 'Command control' }]
+            : []),
     ])
 </script>
 
@@ -505,6 +530,17 @@
                             {/each}
                         </ul>
                     </div>
+                {:else if active === 'commands'}
+                    <div class="panel">
+                        <CommandRestrictions
+                            user={{
+                                id: u.id,
+                                roleIds: userRoles
+                                    .filter(role => role.isActive)
+                                    .map(role => role.id),
+                            }}
+                        />
+                    </div>
                 {:else if active === 'network'}
                     <div class="panel">
                         <label
@@ -527,26 +563,44 @@
             {/snippet}
         </Tabs>
 
-        <section class="danger-zone" aria-labelledby="danger-zone-heading">
-            <h2 id="danger-zone-heading">Danger zone</h2>
-            <div class="danger-row">
-                <div>
-                    <p class="danger-title">Delete this user</p>
-                    <p class="danger-hint">
-                        Removes the account, its credentials and its role
-                        assignments. Past sessions and audit entries are kept
-                        but will no longer link to a user.
-                    </p>
+        {#if tab === 'general'}
+            <section class="danger-zone" aria-labelledby="danger-zone-heading">
+                <h2 id="danger-zone-heading">Danger zone</h2>
+                <div class="danger-row">
+                    <div>
+                        <p class="danger-title">Sign out everywhere</p>
+                        <p class="danger-hint">
+                            Ends this user's web sign-ins and every open session.
+                            They can sign in again.
+                        </p>
+                    </div>
+                    <Button
+                        variant="destructive"
+                        disabled={!$adminPermissions.sessionsTerminate}
+                        onclick={() => (signOutOpen = true)}
+                    >
+                        Sign out
+                    </Button>
                 </div>
-                <Button
-                    variant="destructive"
-                    disabled={!$adminPermissions.usersDelete}
-                    onclick={() => (deleteOpen = true)}
-                >
-                    Delete user
-                </Button>
-            </div>
-        </section>
+                <div class="danger-row">
+                    <div>
+                        <p class="danger-title">Delete this user</p>
+                        <p class="danger-hint">
+                            Removes the account, its credentials and its role
+                            assignments. Past sessions and audit entries are kept
+                            but will no longer link to a user.
+                        </p>
+                    </div>
+                    <Button
+                        variant="destructive"
+                        disabled={!$adminPermissions.usersDelete}
+                        onclick={() => (deleteOpen = true)}
+                    >
+                        Delete user
+                    </Button>
+                </div>
+            </section>
+        {/if}
 
         <div class="action-bar">
             <Button
@@ -611,6 +665,18 @@
                 <Button variant="primary" click={saveExpiry}>Save</Button>
             {/snippet}
         </Modal>
+
+        <ConfirmDialog
+            bind:open={signOutOpen}
+            title="Sign out {u.username}?"
+            confirmLabel="Sign out"
+            onconfirm={signOut}
+        >
+            <p>
+                This ends their web sign-ins and disconnects every open session
+                immediately.
+            </p>
+        </ConfirmDialog>
 
         <ConfirmDialog
             bind:open={deleteOpen}
@@ -786,6 +852,12 @@
         justify-content: space-between;
         gap: var(--wg-space-lg);
         flex-wrap: wrap;
+    }
+
+    .danger-row + .danger-row {
+        margin-top: var(--wg-space-lg);
+        padding-top: var(--wg-space-lg);
+        border-top: var(--wg-border-width) solid var(--wg-border);
     }
 
     .danger-title {

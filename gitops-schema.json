@@ -861,6 +861,11 @@
           "minimum": 1,
           "type": "integer"
         },
+        "posix_shell": {
+          "default": false,
+          "description": "The account's shell reads commands as a POSIX shell does (sh, bash, dash, zsh, ksh),\nnot cmd.exe, PowerShell, fish, csh or a network device. Command control needs it to\nallow a command by anything but its exact text.",
+          "type": "boolean"
+        },
         "username": {
           "default": "root",
           "type": "string"

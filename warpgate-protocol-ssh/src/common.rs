@@ -73,13 +73,19 @@ pub enum ChannelOperation {
     RequestPty(PtyRequest),
     ResizePty(PtyRequest),
     RequestShell,
+    /// A shell that control policies refuse, answered with the restricted console. Only the
+    /// SSH client makes one.
+    RequestConsole,
     RequestEnv(String, String),
     RequestExec(String),
     RequestX11(X11Request),
     AgentForward,
     RequestSubsystem(String),
     Data(Bytes),
-    ExtendedData { data: Bytes, ext: u32 },
+    ExtendedData {
+        data: Bytes,
+        ext: u32,
+    },
     Close,
     Eof,
     Signal(Sig),

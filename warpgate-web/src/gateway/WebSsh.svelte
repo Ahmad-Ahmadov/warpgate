@@ -53,6 +53,7 @@
         | { type: 'channel_closed'; channel_id: string }
         | { type: 'eof'; channel_id: string }
         | { type: 'exit_status'; channel_id: string; code: number }
+        | { type: 'channel_refused'; channel_id: string; message: string }
         | { type: 'error'; message: string }
         | {
               type: 'host_key_unknown'
@@ -67,6 +68,8 @@
         label: string
         terminalTitle: string | undefined
         closed: boolean
+        /** Why command control would not open a shell here. */
+        refused?: string
     }
 
     let channels = new SvelteMap<string, ChannelState>()
@@ -81,6 +84,8 @@
         { type: 'host_key_unknown' }
     > | null = $state(null)
     const tabs: Record<string, SshTerminalTab> = {}
+    /** Refusals that overtook the message announcing their channel. */
+    const earlyRefusals = new Map<string, string>()
 
     // svelte-ignore state_referenced_locally
     let sessionId = $state(params.sessionId)
@@ -110,6 +115,9 @@
     let ws = $state<ReconnectingWebSocket | undefined>()
     const connected = $derived(
         phase?.phase === 'connected' && ws?.state === SocketState.Connected,
+    )
+    const refused = $derived(
+        activeChannelId ? channels.get(activeChannelId)?.refused : undefined,
     )
 
     function startStream() {
@@ -197,6 +205,19 @@
                 }
                 break
             }
+            case 'channel_refused': {
+                const ch = channels.get(msg.channel_id)
+                if (ch) {
+                    channels.set(msg.channel_id, {
+                        ...ch,
+                        closed: true,
+                        refused: msg.message,
+                    })
+                } else {
+                    earlyRefusals.set(msg.channel_id, msg.message)
+                }
+                break
+            }
             case 'error':
                 notice = msg.message
                 break
@@ -207,11 +228,13 @@
     }
 
     function openChannel(id: string) {
+        const refused = earlyRefusals.get(id)
         channels.set(id, {
             id,
             label: `Shell ${channelOrder.length + 1}`,
             terminalTitle: undefined,
-            closed: false,
+            closed: refused !== undefined,
+            refused,
         })
         channelOrder = [...channelOrder, id]
         activeChannelId = id
@@ -409,6 +432,20 @@
                 />
             {/if}
         {/each}
+        {#if refused}
+            <div class="refused" role="alert">
+                <h1>No shell on this connection</h1>
+                <p>{refused}</p>
+                <p>
+                    You are signed in to the target, but policy does not allow
+                    an interactive shell for you there. Commands or file
+                    transfer may still work from your own SSH client.
+                </p>
+                <Button onclick={() => (showInstructions = true)}>
+                    Connect from your machine
+                </Button>
+            </div>
+        {/if}
     </div>
 
     <div class="toolbar d-flex align-items-center gap-2 p-2">
@@ -675,6 +712,31 @@
 
     .terminal-area {
         overflow: hidden;
+    }
+
+    .refused {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: var(--wg-space-sm);
+        padding: var(--wg-space-lg);
+        text-align: center;
+        background: var(--wg-surface);
+        color: var(--wg-text);
+        font: var(--wg-text-body-md);
+
+        h1 {
+            margin: 0;
+            font: var(--wg-text-headline-md);
+        }
+
+        p {
+            max-width: 60ch;
+            margin: 0;
+        }
     }
 
     .tab {

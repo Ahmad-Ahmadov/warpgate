@@ -15,6 +15,7 @@
     import Badge from 'ui/Badge.svelte'
     import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import ClientKeyModal from './ClientKeyModal.svelte'
     import GenerateClientKeyModal from './GenerateClientKeyModal.svelte'
 
@@ -36,11 +37,15 @@
         error = await stringifyError(e)
     })
 
-    async function run(action: () => Promise<unknown>) {
+    async function change(action: () => Promise<unknown>) {
         error = undefined
+        await action()
+        await load()
+    }
+
+    async function run(action: () => Promise<unknown>) {
         try {
-            await action()
-            await load()
+            await change(action)
         } catch (e) {
             error = await stringifyError(e)
         }
@@ -56,9 +61,10 @@
         keyModalOpen = true
     }
 
+    // Failures are the dialog's to show: it stays open with what was typed.
     function saveKey(label: string, secretKey: string, isDefault: boolean) {
         const key = editingKey
-        run(async () => {
+        return change(async () => {
             if (key) {
                 await api.updateSshOwnKey({
                     id: key.id,
@@ -84,7 +90,7 @@
     }
 
     function generateKey(label: string, kind: SSHClientKeyKind) {
-        run(async () => {
+        return change(async () => {
             await api.generateSshOwnKey({
                 generateSSHClientKeyRequest: { label, kind },
             })
@@ -105,13 +111,19 @@
     <div class="d-flex gap-2 ms-auto">
         {#if $adminPermissions.sshKeysCreate}
             <Button
+                icon="plus"
                 variant="primary"
+                size="compact"
                 onclick={() => (generateModalOpen = true)}
             >
-                Generate
+                Generate a key
             </Button>
-            <Button variant="secondary" onclick={openImportKey}>
-                Import
+            <Button
+                variant="secondary"
+                size="compact"
+                onclick={openImportKey}
+            >
+                Import a key
             </Button>
         {/if}
     </div>
@@ -135,7 +147,7 @@
 
     <div class="list-group list-group-flush">
         {#each clientKeys as key (key.id)}
-            <div class="list-group-item px-0">
+            <div class="list-group-item key-row px-0">
                 <div class="d-flex align-items-center gap-2 mb-2">
                     <strong>{key.label}</strong>
                     {#if key.isDefault}
@@ -173,7 +185,12 @@
                                 variant="ghost"
                                 onclick={e => {
                                     e.preventDefault()
-                                    deleteKey(key)
+                                    askToConfirm({
+                                        title: `Delete the key ${key.label}?`,
+                                        body: 'Targets that only accept this key stop letting Warpgate in. It cannot be recovered.',
+                                        confirmLabel: 'Delete key',
+                                        run: () => deleteKey(key),
+                                    })
                                 }}
                             >
                                 Delete
@@ -211,7 +228,7 @@
     {/if}
     <div class="list-group list-group-flush">
         {#each knownHosts as host (host.id)}
-            <div class="list-group-item">
+            <div class="list-group-item key-row px-0">
                 <div class="d-flex">
                     <strong> {host.host}:{host.port} </strong>
 
@@ -220,7 +237,12 @@
                         variant="ghost"
                         onclick={e => {
                             e.preventDefault()
-                            deleteHost(host)
+                            askToConfirm({
+                                title: `Forget ${host.host}:${host.port}?`,
+                                body: 'The next connection has to trust its host key again.',
+                                confirmLabel: 'Forget host',
+                                run: () => deleteHost(host),
+                            })
                         }}
                         disabled={!$adminPermissions.configEdit}
                     >
@@ -234,8 +256,28 @@
 {/if}
 
 <style lang="scss">
+    /* Name and actions above the key, not beside it. */
+    .key-row {
+        flex-direction: column;
+        align-items: stretch;
+        gap: var(--wg-space-xs);
+    }
+
     pre {
-        word-break: break-word;
-        white-space: normal;
+        margin: 0;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+        font: var(--wg-text-code-sm);
+        color: var(--wg-text-muted);
+    }
+
+    /* A post-quantum public key runs to dozens of lines. */
+    .key-row :global(.copyable) {
+        margin-bottom: 0;
+    }
+
+    .key-row :global(.copyable-text) {
+        max-height: 6rem;
+        overflow: auto;
     }
 </style>

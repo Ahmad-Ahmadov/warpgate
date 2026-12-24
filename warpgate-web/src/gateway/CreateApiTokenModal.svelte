@@ -77,8 +77,15 @@
         : undefined
     const maxExpiry = maxExpiryDate ? toInputValue(maxExpiryDate) : undefined
 
+    // The API would take a past date and hand out a token that never works.
+    const expiryProblem = $derived(
+        new Date(expiry).getTime() > Date.now()
+            ? undefined
+            : 'Choose a time in the future.',
+    )
+
     function save() {
-        if (!label.trim()) {
+        if (!label.trim() || expiryProblem) {
             return
         }
         create(label, new Date(expiry))
@@ -113,6 +120,7 @@
             type="datetime-local"
             max={maxExpiry}
             bind:value={expiry}
+            error={expiryProblem}
             hint={maxDurationMs !== null
                 ? `Maximum ${formatDurationAsHumantime(maxDurationMs / 1000)}, set by your administrator.`
                 : undefined}
@@ -125,7 +133,7 @@
             variant="primary"
             type="submit"
             form="wg-new-api-token"
-            disabled={!label.trim()}
+            disabled={!label.trim() || !!expiryProblem}
         >
             Create
         </Button>

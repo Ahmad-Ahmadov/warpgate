@@ -14,6 +14,7 @@
      */
     import Tooltip from 'ui/Tooltip.svelte'
     import { activeItemId, type NavSection } from './navItems'
+    import { storeSidebarCollapsed } from './sidebarState'
 
     interface Props {
         sections: NavSection[]
@@ -21,7 +22,9 @@
         path: string
         collapsed?: boolean
         /** Rendered above the nav — the brand lives here, untouched. */
-        brand?: import('svelte').Snippet
+        brand?: import('svelte').Snippet<[boolean]>
+        /** Shown over the page on a narrow window: full width, no rail. */
+        drawer?: boolean
     }
 
     let {
@@ -29,31 +32,27 @@
         path,
         collapsed = $bindable(false),
         brand,
+        drawer = false,
     }: Props = $props()
 
-    const COLLAPSE_KEY = 'warpgateSidebarCollapsed'
-
-    // Reading in an effect rather than at init keeps this safe in any context
-    // where storage throws (private windows, blocked site data).
-    $effect(() => {
-        try {
-            localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0')
-        } catch {
-            // Persistence is a convenience; the rail still works without it.
-        }
-    })
+    // Saved on the click only, so that a narrow window starting on the rail
+    // does not overwrite what was chosen on a wide one.
+    function toggle() {
+        collapsed = !collapsed
+        storeSidebarCollapsed(collapsed)
+    }
 
     const active = $derived(activeItemId(sections, path))
 </script>
 
 <nav
-    class="wg-sidebar"
+    class="wg-sidebar wg-ink"
     class:wg-sidebar-collapsed={collapsed}
     aria-label="Main"
 >
     {#if brand}
         <div class="wg-sidebar-brand">
-            {@render brand()}
+            {@render brand(collapsed)}
         </div>
     {/if}
 
@@ -134,27 +133,29 @@
         {/each}
     </div>
 
-    <button
-        type="button"
-        class="wg-sidebar-toggle"
-        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-        aria-expanded={!collapsed}
-        onclick={() => (collapsed = !collapsed)}
-    >
-        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <path
-                d={collapsed ? 'M6 4l4 4-4 4' : 'M10 4L6 8l4 4'}
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-            />
-        </svg>
-        <span class="wg-nav-label">
-            {collapsed ? 'Expand' : 'Collapse'}
-        </span>
-    </button>
+    {#if !drawer}
+        <button
+            type="button"
+            class="wg-sidebar-toggle"
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+            onclick={toggle}
+        >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path
+                    d={collapsed ? 'M6 4l4 4-4 4' : 'M10 4L6 8l4 4'}
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                />
+            </svg>
+            <span class="wg-nav-label">
+                {collapsed ? 'Expand' : 'Collapse'}
+            </span>
+        </button>
+    {/if}
 </nav>
 
 <style>
@@ -166,8 +167,7 @@
         height: 100vh;
         position: sticky;
         top: 0;
-        background: var(--wg-surface-container);
-        border-right: var(--wg-border-width) solid var(--wg-border);
+        background: var(--wg-surface);
         transition: width var(--wg-duration-normal) var(--wg-easing);
         overflow: hidden;
     }
@@ -254,13 +254,12 @@
         outline-offset: calc(-1 * var(--wg-focus-ring-width));
     }
 
+    /* A solid fill: it reads in the collapsed rail too, where the label is
+     * gone and a faint wash on ink would not. */
     .wg-nav-active,
     .wg-nav-active:hover {
-        background: var(--wg-primary-tint);
-        color: var(--wg-primary);
-        /* A left edge rather than a fill alone: the active item stays
-         * identifiable in the collapsed rail, where the label is gone. */
-        box-shadow: inset 2px 0 0 var(--wg-primary);
+        background: var(--wg-ink-current);
+        color: #fff;
     }
 
     /*

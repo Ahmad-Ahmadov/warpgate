@@ -2,6 +2,7 @@ mod channel_audit;
 mod client;
 mod command_detector;
 mod common;
+mod control;
 mod keys;
 pub mod known_hosts;
 mod server;

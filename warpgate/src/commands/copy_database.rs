@@ -59,6 +59,8 @@ macro_rules! with_every_table_in_order {
             AccessGroupExclusion,
             AccessMigrationReview,
             AccessPolicy,
+            // Command and query control: no foreign keys
+            ControlPolicy,
         ];
     };
 }

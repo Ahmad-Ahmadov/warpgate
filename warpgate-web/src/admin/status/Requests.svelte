@@ -3,7 +3,6 @@
     import 'ui/layout.css'
     import {
         faComputer,
-        faEllipsisVertical,
         faTicket,
     } from '@fortawesome/free-solid-svg-icons'
     import {
@@ -178,7 +177,7 @@
 </script>
 
 <div class="page-summary-bar">
-    <h1>requests</h1>
+    <h1>Requests</h1>
 </div>
 
 <OnboardingHint>

@@ -8,6 +8,7 @@
     import type { Provider } from 'admin/lib/api'
     import { adminPermissions } from 'admin/lib/store'
     import { stringifyError } from 'common/errors'
+    import { askToConfirm } from 'ui/confirm.svelte'
     import Menu from 'ui/Menu.svelte'
 
     interface Props {
@@ -21,14 +22,17 @@
 
     let error: string | undefined = $state()
 
-    async function confirmRelease() {
-        if (
-            !confirm(
-                'Release this object to make it editable? If the GitOps source still contains it, future syncs will fail until it is removed or marked with `adopt_existing` in GitOps.',
-            )
-        ) {
-            return
-        }
+    function confirmRelease() {
+        askToConfirm({
+            title: 'Release this object?',
+            body: 'It becomes editable here. If the GitOps source still contains it, future syncs will fail until it is removed there or marked with adopt_existing.',
+            confirmLabel: 'Release',
+            tone: 'primary',
+            run: releaseObject,
+        })
+    }
+
+    async function releaseObject() {
         error = undefined
         try {
             await release()

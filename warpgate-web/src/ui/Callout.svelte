@@ -84,6 +84,8 @@
 
 <style>
     .wg-callout {
+        scroll-margin: calc(var(--wg-topbar-height) + var(--wg-space-md)) 0
+            5rem;
         display: flex;
         align-items: flex-start;
         gap: var(--wg-space-sm);

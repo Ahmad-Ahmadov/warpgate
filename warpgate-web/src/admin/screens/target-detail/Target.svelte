@@ -32,6 +32,7 @@
      * target is a config object with dependents and audit relationships, and
      * its blast radius is not visible from the dialog.
      */
+    import { TARGET_KIND_LABELS } from 'common/targetKinds'
     import {
         AccessAssignmentStatus,
         api,
@@ -78,22 +79,13 @@
     import TargetSshOptions from './ssh/Options.svelte'
     import TargetAccounts from './TargetAccounts.svelte'
     import TargetVncOptions from './vnc/Options.svelte'
+    import CommandRestrictions from '../access-control/CommandRestrictions.svelte'
 
     interface Props {
         params: { id: string }
     }
 
     const { params }: Props = $props()
-
-    const PROTOCOL_LABELS: Record<string, string> = {
-        [TargetKind.Http]: 'HTTP target',
-        [TargetKind.MySql]: 'MySQL target',
-        [TargetKind.Postgres]: 'PostgreSQL target',
-        [TargetKind.Ssh]: 'SSH target',
-        [TargetKind.Kubernetes]: 'Kubernetes target',
-        [TargetKind.Vnc]: 'VNC target',
-        [TargetKind.Rdp]: 'RDP target',
-    }
 
     let error: string | undefined = $state()
     let selectedUsername: string | undefined = $state($serverInfo?.username)
@@ -174,6 +166,7 @@
         if (!target) {
             return
         }
+        error = undefined
         try {
             if (target.options.kind === 'Http') {
                 target.options.externalHost =
@@ -212,6 +205,7 @@
         if (!target) {
             return
         }
+        error = undefined
         try {
             if (target.options.kind === 'Ssh') {
                 await openWebSshSession(target.id)
@@ -262,7 +256,7 @@
             <div>
                 <h1>{target.name}</h1>
                 <p class="subtitle">
-                    {PROTOCOL_LABELS[target.options.kind] ?? target.options.kind}
+                    {TARGET_KIND_LABELS[target.options.kind]}
                 </p>
                 <ManagedObjectStatus provider={target.provider} {release} />
             </div>
@@ -356,7 +350,7 @@
                                     href="#/config/access-control?target={target.id}"
                                 >
                                     <Icon name="access" size={14} />
-                                    Manage access in Access Control
+                                    Manage access in Access control
                                 </a>
                             {/snippet}
                         </Loadable>
@@ -413,7 +407,7 @@
                             </Section>
                         {/if}
 
-                        <Section id="access-control" title="Access control">
+                        <Section id="access-control" title="Approval">
                             <!-- Writes through on change, so a switch is honest here -->
                             <Toggle
                                 label="Require administrator approval for each connection"
@@ -425,6 +419,18 @@
                                 }}
                             />
                         </Section>
+
+                        {#if (target.options.kind === 'Ssh' || target.options.kind === 'Postgres' || target.options.kind === 'MySql') && $adminPermissions.accessRolesAssign}
+                            <Section id="command-control" title="Command control">
+                                <CommandRestrictions
+                                    target={{
+                                        id: target.id,
+                                        groupId: target.groupId,
+                                        database: target.options.kind !== 'Ssh',
+                                    }}
+                                />
+                            </Section>
+                        {/if}
 
                         {#if $serverInfo?.ticketSelfServiceEnabled}
                             <Section

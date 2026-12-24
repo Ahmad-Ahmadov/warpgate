@@ -61,11 +61,10 @@
     max-width: 70ch;
 }
 
-.wg-page-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--wg-space-sm);
-    flex-wrap: wrap;
+/* Text alone in a heading that wraps beside buttons would be squeezed to a
+   word per line without a floor. */
+.wg-page-head > div {
+    min-width: min(100%, 16rem);
 }
 
 @media (max-width: 640px) {

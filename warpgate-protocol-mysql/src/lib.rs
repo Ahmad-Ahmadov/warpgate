@@ -1,5 +1,6 @@
 mod client;
 mod common;
+mod control;
 mod error;
 mod relay;
 mod session;

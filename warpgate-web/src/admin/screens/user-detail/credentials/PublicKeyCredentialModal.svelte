@@ -19,9 +19,11 @@
      */
 
     import type { ExistingPublicKeyCredential } from 'admin/lib/api'
+    import { stringifyError } from 'common/errors'
     import { untrack } from 'svelte'
     import 'ui/layout.css'
     import Button from 'ui/Button.svelte'
+    import Callout from 'ui/Callout.svelte'
     import Input from 'ui/Input.svelte'
     import Modal from 'ui/Modal.svelte'
     import Textarea from 'ui/Textarea.svelte'
@@ -29,7 +31,7 @@
     interface Props {
         isOpen: boolean
         instance?: ExistingPublicKeyCredential
-        save: (label: string, opensshPublicKey: string) => void
+        save: (label: string, opensshPublicKey: string) => Promise<void> | void
     }
 
     let { isOpen = $bindable(true), instance, save }: Props = $props()
@@ -52,7 +54,9 @@
         }
     }
 
-    function commit() {
+    let saveError: string | undefined = $state()
+
+    async function commit() {
         if (!opensshPublicKey || !label) {
             return
         }
@@ -63,8 +67,15 @@
             const parts = key.split(' ').filter(Boolean)
             key = `${parts[0]} ${parts[1]}`
         }
-        isOpen = false
-        save(label, key)
+        // Closed only once saved: a key the server rejects stays here to be
+        // corrected, with the reason beside it.
+        saveError = undefined
+        try {
+            await save(label, key)
+            isOpen = false
+        } catch (e) {
+            saveError = await stringifyError(e)
+        }
     }
 </script>
 
@@ -91,6 +102,10 @@
             bind:value={opensshPublicKey}
             onpaste={onPublicKeyPaste}
         />
+
+        {#if saveError}
+            <Callout tone="danger" title="The key was not saved">{saveError}</Callout>
+        {/if}
     </div>
 
     {#snippet footer()}
@@ -98,7 +113,7 @@
         <Button
             variant="primary"
             disabled={!label || !opensshPublicKey}
-            onclick={commit}
+            click={commit}
         >
             Save
         </Button>

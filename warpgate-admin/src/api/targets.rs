@@ -1,13 +1,14 @@
 use poem_openapi::param::{Path, Query};
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, OpenApi};
-use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder, TransactionSession};
+use sea_orm::{ColumnTrait, EntityTrait, ExprTrait, QueryFilter, QueryOrder};
 use tracing::warn;
 use warpgate_common::{
     AdminPermission, Role as RoleConfig, RoleId, StoredSecrets, Target as TargetConfig,
     TargetGroupId, TargetId, TargetOptions, WarpgateError,
 };
 use warpgate_common_http::errors::invalid_field;
+use warpgate_core::control_policy;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::resources::target_accounts::{attribute_primary, show_primaries};
 use warpgate_core::resources::targets::{self as store, TargetDataRequest};
@@ -216,6 +217,22 @@ impl DetailApi {
         let txn = begin_write(&services.db)
             .await
             .map_err(WarpgateError::from)?;
+        let previous_group = Target::Entity::find_by_id(id.0)
+            .one(&txn)
+            .await
+            .map_err(WarpgateError::from)?
+            .and_then(|target| target.group_id);
+        // Leaving a group that command control policies cover lifts restrictions, which is
+        // for who manages those policies to decide, not for anyone who may edit a target.
+        if previous_group != body.group_id
+            && !admin.has_permission(AdminPermission::AccessRolesAssign)
+            && !control_policy::policies_of_target_groups(&txn, previous_group.map(|group| group.0))
+                .await
+                .map_err(WarpgateError::from)?
+                .is_empty()
+        {
+            admin.require(AdminPermission::AccessRolesAssign)?;
+        }
         let result = store::update(&txn, Actor::Admin, id.0, &body).await;
         let target = match result {
             Ok(target) => {
@@ -250,6 +267,15 @@ impl DetailApi {
             }
             Err(err) => return Err(err.into()),
         };
+
+        // A target's group decides which command control policies cover it.
+        control_policy::audit_target_moved(
+            &services.db,
+            &target,
+            previous_group.map(|group| group.0),
+            Some(admin.auth.user_id().0),
+        )
+        .await;
 
         warpgate_core::rate_limiting::apply_new_rate_limits(
             &services.rate_limiter_registry,

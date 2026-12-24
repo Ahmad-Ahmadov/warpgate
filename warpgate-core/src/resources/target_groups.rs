@@ -7,7 +7,7 @@ use sea_orm::{
 use uuid::Uuid;
 use warpgate_common::{RowId, TargetGroupId, WarpgateError};
 use warpgate_db_entities::TargetGroup::BootstrapThemeColor;
-use warpgate_db_entities::{Target, TargetGroup, begin_write};
+use warpgate_db_entities::{ControlPolicy, Target, TargetGroup, begin_write};
 use warpgate_resources::{Comparable, ComparableValues, ResourceKind, Row, TargetGroupSpec};
 
 use super::audit::{Audited, Subject, Unaudited};
@@ -109,6 +109,17 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
         .await?
         .ok_or(ResourceError::NotFound)?;
     actor.may_write(group.provider)?;
+    // Its targets would silently stop being restricted.
+    if ControlPolicy::Entity::find()
+        .filter(ControlPolicy::Column::TargetGroupId.eq(id.0))
+        .one(&txn)
+        .await?
+        .is_some()
+    {
+        return Err(ResourceError::Invalid(
+            "Command control policies cover this group. Delete them or change what they cover first.",
+        ));
+    }
 
     Target::Entity::update_many()
         .col_expr(Target::Column::GroupId, Expr::value(Option::<Uuid>::None))

@@ -8,6 +8,8 @@
      */
     import Router, { type WrappedComponent } from 'svelte-spa-router'
     import wrap from 'svelte-spa-router/wrap'
+    import ConfirmHost from 'ui/ConfirmHost.svelte'
+    import ToastHost from 'ui/ToastHost.svelte'
 
     const appRoute = wrap({
         asyncComponent: () => import('./AppNew.svelte'),
@@ -43,3 +45,5 @@
 </script>
 
 <Router {routes} />
+<ToastHost />
+<ConfirmHost />

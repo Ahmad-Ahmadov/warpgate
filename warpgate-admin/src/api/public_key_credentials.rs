@@ -69,7 +69,7 @@ impl TryFrom<&NewPublicKeyCredential> for UserPublicKeyCredential {
 
     fn try_from(credential: &NewPublicKeyCredential) -> Result<Self, WarpgateError> {
         let mut key = russh::keys::PublicKey::from_openssh(&credential.openssh_public_key)
-            .map_err(russh::keys::Error::from)?;
+            .map_err(|_| WarpgateError::InvalidRequest("Not a valid OpenSSH public key".into()))?;
 
         key.set_comment("");
 

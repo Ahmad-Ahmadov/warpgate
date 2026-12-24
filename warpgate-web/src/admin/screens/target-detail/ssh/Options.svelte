@@ -39,6 +39,7 @@
     import Callout from 'ui/Callout.svelte'
     import Input from 'ui/Input.svelte'
     import Select from 'ui/Select.svelte'
+    import Toggle from 'ui/Toggle.svelte'
     import TargetSshHostKeyChecker from './KeyChecker.svelte'
 
     interface Props {
@@ -162,6 +163,15 @@
     hint="Legacy algorithms are needed by some older network devices."
 />
 
+<div class="shell">
+    <Toggle
+        label="POSIX shell"
+        checked={options.posixShell ?? false}
+        onchange={value => (options.posixShell = value)}
+        hint="The account’s shell is sh, bash, dash, zsh or ksh. Command control needs it to allow commands by pattern, in pipes, with sudo or past a denied program list, and to allow any shell or command while file transfer is off or limited. Leave off for cmd.exe, PowerShell, fish, csh and network devices."
+    />
+</div>
+
 <PostQuantumOverride protocol={PostQuantumTargetProtocol.Ssh} />
 
 <style>
@@ -194,6 +204,10 @@
 
     .key-check {
         margin-bottom: var(--wg-space-lg);
+    }
+
+    .shell {
+        margin-top: var(--wg-space-lg);
     }
 
 </style>

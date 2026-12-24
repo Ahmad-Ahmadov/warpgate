@@ -63,6 +63,7 @@
 
     async function update() {
         if (!role) return
+        error = null
         try {
             role = await api.updateRole({
                 id: params.id,
@@ -83,8 +84,14 @@
         if (!role) {
             return
         }
-        await api.deleteRole(role)
-        replace('/config/access-control/groups')
+        error = null
+        try {
+            await api.deleteRole(role)
+            replace('/config/access-control/groups')
+        } catch (err) {
+            // A refusal says why, so it has to be shown: the dialog closes over it.
+            error = await stringifyError(err)
+        }
     }
 </script>
 
@@ -94,7 +101,7 @@
             <div class="page-summary-bar">
                 <div>
                     <h1>{role.name}</h1>
-                    <div class="text-muted">access group</div>
+                    <div class="text-muted">Access group</div>
                     <ManagedObjectStatus provider={role.provider} {release} />
                 </div>
             </div>
@@ -207,40 +214,6 @@
             <Callout>This group grants no target</Callout>
         {/snippet}
     </ItemList>
-
-    <StickyActionBar>
-        {#snippet start()}
-            <a
-                href="/log/access-role/{params.id}"
-                use:link
-                class="btn btn-secondary"
-            >
-                Audit log
-            </a>
-        {/snippet}
-
-        {#snippet children()}
-            <AsyncButton
-                color="primary"
-                disabled={!$adminPermissions.accessRolesEdit ||
-                    !!role?.provider}
-                class="ms-auto"
-                click={update}
-            >
-                Update
-            </AsyncButton>
-
-            <AsyncButton
-                class="ms-2"
-                disabled={!$adminPermissions.accessRolesDelete ||
-                    !!role?.provider}
-                color="danger"
-                click={remove}
-            >
-                Remove
-            </AsyncButton>
-        {/snippet}
-    </StickyActionBar>
 </div>
 
 <ConfirmDialog

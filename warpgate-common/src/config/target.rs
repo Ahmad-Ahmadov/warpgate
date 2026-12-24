@@ -99,6 +99,8 @@ pub struct TargetSSHOptions {
     pub crypto_level: SshCryptoLevel,
     pub auth: SSHTargetAuth,
     pub jump_host: Option<TargetId>,
+    /// The account's shell reads commands as a POSIX shell does (sh, bash, dash, zsh, ksh).
+    pub posix_shell: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
@@ -150,6 +152,12 @@ struct SerializedTargetSSHOptions {
     #[serde(default)]
     #[schemars(with = "Option<String>")]
     jump_host: Option<TargetId>,
+    /// The account's shell reads commands as a POSIX shell does (sh, bash, dash, zsh, ksh),
+    /// not cmd.exe, PowerShell, fish, csh or a network device. Command control needs it to
+    /// allow a command by anything but its exact text.
+    #[serde(default)]
+    #[oai(default)]
+    posix_shell: bool,
 }
 
 impl From<SerializedTargetSSHOptions> for TargetSSHOptions {
@@ -166,6 +174,7 @@ impl From<SerializedTargetSSHOptions> for TargetSSHOptions {
             crypto_level: serialized.crypto_level.unwrap_or(from_boolean),
             auth: serialized.auth,
             jump_host: serialized.jump_host,
+            posix_shell: serialized.posix_shell,
         }
     }
 }
@@ -180,6 +189,7 @@ impl From<TargetSSHOptions> for SerializedTargetSSHOptions {
             crypto_level: Some(options.crypto_level),
             auth: options.auth,
             jump_host: options.jump_host,
+            posix_shell: options.posix_shell,
         }
     }
 }

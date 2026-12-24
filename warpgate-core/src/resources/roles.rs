@@ -6,8 +6,8 @@ use sea_orm::{
 use uuid::Uuid;
 use warpgate_common::{RoleId, RowId, WarpgateError};
 use warpgate_db_entities::{
-    AccessGroupExclusion, AccessGroupGrant, AccessMigrationReview, Role, TargetRoleAssignment,
-    UserRoleAssignment, begin_write,
+    AccessGroupExclusion, AccessGroupGrant, AccessMigrationReview, ControlPolicy, Role,
+    TargetRoleAssignment, UserRoleAssignment, begin_write,
 };
 use warpgate_resources::{Comparable, ComparableValues, ResourceKind, RoleSpec, Row};
 
@@ -115,6 +115,17 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
         .await?
         .ok_or(ResourceError::NotFound)?;
     actor.may_write(role.provider)?;
+    // Its members would silently stop being restricted.
+    if ControlPolicy::Entity::find()
+        .filter(ControlPolicy::Column::RoleId.eq(id.0))
+        .one(&txn)
+        .await?
+        .is_some()
+    {
+        return Err(ResourceError::Invalid(
+            "Command control policies cover this access group. Delete them or change what they cover first.",
+        ));
+    }
 
     UserRoleAssignment::Entity::delete_many()
         .filter(UserRoleAssignment::Column::RoleId.eq(id))
