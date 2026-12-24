@@ -258,6 +258,43 @@ impl ServerSession {
                     return self.fail_on_channel_writer_error(error).await;
                 }
             }
+            RCEvent::Refused {
+                channel,
+                reason,
+                ends,
+            } => {
+                // The progress display would draw over the message.
+                if self.service_output.progress_visible() {
+                    self.service_output.stop_progress();
+                    let _ = self.emit_pty_output(self.service_output.erase_display().as_bytes());
+                }
+                // The client may have closed the channel meanwhile.
+                let Ok(id) = self.client_channel(&channel) else {
+                    debug!(%channel, "Nothing to tell: the refused channel is gone");
+                    return Ok(());
+                };
+                let message = format!("Warpgate: {reason}\r\n");
+                if let Some(channel_state) = self.channels.get_mut(&channel)
+                    && let Err(error) = channel_state
+                        .audit
+                        .on_error_output(message.as_bytes())
+                        .await
+                {
+                    return self.fail_on_recording_error(error.into()).await;
+                }
+                let slot = self.intake.take_slot();
+                if let Err(error) = self
+                    .client
+                    .write_extended(id, 1, message.into_bytes(), slot)
+                {
+                    return self.fail_on_channel_writer_error(error).await;
+                }
+                if ends {
+                    // What a shell answers for a command it may not run.
+                    self.client.exit_status(id, 126)?;
+                    self.release_held_eof(&channel, id)?;
+                }
+            }
             RCEvent::Done | RCEvent::HostKeyReceived(..) => {}
             RCEvent::HostKeyUnknown(key, _, _, reply) => {
                 self.handle_unknown_host_key(key, reply).await?;
@@ -458,6 +495,12 @@ impl ServerSession {
             Err(SshClientError::Russh(russh::Error::ChannelOpenFailure(_))) => {
                 self.channels
                     .reject_client_open(id, ChannelOpenFailure::ConnectFailed)
+                    .await;
+            }
+            // Audited where it was decided.
+            Err(SshClientError::RefusedByPolicy(_)) => {
+                self.channels
+                    .reject_client_open(id, ChannelOpenFailure::AdministrativelyProhibited)
                     .await;
             }
             Err(error) => {

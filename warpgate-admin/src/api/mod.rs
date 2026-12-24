@@ -6,6 +6,7 @@ mod admin_roles;
 mod certificate_credentials;
 pub mod cluster_notifications;
 pub mod cluster_proxy;
+mod control_policies;
 mod gitops;
 mod secret_backends;
 // The per-permission `require` gate, `PermissionGranted`, and the cluster variant are consumed
@@ -103,6 +104,7 @@ pub fn get() -> impl OpenApi {
                 access_control::AccessGroupsApi,
                 access_control::MigrationReviewApi,
                 access_policies::AccessPoliciesApi,
+                control_policies::ControlPoliciesApi,
             ),
         ),
     )

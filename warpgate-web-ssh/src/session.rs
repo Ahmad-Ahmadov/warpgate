@@ -8,13 +8,13 @@ use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use uuid::Uuid;
-use warpgate_common::{TargetSSHOptions, TargetSessionId, UserId, UserSessionId};
+use warpgate_common::{TargetSessionId, UserId, UserSessionId};
 use warpgate_core::WarpgateServerHandle;
 use warpgate_core::recordings::{self, SessionRecordings, TerminalRecorder};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_protocol_ssh::{
-    ChannelAudit, ChannelOperation, PtyRequest, RCCommand, RCCommandReply, SshClientError,
-    SshRecordingMetadata,
+    ApprovedSshConnection, ChannelAudit, ChannelOperation, PtyRequest, RCCommand, RCCommandReply,
+    SshClientError, SshRecordingMetadata,
 };
 use warpgate_web_clients_common::{ManagedSession, Sheddable, WebSession};
 
@@ -92,8 +92,15 @@ impl WebSshSession {
         self.pending_host_key.lock().await.take()
     }
 
-    pub fn connect(&self, chain: Vec<TargetSSHOptions>) {
-        let _ = self.command_tx.send((RCCommand::Connect(chain), None));
+    pub fn connect(&self, connection: ApprovedSshConnection) {
+        let chain = connection
+            .chain
+            .into_iter()
+            .map(|x| x.ssh_options)
+            .collect();
+        let _ = self
+            .command_tx
+            .send((RCCommand::Connect(chain, connection.controls), None));
     }
 
     async fn start_recording(

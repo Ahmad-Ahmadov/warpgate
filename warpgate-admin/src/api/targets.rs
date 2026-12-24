@@ -8,6 +8,7 @@ use warpgate_common::{
     TargetGroupId, TargetId, TargetOptions, WarpgateError,
 };
 use warpgate_common_http::errors::invalid_field;
+use warpgate_core::control_policy;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::resources::target_accounts::{attribute_primary, show_primaries};
 use warpgate_core::resources::targets::{self as store, TargetDataRequest};
@@ -216,6 +217,11 @@ impl DetailApi {
         let txn = begin_write(&services.db)
             .await
             .map_err(WarpgateError::from)?;
+        let previous_group = Target::Entity::find_by_id(id.0)
+            .one(&txn)
+            .await
+            .map_err(WarpgateError::from)?
+            .and_then(|target| target.group_id);
         let result = store::update(&txn, Actor::Admin, id.0, &body).await;
         let target = match result {
             Ok(target) => {
@@ -250,6 +256,15 @@ impl DetailApi {
             }
             Err(err) => return Err(err.into()),
         };
+
+        // A target's group decides which command control policies cover it.
+        control_policy::audit_target_moved(
+            &services.db,
+            &target,
+            previous_group.map(|group| group.0),
+            Some(admin.auth.user_id().0),
+        )
+        .await;
 
         warpgate_core::rate_limiting::apply_new_rate_limits(
             &services.rate_limiter_registry,

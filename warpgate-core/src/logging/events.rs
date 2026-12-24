@@ -251,6 +251,65 @@ pub enum AuditEvent {
         rules: String,
         actor_user_id: Option<Uuid>,
     },
+    /// An administrator created, changed or deleted a command control policy (what the
+    /// connections it covers may do).
+    ControlPolicyChanged {
+        /// `created`, `updated` or `deleted`.
+        action: String,
+        policy_id: Uuid,
+        policy_name: String,
+        kind: String,
+        /// `enforce` or `monitor`.
+        mode: String,
+        /// Who and what it covers, as text.
+        scope: String,
+        enabled: bool,
+        /// The rules in words; never a command line.
+        rules: String,
+        actor_user_id: Option<Uuid>,
+    },
+    /// A target moved between groups, one of which command control policies cover.
+    ControlPolicyTargetMoved {
+        target_id: Uuid,
+        target_name: String,
+        /// The names of the policies that covered it through its old group.
+        no_longer_covering: String,
+        /// The names of the policies that cover it through its new group.
+        now_covering: String,
+        actor_user_id: Option<Uuid>,
+    },
+    /// A command control policy refused something a connection asked for, or, in monitor
+    /// mode, would have.
+    CommandControlRefused {
+        session_id: Uuid,
+        user_id: Uuid,
+        username: String,
+        target_id: Uuid,
+        target_name: String,
+        account: Option<String>,
+        /// The channel it was asked on; other log entries for the channel say what ran there.
+        channel_id: Option<Uuid>,
+        /// `shell`, `exec`, `local_forward` and so on.
+        request: String,
+        /// A name or a destination. Never a command line or a value, which can be secret.
+        detail: Option<String>,
+        policy_id: Uuid,
+        policy_name: String,
+        /// `false`: the policy is being monitored, and the request went through.
+        enforced: bool,
+    },
+    /// A connection was not set up, because the command control policies on it could not be
+    /// used.
+    CommandControlConnectionRefused {
+        user_id: Uuid,
+        username: String,
+        target_id: Uuid,
+        target_name: String,
+        account: Option<String>,
+        /// The policy whose rules cannot be read; none if the policies could not be loaded.
+        policy_id: Option<Uuid>,
+        policy_name: Option<String>,
+    },
     /// A connection was refused by an access policy, before anything was asked of an approver.
     AccessPolicyDenied {
         user_id: Uuid,
@@ -916,6 +975,119 @@ impl AuditEvent {
                     actor_user_id = actor_user_id.map(|id| id.to_string()),
                     related_users = %format_related_ids(&related),
                     "Access policy changed"
+                );
+            }
+            Self::ControlPolicyChanged {
+                action,
+                policy_id,
+                policy_name,
+                kind,
+                mode,
+                scope,
+                enabled,
+                rules,
+                actor_user_id,
+            } => {
+                let related: Vec<Uuid> = actor_user_id.iter().copied().collect();
+                info!(
+                    target: "audit",
+                    _type = "ControlPolicyChanged1",
+                    action = %action,
+                    policy_id = %policy_id,
+                    policy_name = %policy_name,
+                    kind = %kind,
+                    mode = %mode,
+                    scope = %scope,
+                    enabled = *enabled,
+                    rules = %rules,
+                    actor_user_id = actor_user_id.map(|id| id.to_string()),
+                    related_users = %format_related_ids(&related),
+                    "Command control policy changed"
+                );
+            }
+            Self::ControlPolicyTargetMoved {
+                target_id,
+                target_name,
+                no_longer_covering,
+                now_covering,
+                actor_user_id,
+            } => {
+                let related: Vec<Uuid> = actor_user_id.iter().copied().collect();
+                info!(
+                    target: "audit",
+                    _type = "ControlPolicyTargetMoved1",
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    no_longer_covering = %no_longer_covering,
+                    now_covering = %now_covering,
+                    actor_user_id = actor_user_id.map(|id| id.to_string()),
+                    related_users = %format_related_ids(&related),
+                    "A target moved between groups with command control policies"
+                );
+            }
+            Self::CommandControlRefused {
+                session_id,
+                user_id,
+                username,
+                target_id,
+                target_name,
+                account,
+                channel_id,
+                request,
+                detail,
+                policy_id,
+                policy_name,
+                enforced,
+            } => {
+                tracing::warn!(
+                    target: "audit",
+                    _type = if *enforced {
+                        "CommandControlRefused1"
+                    } else {
+                        "CommandControlMonitored1"
+                    },
+                    session = %session_id,
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    account = account.as_deref(),
+                    channel = channel_id.map(|id| id.to_string()),
+                    request = %request,
+                    detail = detail.as_deref(),
+                    policy_id = %policy_id,
+                    policy_name = %policy_name,
+                    enforced = *enforced,
+                    related_users = %format_related_ids(&[*user_id]),
+                    "{}",
+                    if *enforced {
+                        "Refused by a command control policy"
+                    } else {
+                        "A monitored command control policy would have refused this"
+                    }
+                );
+            }
+            Self::CommandControlConnectionRefused {
+                user_id,
+                username,
+                target_id,
+                target_name,
+                account,
+                policy_id,
+                policy_name,
+            } => {
+                tracing::warn!(
+                    target: "audit",
+                    _type = "CommandControlConnectionRefused1",
+                    user_id = %user_id,
+                    username = %username,
+                    target_id = %target_id,
+                    target_name = %target_name,
+                    account = account.as_deref(),
+                    policy_id = policy_id.map(|id| id.to_string()),
+                    policy_name = policy_name.as_deref(),
+                    related_users = %format_related_ids(&[*user_id]),
+                    "A connection was refused over command control policies"
                 );
             }
             Self::AccessPolicyDenied {

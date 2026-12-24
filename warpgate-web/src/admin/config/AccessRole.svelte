@@ -84,8 +84,14 @@
         if (!role) {
             return
         }
-        await api.deleteRole(role)
-        replace('/config/access-control/groups')
+        error = null
+        try {
+            await api.deleteRole(role)
+            replace('/config/access-control/groups')
+        } catch (err) {
+            // A refusal says why, so it has to be shown: the dialog closes over it.
+            error = await stringifyError(err)
+        }
     }
 </script>
 

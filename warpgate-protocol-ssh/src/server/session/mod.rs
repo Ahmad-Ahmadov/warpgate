@@ -432,8 +432,8 @@ impl ServerSession {
         // The account is the one Access Control authorized: the user's only one there, or the
         // one named after the target (`user:target:account`). Several and none named, or one
         // that is not theirs, is refused, and the user is told why (and how to choose).
-        let ssh_chain = match resolve_approved_ssh_chain(&self.services, admitted).await {
-            Ok(chain) => chain,
+        let connection = match resolve_approved_ssh_chain(&self.services, admitted).await {
+            Ok(connection) => connection,
             Err(error) => {
                 if let WarpgateError::InvalidRequest(message) = &error {
                     self.emit_service_message(message)?;
@@ -442,9 +442,16 @@ impl ServerSession {
             }
         };
 
-        let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
+        let visual_chain = self
+            .make_visual_connection_chain(&connection.chain[..])
+            .await?;
         self.send_command(RCCommand::Connect(
-            ssh_chain.into_iter().map(|x| x.ssh_options).collect(),
+            connection
+                .chain
+                .into_iter()
+                .map(|x| x.ssh_options)
+                .collect(),
+            connection.controls,
         ))
         .map_err(|_| anyhow::anyhow!("cannot send command"))?;
         self.emit_pty_output(b"\r\n")?;

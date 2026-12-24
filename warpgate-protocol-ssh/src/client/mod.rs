@@ -29,18 +29,23 @@ use tracing::*;
 use uuid::Uuid;
 use warpgate_aws::AwsError;
 use warpgate_common::{
-    FromTargetOptions, PostQuantumService, SSHTargetAuth, SshCryptoLevel, TargetId, TargetOptions,
-    TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError, io_connect_reason,
+    FromTargetOptions, PostQuantumService, SSHTargetAuth, SshCryptoLevel, SshRequest, TargetId,
+    TargetOptions, TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError,
+    io_connect_reason,
 };
 use warpgate_core::access_control::{
     AccessError, ConnectingUser, ConnectionAccess, apply_account, primary_account, remote_username,
     resolve_connection,
+};
+use warpgate_core::control_policy::{
+    ConnectionControls, ControlRefusal, ControlSubject, controls_for_connection,
 };
 use warpgate_core::{AdmittedTarget, ConfigProvider, Services};
 use warpgate_db_entities::TargetAccount;
 
 use self::handler::ClientHandlerEvent;
 use super::{ChannelOperation, DirectTCPIPParams};
+use crate::control::request_of;
 use crate::{
     ForwardedStreamlocalParams, ForwardedTcpIpParams, load_client_keys,
     post_quantum_only_algorithms,
@@ -119,6 +124,12 @@ impl UserFacingReason for ConnectionError {
 pub struct ResolvedSshChainHost {
     pub name: String,
     pub ssh_options: TargetSSHOptions,
+}
+
+/// Where an admitted connection goes, and what command control lets it do there.
+pub struct ApprovedSshConnection {
+    pub chain: Vec<ResolvedSshChainHost>,
+    pub controls: ConnectionControls,
 }
 
 /// A jump host that names a deleted or non-SSH target: a broken configuration
@@ -251,10 +262,13 @@ pub async fn resolve_ssh_chain_for_admin(
 /// or the browser's choice), and only ever one of their own. Several, and none asked for, is
 /// a refusal that says how to choose. SCP, SFTP and port forwarding run over this same
 /// connection, so they are held to the same account.
+///
+/// What the command control policies let the connection do is read here too, and comes with
+/// the plan; if it cannot be read, there is no plan.
 pub async fn resolve_approved_ssh_chain(
     services: &Services,
     admitted: AdmittedTarget<TargetSSHOptions>,
-) -> Result<Vec<ResolvedSshChainHost>, WarpgateError> {
+) -> Result<ApprovedSshConnection, WarpgateError> {
     let user_info = admitted.user_info();
     let target = admitted.target();
     let user = ConnectingUser {
@@ -291,13 +305,40 @@ pub async fn resolve_approved_ssh_chain(
         source = %authorized.describe_sources(),
         "Signing in to the SSH target as the account Access Control authorized"
     );
-    resolve_ssh_chain(
+    let controls = controls_for_connection(
+        &services.db,
+        ControlSubject {
+            user_id: user_info.id.0,
+            username: user_info.username.clone(),
+            target_id: target.id.0,
+            target_name: target.name.clone(),
+            account_id: Some(authorized.account.id),
+            account: Some(username.clone()),
+        },
+    )
+    .await
+    .map_err(|refusal| WarpgateError::InvalidRequest(refusal.0))?;
+    if !controls.policies().is_empty() {
+        info!(
+            user = %user_info.username,
+            target = %target.name,
+            policies = %controls
+                .policies()
+                .iter()
+                .map(|policy| format!("{} ({})", policy.name, policy.mode.as_str()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            "Command control policies apply to this connection"
+        );
+    }
+    let chain = resolve_ssh_chain(
         services,
         target.id,
         Some(&user_info.username),
         Some((username, authorized.account)),
     )
-    .await
+    .await?;
+    Ok(ApprovedSshConnection { chain, controls })
 }
 
 #[derive(Debug)]
@@ -330,6 +371,13 @@ pub enum RCEvent {
     ForwardedStreamlocal(Uuid, ForwardedStreamlocalParams),
     ForwardedAgent(Uuid),
     X11(Uuid, String, u32),
+    /// A command control policy refused something asked for on a channel. With `ends`, the
+    /// channel was opened to run it and is being closed.
+    Refused {
+        channel: Uuid,
+        reason: String,
+        ends: bool,
+    },
 }
 
 impl RCEvent {
@@ -345,7 +393,8 @@ impl RCEvent {
             | Self::Close(channel)
             | Self::ExitStatus(channel, _)
             | Self::ExitSignal { channel, .. }
-            | Self::ExtendedData { channel, .. } => Some(*channel),
+            | Self::ExtendedData { channel, .. }
+            | Self::Refused { channel, .. } => Some(*channel),
             // The Forwarded*/X11 variants carry a channel id but *establish*
             // the channel — they must not wait for their own open to resolve.
             Self::State(_)
@@ -381,7 +430,8 @@ enum ChannelOpen {
 
 #[derive(Clone, Debug)]
 pub enum RCCommand {
-    Connect(Vec<TargetSSHOptions>),
+    /// Connect through the chain, and hold what the connection does to the restrictions.
+    Connect(Vec<TargetSSHOptions>, ConnectionControls),
     /// Connects as far as the last hop's host key, reports it and stops before
     /// authenticating to that hop. Jump hosts before it are still
     /// authenticated, and `requested_by` names who asked in the key ID of a
@@ -442,6 +492,8 @@ pub struct RemoteClient {
     pending_streamlocal_forwards: Vec<String>,
     forward_requests: UnboundedSender<ForwardRequest>,
     state: RCState,
+    /// Set with the connection; nothing reaches the target without it.
+    controls: Option<ConnectionControls>,
     abort_rx: UnboundedReceiver<()>,
     connecting: Option<JoinHandle<()>>,
     inner_event_rx: UnboundedReceiver<InnerEvent>,
@@ -475,6 +527,7 @@ impl RemoteClient {
             pending_streamlocal_forwards: vec![],
             forward_requests,
             state: RCState::NotInitialized,
+            controls: None,
             inner_event_rx,
             inner_event_tx: inner_event_tx.clone(),
             child_tasks: vec![],
@@ -556,7 +609,15 @@ impl RemoteClient {
         op: ChannelOperation,
         reply: &mut Option<RCCommandReply>,
     ) -> Result<(), SshClientError> {
-        if self.state != RCState::Connected {
+        let sending = self.state == RCState::Connected;
+        let refused = request_of(&op)
+            .and_then(|request| self.admit(sending, Some(channel_id), &request).err());
+        if let Some(refusal) = refused {
+            self.refuse_channel_op(channel_id, &op, refusal, reply)
+                .await;
+            return Ok(());
+        }
+        if !sending {
             self.pending_ops.push((channel_id, op));
             return Ok(());
         }
@@ -590,6 +651,98 @@ impl RemoteClient {
             }
         }
         Ok(())
+    }
+
+    /// Whether the connection's control policies let `request` reach the target. Each request
+    /// is decided once: as it is sent, or, for one still waiting for the connection, as soon
+    /// as the answer is known to be no.
+    fn admit(
+        &self,
+        sending: bool,
+        channel: Option<Uuid>,
+        request: &SshRequest<'_>,
+    ) -> Result<(), ControlRefusal> {
+        match &self.controls {
+            Some(controls) if sending || controls.refused_by(request).is_some() => {
+                controls.admit(self.id.0, channel, request)
+            }
+            // Still waiting: decided when it is sent.
+            Some(_) => Ok(()),
+            None if sending => Err(ControlRefusal(
+                "Warpgate does not know what this connection may do, so it refused the request."
+                    .into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the target may open a channel towards the client for `request`. Only a refusal
+    /// is recorded here: what asked for the channel was already decided on.
+    fn target_may_open(&self, request: &SshRequest<'_>) -> bool {
+        self.controls.as_ref().is_some_and(|controls| {
+            controls.refused_by(request).is_none()
+                || controls.admit(self.id.0, None, request).is_ok()
+        })
+    }
+
+    /// Turn down a channel operation a control policy refused, so that whoever asked is not
+    /// left waiting for it.
+    async fn refuse_channel_op(
+        &mut self,
+        channel_id: Uuid,
+        op: &ChannelOperation,
+        refusal: ControlRefusal,
+        reply: &mut Option<RCCommandReply>,
+    ) {
+        let reason = refusal.0;
+        match op {
+            ChannelOperation::OpenDirectTCPIP(_)
+            | ChannelOperation::OpenDirectStreamlocal(_)
+            | ChannelOperation::OpenX11(..) => {
+                if let Some(reply) = reply.take() {
+                    let _ = reply.send(Err(SshClientError::RefusedByPolicy(reason)));
+                } else {
+                    // It was accepted while it waited for the connection.
+                    let _ = self.tx.send(RCEvent::Close(channel_id)).await;
+                }
+            }
+            // The channel was opened to run this: say why, and end it.
+            ChannelOperation::RequestShell
+            | ChannelOperation::RequestExec(_)
+            | ChannelOperation::RequestSubsystem(_) => {
+                let _ = self
+                    .tx
+                    .send(RCEvent::Refused {
+                        channel: channel_id,
+                        reason,
+                        ends: true,
+                    })
+                    .await;
+                if self.state == RCState::Connected {
+                    // Through the channel's queue, behind what is already in it.
+                    if let Some(pipe) = self.channel_pipes.lock().await.get(&channel_id) {
+                        let _ = pipe.send(ChannelOperation::Close);
+                    }
+                } else {
+                    // The target never hears of the channel.
+                    self.pending_ops.retain(|(id, _)| *id != channel_id);
+                    let _ = self.tx.send(RCEvent::Close(channel_id)).await;
+                }
+            }
+            // Only the target is not asked; the session goes on without it.
+            ChannelOperation::RequestX11(_) | ChannelOperation::AgentForward => {
+                let _ = self
+                    .tx
+                    .send(RCEvent::Refused {
+                        channel: channel_id,
+                        reason,
+                        ends: false,
+                    })
+                    .await;
+            }
+            // Clients send environment variables unasked, so nothing is said about those.
+            _ => {}
+        }
     }
 
     pub fn start(mut self) -> io::Result<JoinHandle<anyhow::Result<()>>> {
@@ -668,29 +821,50 @@ impl RemoteClient {
                     }
                     ClientHandlerEvent::ForwardedTcpIp(channel, params) => {
                         info!("New forwarded connection: {params:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self.tx.send(RCEvent::ForwardedTcpIp(id, params)).await;
+                        let request = SshRequest::RemoteForward {
+                            address: &params.connected_address,
+                            port: params.connected_port,
+                        };
+                        if self.target_may_open(&request) {
+                            let id = self.setup_server_initiated_channel(channel).await?;
+                            let _ = self.tx.send(RCEvent::ForwardedTcpIp(id, params)).await;
+                        } else {
+                            let _ = channel.close().await;
+                        }
                     }
                     ClientHandlerEvent::ForwardedStreamlocal(channel, params) => {
                         info!("New forwarded socket connection: {params:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self
-                            .tx
-                            .send(RCEvent::ForwardedStreamlocal(id, params))
-                            .await;
+                        let request = SshRequest::RemoteSocketForward(&params.socket_path);
+                        if self.target_may_open(&request) {
+                            let id = self.setup_server_initiated_channel(channel).await?;
+                            let _ = self
+                                .tx
+                                .send(RCEvent::ForwardedStreamlocal(id, params))
+                                .await;
+                        } else {
+                            let _ = channel.close().await;
+                        }
                     }
                     ClientHandlerEvent::ForwardedAgent(channel) => {
                         info!("New forwarded agent connection");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self.tx.send(RCEvent::ForwardedAgent(id)).await;
+                        if self.target_may_open(&SshRequest::AgentForward) {
+                            let id = self.setup_server_initiated_channel(channel).await?;
+                            let _ = self.tx.send(RCEvent::ForwardedAgent(id)).await;
+                        } else {
+                            let _ = channel.close().await;
+                        }
                     }
                     ClientHandlerEvent::X11(channel, originator_address, originator_port) => {
                         info!("New X11 connection from {originator_address}:{originator_port:?}");
-                        let id = self.setup_server_initiated_channel(channel).await?;
-                        let _ = self
-                            .tx
-                            .send(RCEvent::X11(id, originator_address, originator_port))
-                            .await;
+                        if self.target_may_open(&SshRequest::X11) {
+                            let id = self.setup_server_initiated_channel(channel).await?;
+                            let _ = self
+                                .tx
+                                .send(RCEvent::X11(id, originator_address, originator_port))
+                                .await;
+                        } else {
+                            let _ = channel.close().await;
+                        }
                     }
                     event => {
                         error!(?event, "Unhandled client handler event");
@@ -728,7 +902,8 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) -> Result<bool, SshClientError> {
         match cmd {
-            RCCommand::Connect(chain) => {
+            RCCommand::Connect(chain, controls) => {
+                self.controls = Some(controls);
                 let connector = self.connector(None);
                 self.spawn_connection(async move { connector.connect_chain(chain, false).await });
             }
@@ -1477,6 +1652,14 @@ impl RemoteClient {
     }
 
     fn tcpip_forward(&mut self, address: String, port: u32, reply: &mut Option<RCCommandReply>) {
+        let request = SshRequest::RemoteForward {
+            address: &address,
+            port,
+        };
+        if let Err(refusal) = self.admit(self.session.is_some(), None, &request) {
+            refuse_forward(refusal, reply);
+            return;
+        }
         if let Some(session) = self.session.clone() {
             self.queue_forward_request(
                 async move { session.tcpip_forward(address, port).await.map(drop) },
@@ -1505,6 +1688,11 @@ impl RemoteClient {
     }
 
     fn streamlocal_forward(&mut self, socket_path: String, reply: &mut Option<RCCommandReply>) {
+        let request = SshRequest::RemoteSocketForward(&socket_path);
+        if let Err(refusal) = self.admit(self.session.is_some(), None, &request) {
+            refuse_forward(refusal, reply);
+            return;
+        }
         if let Some(session) = self.session.clone() {
             self.queue_forward_request(
                 async move { session.streamlocal_forward(socket_path).await },
@@ -1550,6 +1738,13 @@ impl RemoteClient {
 
     async fn _on_disconnect(&mut self) {
         self.set_disconnected().await;
+    }
+}
+
+/// Answer a refused forwarding request. One already acknowledged is simply never made.
+fn refuse_forward(refusal: ControlRefusal, reply: &mut Option<RCCommandReply>) {
+    if let Some(reply) = reply.take() {
+        let _ = reply.send(Err(SshClientError::RefusedByPolicy(refusal.0)));
     }
 }
 

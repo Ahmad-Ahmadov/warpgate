@@ -4,6 +4,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, TransactionSession,
     TransactionTrait,
 };
+use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::{
     ProviderId, RoleId, RowId, SSHTargetAuth, SecretResolver, SshClientKeyId, StoredSecrets,
@@ -24,6 +25,7 @@ use super::ssh_client_keys::{self, KeyMaterial, SshClientKeyDataRequest};
 use super::target_groups::{self, TargetGroupDataRequest};
 use super::targets::{self, Names, RoleAssignmentChange, TargetDataRequest};
 use super::{Actor, AdmittedSessions, OwnedEntity, ResourceError, set_owner};
+use crate::control_policy;
 
 /// The rows a plan is computed against, with references by name. Inline
 /// credentials come back as stored
@@ -132,6 +134,15 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
         return Err(ApplyError::Stale);
     }
 
+    // A target's group decides which command control policies cover it, so moves are
+    // recorded once the writes are committed.
+    let groups_before: HashMap<TargetId, Option<TargetGroupId>> = Target::Entity::find()
+        .all(&txn)
+        .await?
+        .into_iter()
+        .map(|target| (target.id, target.group_id))
+        .collect();
+
     let actor = Actor::Provider(provider);
     let references = References::new(desired, &current);
     let mut ids = Ids {
@@ -223,6 +234,25 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
     }
 
     txn.commit().await?;
+    for ((kind, _), id) in &ids.written {
+        if *kind != ResourceKind::Target {
+            continue;
+        }
+        let Some(previous) = groups_before.get(&TargetId(*id)) else {
+            continue;
+        };
+        // The apply is committed either way.
+        match Target::Entity::find_by_id(TargetId(*id)).one(db).await {
+            Ok(Some(target)) => {
+                control_policy::audit_target_moved(db, &target, previous.map(|id| id.0), None)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "Could not check which control policies a target move affects");
+            }
+        }
+    }
     Ok(Applied {
         entries,
         role_assignments,

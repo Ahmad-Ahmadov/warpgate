@@ -12,7 +12,7 @@ import os
 import time
 import subprocess
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Set
+from typing import Callable, Dict, Optional, Set, Tuple
 from json import load
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +33,8 @@ class AdminApiTestCase:
     permission: Optional[str]
     call: Callable[[sdk.DefaultApi, Dict[str, object]], sdk.ApiResponse]
     expected_statuses: Set[int]
+    # Permissions that admit as well as `permission` does.
+    also_admitted_by: Tuple[str, ...] = ()
 
 
 @contextlib.contextmanager
@@ -1038,6 +1040,273 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         expected_statuses={200},
     ),
     AdminApiTestCase(
+        id="list_control_policies",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_control_policies_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="create_control_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.create_control_policy_with_http_info(
+            sdk.ControlPolicyDataRequest(
+                name=f"control-{uuid4()}",
+                user_id=r["user_id"],
+                ssh=sdk.SshControlRules(
+                    exec=sdk.SshExecControl(),
+                    forwarding=sdk.SshForwardingControl(),
+                ),
+            )
+        ),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="update_control_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.update_control_policy_with_http_info(
+            str(uuid4()),
+            sdk.ControlPolicyDataRequest(name=f"control-{uuid4()}"),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_control_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.delete_control_policy_with_http_info(str(uuid4())),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="evaluate_control_policies",
+        permission="access_roles_assign",
+        call=lambda api, r: api.evaluate_control_policies_with_http_info(
+            sdk.ControlEvaluationRequest(
+                user_id=r["user_id"],
+                target_id=r["target_id"],
+                request=sdk.SshRequestKind.SHELL,
+            )
+        ),
+        expected_statuses={200},
+    ),
+    # Made-up IDs: what is checked is who gets past the permission check.
+    AdminApiTestCase(
+        id="list_target_accounts",
+        permission="targets_edit",
+        call=lambda api, r: api.list_target_accounts_with_http_info(r["target_id"]),
+        expected_statuses={200},
+        also_admitted_by=("access_roles_assign",),
+    ),
+    AdminApiTestCase(
+        id="create_target_account",
+        permission="targets_edit",
+        call=lambda api, r: api.create_target_account_with_http_info(
+            str(uuid4()),
+            sdk.TargetAccountDataRequest(
+                kind=sdk.TargetAccountKind.LOCAL,
+                name="deploy",
+                auth_method=sdk.TargetAccountAuthMethod.TYPED_PASSWORD,
+            ),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="update_target_account",
+        permission="targets_edit",
+        call=lambda api, r: api.update_target_account_with_http_info(
+            str(uuid4()),
+            str(uuid4()),
+            sdk.TargetAccountDataRequest(
+                kind=sdk.TargetAccountKind.LOCAL,
+                name="deploy",
+                auth_method=sdk.TargetAccountAuthMethod.TYPED_PASSWORD,
+            ),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_target_account",
+        permission="targets_edit",
+        call=lambda api, r: api.delete_target_account_with_http_info(
+            str(uuid4()), str(uuid4())
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="list_access_assignments",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_access_assignments_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="get_access_assignment_options",
+        permission="access_roles_assign",
+        call=lambda api, r: api.get_access_assignment_options_with_http_info(
+            r["user_id"], r["target_id"]
+        ),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="create_access_assignment",
+        permission="access_roles_assign",
+        call=lambda api, r: api.create_access_assignment_with_http_info(
+            sdk.CreateAccessAssignmentRequest(
+                user_id=str(uuid4()), target_id=str(uuid4())
+            ),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="update_access_assignment",
+        permission="access_roles_assign",
+        call=lambda api, r: api.update_access_assignment_with_http_info(
+            str(uuid4()),
+            sdk.UpdateAccessAssignmentRequest(enabled=True),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_access_assignment",
+        permission="access_roles_assign",
+        call=lambda api, r: api.delete_access_assignment_with_http_info(str(uuid4())),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="bulk_update_access_assignments",
+        permission="access_roles_assign",
+        call=lambda api, r: api.bulk_update_access_assignments_with_http_info(
+            sdk.BulkAccessAssignmentRequest(
+                ids=[str(uuid4())],
+                action=sdk.AccessAssignmentBulkAction.DISABLE,
+                dry_run=True,
+            ),
+        ),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="list_access_groups",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_access_groups_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="list_access_group_grants",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_access_group_grants_with_http_info(r["role_id"]),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="create_access_group_grant",
+        permission="access_roles_assign",
+        call=lambda api, r: api.create_access_group_grant_with_http_info(
+            str(uuid4()),
+            sdk.CreateAccessGroupGrantRequest(target_id=str(uuid4())),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_access_group_grant",
+        permission="access_roles_assign",
+        call=lambda api, r: api.delete_access_group_grant_with_http_info(
+            str(uuid4()), str(uuid4())
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="exclude_from_access_group_grant",
+        permission="access_roles_assign",
+        call=lambda api, r: api.exclude_from_access_group_grant_with_http_info(
+            str(uuid4()),
+            sdk.ExcludeFromGrantRequest(user_id=str(uuid4())),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_access_group_exclusion",
+        permission="access_roles_assign",
+        call=lambda api, r: api.delete_access_group_exclusion_with_http_info(
+            str(uuid4())
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="list_access_migration_reviews",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_access_migration_reviews_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="confirm_access_migration_review",
+        permission="access_roles_assign",
+        call=lambda api, r: api.confirm_access_migration_review_with_http_info(
+            str(uuid4()),
+            sdk.ConfirmMigrationReviewRequest(),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="reject_access_migration_review",
+        permission="access_roles_assign",
+        call=lambda api, r: api.reject_access_migration_review_with_http_info(
+            str(uuid4()),
+            sdk.RejectMigrationReviewRequest(),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="list_access_policies",
+        permission="access_roles_assign",
+        call=lambda api, r: api.list_access_policies_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
+        id="create_access_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.create_access_policy_with_http_info(
+            sdk.AccessPolicyDataRequest(
+                name=f"policy-{uuid4()}",
+                rules=sdk.AccessRules(
+                    timezone="UTC",
+                    windows=[],
+                    outside=sdk.AccessRuleAction.DENY,
+                    approval=sdk.AccessRuleApproval(
+                        approver_user_ids=[], approver_role_ids=[]
+                    ),
+                ),
+            ),
+        ),
+        expected_statuses={400},
+    ),
+    AdminApiTestCase(
+        id="update_access_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.update_access_policy_with_http_info(
+            str(uuid4()),
+            sdk.AccessPolicyDataRequest(
+                name=f"policy-{uuid4()}",
+                rules=sdk.AccessRules(
+                    timezone="UTC",
+                    windows=[],
+                    outside=sdk.AccessRuleAction.DENY,
+                    approval=sdk.AccessRuleApproval(
+                        approver_user_ids=[], approver_role_ids=[]
+                    ),
+                ),
+            ),
+        ),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="delete_access_policy",
+        permission="access_roles_assign",
+        call=lambda api, r: api.delete_access_policy_with_http_info(str(uuid4())),
+        expected_statuses={404},
+    ),
+    AdminApiTestCase(
+        id="list_access_approvals",
+        permission="approve_sessions",
+        call=lambda api, r: api.list_access_approvals_with_http_info(),
+        expected_statuses={200},
+    ),
+    AdminApiTestCase(
         id="delete_role",
         permission="access_roles_delete",
         call=lambda api, r: api.delete_role_with_http_info(r["role_id"]),
@@ -1324,6 +1593,7 @@ def test_admin_api_permission_enforcement(
             admin_client,
             {
                 **{k: not v if isinstance(v, bool) else v for k, v in allow_payload.items()},
+                **{permission: False for permission in case.also_admitted_by},
                 "name": f"denied-{uuid4()}",
             },
         )

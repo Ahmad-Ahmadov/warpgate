@@ -700,7 +700,7 @@ impl ServerSession {
     fn forward_request(&self, command: RCCommand, reply: oneshot::Sender<bool>) {
         self.send_command_with_reply(command, move |result| async move {
             if let Err(error) = &result {
-                warn!(?error, "Target refused a forwarding request");
+                warn!(?error, "A forwarding request was refused");
             }
             let _ = reply.send(result.is_ok());
         });
