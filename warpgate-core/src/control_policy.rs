@@ -27,8 +27,8 @@ use time::OffsetDateTime;
 use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::{
-    ControlPolicyKind, ControlPolicyMode, RoleId, RuleRefusal, SshControlRules, SshRequest,
-    TargetGroupId, TargetId, UserId, UserSessionId,
+    ControlPolicyKind, ControlPolicyMode, RoleId, RuleRefusal, SftpAccess, SshControlRules,
+    SshRequest, TargetGroupId, TargetId, UserId, UserSessionId,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_db_entities::{
@@ -116,6 +116,16 @@ impl AppliedControlPolicy {
             .map_or(Err(RuleRefusal::NotAllowed), |rules| {
                 rules.decide(request, posix_shell)
             })
+    }
+
+    /// What this policy says about a file operation that does all of `checks`.
+    pub fn decide_files(&self, checks: &[(SftpAccess, Option<&[u8]>)]) -> Result<(), RuleRefusal> {
+        let Some(rules) = &self.rules else {
+            return Err(RuleRefusal::NotAllowed);
+        };
+        checks
+            .iter()
+            .try_for_each(|&(access, path)| rules.decide_file(access, path))
     }
 }
 
@@ -236,11 +246,90 @@ impl ConnectionControls {
         self.check(request)
     }
 
+    /// The policies holding file transfer to something.
+    fn file_policies(&self) -> impl Iterator<Item = &AppliedControlPolicy> {
+        self.policies.iter().filter(|policy| {
+            policy
+                .rules
+                .as_ref()
+                .is_some_and(SshControlRules::limits_sftp)
+        })
+    }
+
+    /// Whether any policy, enforced or monitored, holds file transfer to something.
+    pub fn limits_sftp(&self) -> bool {
+        self.file_policies().next().is_some()
+    }
+
+    /// Whether such a policy is enforced, so that file transfer can be refused.
+    pub fn enforces_sftp_limits(&self) -> bool {
+        self.file_policies()
+            .any(|policy| policy.mode == ControlPolicyMode::Enforce)
+    }
+
+    /// Whether judging a file operation needs to know where its paths lead.
+    pub fn limits_sftp_paths(&self) -> bool {
+        self.file_policies().any(|policy| {
+            policy.rules.as_ref().is_some_and(|rules| {
+                !rules.sftp_paths.is_empty() || !rules.sftp_denied_paths.is_empty()
+            })
+        })
+    }
+
+    /// The policies that do not allow a file operation doing all of `checks`: the first
+    /// enforced one, and every monitored one. Records nothing.
+    pub fn file_refusals(
+        &self,
+        checks: &[(SftpAccess, Option<&[u8]>)],
+    ) -> Vec<(&AppliedControlPolicy, RuleRefusal)> {
+        let mut enforced = false;
+        self.file_policies()
+            .filter_map(|policy| {
+                let why = policy.decide_files(checks).err()?;
+                if policy.mode == ControlPolicyMode::Enforce
+                    && std::mem::replace(&mut enforced, true)
+                {
+                    return None;
+                }
+                Some((policy, why))
+            })
+            .collect()
+    }
+
+    /// Record one of [`Self::file_refusals`]. `detail` says what was done to which paths,
+    /// never what is in a file.
+    pub fn record_file_refusal(
+        &self,
+        session_id: Uuid,
+        channel: Uuid,
+        detail: String,
+        policy: &AppliedControlPolicy,
+    ) {
+        self.emit_refusal(session_id, Some(channel), "sftp", Some(detail), policy);
+    }
+
     fn record(
         &self,
         session_id: Uuid,
         channel: Option<Uuid>,
         request: &SshRequest<'_>,
+        policy: &AppliedControlPolicy,
+    ) {
+        self.emit_refusal(
+            session_id,
+            channel,
+            request.kind().as_str(),
+            request.recordable_detail(),
+            policy,
+        );
+    }
+
+    fn emit_refusal(
+        &self,
+        session_id: Uuid,
+        channel: Option<Uuid>,
+        request: &str,
+        detail: Option<String>,
         policy: &AppliedControlPolicy,
     ) {
         AuditEvent::CommandControlRefused {
@@ -251,8 +340,8 @@ impl ConnectionControls {
             target_name: self.subject.target_name.clone(),
             account: self.subject.account.clone(),
             channel_id: channel,
-            request: request.kind().as_str().to_owned(),
-            detail: request.recordable_detail(),
+            request: request.to_owned(),
+            detail,
             policy_id: policy.id,
             policy_name: policy.name.clone(),
             enforced: policy.mode == ControlPolicyMode::Enforce,
@@ -833,6 +922,56 @@ mod combination_tests {
                 "{command:?}"
             );
         }
+    }
+
+    #[test]
+    fn file_operations_have_to_pass_every_policy() {
+        let files = |read_only, paths: &[&str]| SshControlRules {
+            sftp: true,
+            sftp_read_only: read_only,
+            sftp_paths: paths.iter().map(|&p| p.to_owned()).collect(),
+            ..Default::default()
+        };
+        let controls = ConnectionControls::new(
+            subject(),
+            vec![
+                policy(
+                    "a",
+                    ControlPolicyMode::Enforce,
+                    Some(files(false, &["/srv"])),
+                ),
+                policy("b", ControlPolicyMode::Enforce, Some(files(true, &[]))),
+                policy(
+                    "c",
+                    ControlPolicyMode::Monitor,
+                    Some(files(false, &["/tmp"])),
+                ),
+            ],
+        );
+        assert!(controls.limits_sftp() && controls.enforces_sftp_limits());
+        assert!(controls.limits_sftp_paths());
+        let names = |access, path: &str| {
+            controls
+                .file_refusals(&[(access, Some(path.as_bytes()))])
+                .into_iter()
+                .map(|(policy, _)| policy.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(SftpAccess::Read, "/srv/x"), ["c"]);
+        assert_eq!(names(SftpAccess::Write, "/srv/x"), ["b", "c"]);
+        assert_eq!(names(SftpAccess::Read, "/etc/x"), ["a", "c"]);
+        // Only the first enforced policy is named.
+        assert_eq!(names(SftpAccess::Write, "/etc/x"), ["a", "c"]);
+
+        let unlimited = ConnectionControls::new(
+            subject(),
+            vec![policy(
+                "a",
+                ControlPolicyMode::Enforce,
+                Some(files(false, &[])),
+            )],
+        );
+        assert!(!unlimited.limits_sftp());
     }
 
     fn policy(

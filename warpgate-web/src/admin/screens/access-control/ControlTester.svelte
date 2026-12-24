@@ -70,6 +70,18 @@
         },
         { value: SshRequestKind.AgentForward, label: 'Forward the SSH agent' },
         { value: SshRequestKind.X11, label: 'Forward X11' },
+        {
+            value: SshRequestKind.SftpRead,
+            label: 'Read a path over SFTP',
+            needs: 'Path',
+            placeholder: '/srv/app/config.yml',
+        },
+        {
+            value: SshRequestKind.SftpWrite,
+            label: 'Change a path over SFTP',
+            needs: 'Path',
+            placeholder: '/srv/app/config.yml',
+        },
     ]
 
     let userId = $state('')
@@ -205,6 +217,12 @@
                 bind:value
                 placeholder={kind.placeholder}
             />
+        {/if}
+        {#if kind?.needs === 'Path'}
+            <p class="hint">
+                Give the path links lead to: on a connection they are followed
+                before the path is judged.
+            </p>
         {/if}
 
         {#if failure}

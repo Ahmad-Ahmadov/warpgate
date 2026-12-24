@@ -3,6 +3,7 @@ mod channel_direct_tcpip;
 mod channel_session;
 mod error;
 mod handler;
+mod sftp_gate;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey};
 use russh::{MethodKind, Preferred, Sig, kex, mac};
 use serde::Serialize;
+use sftp_gate::FileChannel;
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
@@ -898,7 +900,8 @@ impl RemoteClient {
         let (tx, rx) = unbounded_channel();
         self.channel_pipes.lock().await.insert(id, tx);
 
-        let session_channel = SessionChannel::new(channel, id, rx, self.tx.clone(), self.id);
+        // Opened by the target, so nothing is asked to run on it.
+        let session_channel = SessionChannel::new(channel, id, rx, self.tx.clone(), self.id, None);
 
         self.child_tasks.push(
             tokio::task::Builder::new()
@@ -1595,6 +1598,10 @@ impl RemoteClient {
         let channel_pipes = self.channel_pipes.clone();
         let events_tx = self.tx.clone();
         let session_id = self.id;
+        let files = self
+            .controls
+            .as_ref()
+            .and_then(|controls| FileChannel::new(controls, session_id.0, channel_id));
 
         let task = async move {
             let is_session = matches!(op, ChannelOpen::Session);
@@ -1634,7 +1641,7 @@ impl RemoteClient {
             }
 
             if is_session {
-                SessionChannel::new(channel, channel_id, ops_rx, events_tx, session_id)
+                SessionChannel::new(channel, channel_id, ops_rx, events_tx, session_id, files)
                     .run()
                     .await
             } else {

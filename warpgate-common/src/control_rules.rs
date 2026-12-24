@@ -31,6 +31,7 @@ pub const MAX_CONTROL_COMMANDS: usize = 200;
 pub const MAX_CONTROL_COMMAND_LENGTH: usize = 4096;
 pub const MAX_CONTROL_ENV_NAMES: usize = 100;
 pub const MAX_CONTROL_ENV_NAME_LENGTH: usize = 256;
+pub const MAX_CONTROL_PATHS: usize = 100;
 
 /// What kind of target a control policy restricts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Enum)]
@@ -172,6 +173,10 @@ pub enum RuleRefusal {
     Privilege,
     /// What would run as another user cannot be told, to hold it against the denied list.
     HiddenCommand,
+    SftpReadOnly,
+    SftpPath,
+    /// A file operation whose effect cannot be checked against the limits.
+    SftpUnsupported,
 }
 
 impl RuleRefusal {
@@ -205,6 +210,11 @@ impl fmt::Display for RuleRefusal {
                 "what it would run as another user cannot be checked against the denied list; \
                  write it as `sudo -n <command>`",
             ),
+            Self::SftpReadOnly => f.write_str("only reading files is allowed"),
+            Self::SftpPath => f.write_str("the path is outside what is allowed"),
+            Self::SftpUnsupported => {
+                f.write_str("this file operation cannot be checked against the limits")
+            }
         }
     }
 }
@@ -577,6 +587,20 @@ pub struct SshControlRules {
     /// File transfer over the SFTP subsystem. Other subsystems are always refused.
     #[oai(default)]
     pub sftp: bool,
+    /// SFTP may only read: nothing is uploaded, changed, moved or removed.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub sftp_read_only: bool,
+    /// The only directories and files SFTP may touch, as absolute paths; anywhere if empty.
+    /// Links are followed on the target first, so a path is judged by where it leads.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sftp_paths: Vec<String>,
+    /// Directories and files SFTP may not touch, also inside the allowed ones. Compared with
+    /// the case as written.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sftp_denied_paths: Vec<String>,
     pub forwarding: SshForwardingControl,
     /// Environment variables the client may set: a name, or the start of one followed by `*`.
     #[oai(default)]
@@ -594,10 +618,37 @@ impl Default for SshControlRules {
             shell: false,
             exec: SshExecControl::default(),
             sftp: false,
+            sftp_read_only: false,
+            sftp_paths: Vec::new(),
+            sftp_denied_paths: Vec::new(),
             forwarding: SshForwardingControl::default(),
             env: Vec::new(),
         }
     }
+}
+
+/// What a file operation does to a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SftpAccess {
+    Read,
+    Write,
+    /// Moving or removing the entry, which takes along everything under it.
+    Replace,
+    /// Anything that cannot be checked, such as making a symbolic link.
+    Other,
+}
+
+/// `path` without trailing slashes; the root is empty.
+fn trimmed(path: &[u8]) -> &[u8] {
+    let end = path.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
+    path.get(..end).unwrap_or_default()
+}
+
+/// Whether `path` is `directory` or somewhere under it.
+fn within(path: &[u8], directory: &[u8]) -> bool {
+    trimmed(path)
+        .strip_prefix(trimmed(directory))
+        .is_some_and(|rest| rest.first().is_none_or(|&b| b == b'/'))
 }
 
 /// The kinds of request a control policy decides on.
@@ -625,6 +676,12 @@ pub enum SshRequestKind {
     X11,
     #[oai(rename = "agent_forward")]
     AgentForward,
+    /// Reading a file or directory over SFTP, by the path links lead to.
+    #[oai(rename = "sftp_read")]
+    SftpRead,
+    /// Changing one.
+    #[oai(rename = "sftp_write")]
+    SftpWrite,
 }
 
 impl SshRequestKind {
@@ -640,6 +697,8 @@ impl SshRequestKind {
             Self::RemoteSocketForward => "remote_socket_forward",
             Self::X11 => "x11",
             Self::AgentForward => "agent_forward",
+            Self::SftpRead => "sftp_read",
+            Self::SftpWrite => "sftp_write",
         }
     }
 }
@@ -666,6 +725,8 @@ pub enum SshRequest<'a> {
     RemoteSocketForward(&'a str),
     X11,
     AgentForward,
+    SftpRead(&'a str),
+    SftpWrite(&'a str),
 }
 
 impl<'a> SshRequest<'a> {
@@ -692,6 +753,8 @@ impl<'a> SshRequest<'a> {
             SshRequestKind::RemoteSocketForward => Self::RemoteSocketForward(destination),
             SshRequestKind::X11 => Self::X11,
             SshRequestKind::AgentForward => Self::AgentForward,
+            SshRequestKind::SftpRead => Self::SftpRead(required()?),
+            SshRequestKind::SftpWrite => Self::SftpWrite(required()?),
         })
     }
 
@@ -707,6 +770,8 @@ impl<'a> SshRequest<'a> {
             Self::RemoteSocketForward(_) => SshRequestKind::RemoteSocketForward,
             Self::X11 => SshRequestKind::X11,
             Self::AgentForward => SshRequestKind::AgentForward,
+            Self::SftpRead(_) => SshRequestKind::SftpRead,
+            Self::SftpWrite(_) => SshRequestKind::SftpWrite,
         }
     }
 
@@ -718,9 +783,10 @@ impl<'a> SshRequest<'a> {
             Self::Subsystem(name) | Self::Env(name) => Some(name.to_owned()),
             Self::LocalForward { host, port } => Some(format!("{host}:{port}")),
             Self::RemoteForward { address, port } => Some(format!("{address}:{port}")),
-            Self::LocalSocketForward(path) | Self::RemoteSocketForward(path) => {
-                Some(path.to_owned())
-            }
+            Self::LocalSocketForward(path)
+            | Self::RemoteSocketForward(path)
+            | Self::SftpRead(path)
+            | Self::SftpWrite(path) => Some(path.to_owned()),
         }
     }
 
@@ -739,6 +805,8 @@ impl<'a> SshRequest<'a> {
             Self::RemoteForward { .. } => "remote port forwarding".to_owned(),
             Self::X11 => "X11 forwarding".to_owned(),
             Self::AgentForward => "SSH agent forwarding".to_owned(),
+            Self::SftpRead(_) => "reading this path over SFTP".to_owned(),
+            Self::SftpWrite(_) => "changing this path over SFTP".to_owned(),
         }
     }
 }
@@ -772,12 +840,91 @@ impl SshControlRules {
             }
             SshRequest::X11 => self.forwarding.x11,
             SshRequest::AgentForward => self.forwarding.agent,
+            SshRequest::SftpRead(path) | SshRequest::SftpWrite(path) => {
+                if !self.sftp {
+                    return Err(RuleRefusal::NotAllowed);
+                }
+                let access = if matches!(request, SshRequest::SftpRead(_)) {
+                    SftpAccess::Read
+                } else {
+                    SftpAccess::Write
+                };
+                return self
+                    .decide_file(access, Some(path.as_bytes()))
+                    .map(|()| None);
+            }
         };
         if allowed {
             Ok(None)
         } else {
             Err(RuleRefusal::NotAllowed)
         }
+    }
+
+    /// Whether file transfer is allowed but held to something.
+    pub fn limits_sftp(&self) -> bool {
+        self.sftp
+            && (self.sftp_read_only
+                || !self.sftp_paths.is_empty()
+                || !self.sftp_denied_paths.is_empty())
+    }
+
+    /// Whether the SFTP limits allow `access` to `path`, which is absolute and has no links
+    /// left in it. Without a path only what is done is judged.
+    pub fn decide_file(&self, access: SftpAccess, path: Option<&[u8]>) -> Result<(), RuleRefusal> {
+        match access {
+            SftpAccess::Other if self.limits_sftp() => return Err(RuleRefusal::SftpUnsupported),
+            SftpAccess::Write | SftpAccess::Replace if self.sftp_read_only => {
+                return Err(RuleRefusal::SftpReadOnly);
+            }
+            _ => {}
+        }
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let denied = self.sftp_denied_paths.iter().any(|denied| {
+            within(path, denied.as_bytes())
+                // Moving a directory above a denied one would take it somewhere allowed.
+                || (access == SftpAccess::Replace && within(denied.as_bytes(), path))
+        });
+        let allowed = self.sftp_paths.is_empty()
+            || self
+                .sftp_paths
+                .iter()
+                .any(|allowed| within(path, allowed.as_bytes()));
+        if denied || !allowed {
+            Err(RuleRefusal::SftpPath)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_paths(&self) -> Result<(), String> {
+        let limited = self.sftp_read_only
+            || !self.sftp_paths.is_empty()
+            || !self.sftp_denied_paths.is_empty();
+        if limited && !self.sftp {
+            return Err("SFTP limits need SFTP to be allowed.".into());
+        }
+        for paths in [&self.sftp_paths, &self.sftp_denied_paths] {
+            if paths.len() > MAX_CONTROL_PATHS {
+                return Err(format!("A list holds up to {MAX_CONTROL_PATHS} paths."));
+            }
+            for path in paths {
+                let malformed = !path.starts_with('/')
+                    || path.len() > MAX_CONTROL_COMMAND_LENGTH
+                    || path.chars().any(char::is_control)
+                    || path.split('/').any(|part| part == "." || part == "..");
+                if malformed {
+                    return Err(
+                        "A path starts with \"/\" and is written out in full, without \".\" or \
+                         \"..\"."
+                            .into(),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rules as they were stored. `None` if they cannot be read in full.
@@ -824,6 +971,7 @@ impl SshControlRules {
             return Err("sudo needs commands to run: change the command mode.".into());
         }
         self.validate_patterns()?;
+        self.validate_paths()?;
         // A denied command is held against the words of what is read, so where commands are
         // read it has to be readable itself, or it would silently match nothing.
         if (self.exec.reads_commands() || !self.exec.denied_programs.is_empty())
@@ -961,11 +1109,22 @@ impl SshControlRules {
         } else {
             forwarding.join(", ")
         };
+        let mut sftp = allowed(self.sftp).to_owned();
+        if self.sftp_read_only {
+            sftp.push_str(", read-only");
+        }
+        for (count, what) in [
+            (self.sftp_paths.len(), "paths allowed"),
+            (self.sftp_denied_paths.len(), "paths denied"),
+        ] {
+            if count > 0 {
+                sftp.push_str(&format!(", {count} {what}"));
+            }
+        }
         format!(
-            "shell {}; commands: {commands}; SFTP {}; forwarding: {forwarding}; environment \
+            "shell {}; commands: {commands}; SFTP {sftp}; forwarding: {forwarding}; environment \
              variables: {}",
             allowed(self.shell),
-            allowed(self.sftp),
             self.env.len()
         )
     }
@@ -1020,7 +1179,7 @@ mod tests {
         exec.decide(command, true).is_ok()
     }
 
-    const EVERY_REQUEST: [SshRequest<'static>; 10] = [
+    const EVERY_REQUEST: [SshRequest<'static>; 12] = [
         SshRequest::Shell,
         SshRequest::Exec("id"),
         SshRequest::Subsystem("sftp"),
@@ -1037,6 +1196,8 @@ mod tests {
         SshRequest::RemoteSocketForward("/run/b.sock"),
         SshRequest::X11,
         SshRequest::AgentForward,
+        SshRequest::SftpRead("/etc/hosts"),
+        SshRequest::SftpWrite("/etc/hosts"),
     ];
 
     #[test]
@@ -1363,6 +1524,90 @@ mod tests {
         };
         assert!(rules.allows(&SshRequest::Subsystem("sftp")));
         assert!(!rules.allows(&SshRequest::Subsystem("netconf")));
+    }
+
+    fn files(read_only: bool, paths: &[&str], denied: &[&str]) -> SshControlRules {
+        SshControlRules {
+            sftp: true,
+            sftp_read_only: read_only,
+            sftp_paths: owned(paths),
+            sftp_denied_paths: owned(denied),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn file_paths_are_matched_by_whole_components() {
+        let rules = files(false, &["/srv/app/", "/var/log"], &["/srv/app/secrets"]);
+        let allows = |path: &str| {
+            rules
+                .decide_file(SftpAccess::Read, Some(path.as_bytes()))
+                .is_ok()
+        };
+        for path in [
+            "/srv/app",
+            "/srv/app/x",
+            "/var/log/a/b",
+            "/srv/app/secrets2",
+        ] {
+            assert!(allows(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/srv",
+            "/srv/application",
+            "/var/logs",
+            "/etc/passwd",
+            "/srv/app/secrets",
+            "/srv/app/secrets/key",
+        ] {
+            assert!(!allows(path), "{path}");
+        }
+        // A directory holding a denied path cannot be moved or removed.
+        let moving = |path: &[u8]| rules.decide_file(SftpAccess::Replace, Some(path));
+        assert_eq!(moving(b"/srv/app"), Err(RuleRefusal::SftpPath));
+        assert_eq!(moving(b"/srv/app/other"), Ok(()));
+        // The root as a path covers everything.
+        assert!(
+            files(false, &["/"], &[])
+                .decide_file(SftpAccess::Write, Some(b"/etc/x"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn read_only_file_transfer_only_reads() {
+        let rules = files(true, &[], &[]);
+        assert!(rules.limits_sftp());
+        assert_eq!(rules.decide_file(SftpAccess::Read, Some(b"/etc/x")), Ok(()));
+        for access in [SftpAccess::Write, SftpAccess::Replace] {
+            assert_eq!(
+                rules.decide_file(access, None),
+                Err(RuleRefusal::SftpReadOnly)
+            );
+        }
+        assert_eq!(
+            rules.decide_file(SftpAccess::Other, None),
+            Err(RuleRefusal::SftpUnsupported)
+        );
+        assert!(rules.allows(&SshRequest::SftpRead("/etc/x")));
+        assert!(!rules.allows(&SshRequest::SftpWrite("/etc/x")));
+        // Without limits nothing is judged.
+        let open = files(false, &[], &[]);
+        assert!(!open.limits_sftp());
+        assert_eq!(open.decide_file(SftpAccess::Other, None), Ok(()));
+    }
+
+    #[test]
+    fn file_limits_that_could_not_work_are_refused_when_saved() {
+        assert_eq!(files(true, &["/srv"], &["/srv/x/"]).validate(), Ok(()));
+        for path in ["", "srv", "~/x", "/srv/../etc", "/srv/./x", "/a\nb"] {
+            assert!(files(false, &[path], &[]).validate().is_err(), "{path:?}");
+            assert!(files(false, &[], &[path]).validate().is_err(), "{path:?}");
+        }
+        let mut without = files(true, &[], &[]);
+        without.sftp = false;
+        assert!(without.validate().is_err());
     }
 
     #[test]

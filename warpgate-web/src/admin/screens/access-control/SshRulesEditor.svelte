@@ -26,6 +26,8 @@
     let denied = $state(listToLines(rules.exec.denied))
     let deniedPrograms = $state(listToLines(rules.exec.deniedPrograms))
     let env = $state(listToLines(rules.env))
+    let sftpPaths = $state(listToLines(rules.sftpPaths))
+    let sftpDenied = $state(listToLines(rules.sftpDeniedPaths))
 
     // What a command mode has no use for is left out of what is saved.
     $effect(() => {
@@ -47,6 +49,23 @@
         }
         rules.env = linesToList(env)
     })
+
+    // Limits are only saved while there is file transfer to hold to them.
+    $effect(() => {
+        const sftp = rules.sftp
+        if (!sftp) {
+            rules.sftpReadOnly = false
+        }
+        rules.sftpPaths = sftp ? linesToList(sftpPaths) : []
+        rules.sftpDeniedPaths = sftp ? linesToList(sftpDenied) : []
+    })
+
+    const filesLimited = $derived(
+        !!rules.sftp &&
+            (!!rules.sftpReadOnly ||
+                linesToList(sftpPaths).length > 0 ||
+                linesToList(sftpDenied).length > 0),
+    )
 
     const escaping = $derived(
         rules.exec.mode === SshExecMode.List
@@ -141,8 +160,36 @@
         label="File transfer (SFTP)"
         checked={rules.sftp ?? false}
         onchange={value => (rules.sftp = value)}
-        hint="Reads and writes whatever the account can. scp from recent clients uses it too."
+        hint="Reads and writes whatever the account can, unless limited below. scp from recent clients uses it too."
     />
+    {#if rules.sftp}
+        <Toggle
+            label="Read-only file transfer"
+            checked={rules.sftpReadOnly ?? false}
+            onchange={value => (rules.sftpReadOnly = value)}
+            hint="Files can be listed and downloaded, not uploaded, changed, moved or removed."
+        />
+        <Textarea
+            label="Allowed paths"
+            rows={2}
+            bind:value={sftpPaths}
+            placeholder={'/srv/app\n/var/log/nginx'}
+            hint="One absolute path per line, with everything under it. Leave empty for anywhere. Links are judged by where they lead."
+        />
+        <Textarea
+            label="Denied paths"
+            rows={2}
+            bind:value={sftpDenied}
+            placeholder={'/srv/app/secrets'}
+            hint="One absolute path per line, also inside allowed ones. The case has to match."
+        />
+        {#if filesLimited && (rules.shell || rules.exec.mode === SshExecMode.Any || rules.exec.scpDownload || rules.exec.scpUpload)}
+            <Callout tone="warning">
+                These limits hold SFTP only. A shell, commands and legacy scp
+                reach the same files without them.
+            </Callout>
+        {/if}
+    {/if}
 </div>
 
 <div class="group">

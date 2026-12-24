@@ -11674,6 +11674,27 @@
             "description": "File transfer over the SFTP subsystem. Other subsystems are always refused.",
             "default": false
           },
+          "sftp_read_only": {
+            "type": "boolean",
+            "description": "SFTP may only read: nothing is uploaded, changed, moved or removed.",
+            "default": false
+          },
+          "sftp_paths": {
+            "type": "array",
+            "description": "The only directories and files SFTP may touch, as absolute paths; anywhere if empty.\nLinks are followed on the target first, so a path is judged by where it leads.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "sftp_denied_paths": {
+            "type": "array",
+            "description": "Directories and files SFTP may not touch, also inside the allowed ones. Compared with\nthe case as written.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
           "forwarding": {
             "$ref": "#/components/schemas/SshForwardingControl"
           },
@@ -11834,7 +11855,9 @@
           "remote_forward",
           "remote_socket_forward",
           "x11",
-          "agent_forward"
+          "agent_forward",
+          "sftp_read",
+          "sftp_write"
         ]
       },
       "SshTargetCertificateAuth": {

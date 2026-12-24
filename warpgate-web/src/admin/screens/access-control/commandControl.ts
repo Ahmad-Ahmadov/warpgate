@@ -23,6 +23,9 @@ export function defaultSshRules(): SshControlRules {
             scpUpload: false,
         },
         sftp: false,
+        sftpReadOnly: false,
+        sftpPaths: [],
+        sftpDeniedPaths: [],
         forwarding: {
             local: false,
             remote: false,
@@ -47,6 +50,8 @@ export function cloneSshRules(rules: SshControlRules): SshControlRules {
             patterns: [...(rules.exec.patterns ?? [])],
             deniedPrograms: [...(rules.exec.deniedPrograms ?? [])],
         },
+        sftpPaths: [...(rules.sftpPaths ?? [])],
+        sftpDeniedPaths: [...(rules.sftpDeniedPaths ?? [])],
         forwarding: { ...defaults.forwarding, ...rules.forwarding },
         env: [...(rules.env ?? [])],
     }

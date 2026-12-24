@@ -10,6 +10,7 @@ import json
 import socket
 import subprocess
 import time
+from contextlib import contextmanager
 from uuid import uuid4
 
 import paramiko
@@ -386,6 +387,95 @@ class Test:
                 assert "sh" in sftp.listdir("/bin")
             finally:
                 transport.close()
+
+    def test_sftp_can_be_held_to_reading_and_to_paths(
+        self,
+        processes: ProcessManager,
+        ssh_server,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        user, target = _setup(processes, shared_wg, wg_c_ed25519_pubkey, ssh_server)
+        work = f"/tmp/wg-{uuid4().hex}"
+
+        @contextmanager
+        def files():
+            transport = _connect(shared_wg, user, target)
+            try:
+                yield paramiko.SFTPClient.from_transport(transport)
+            finally:
+                transport.close()
+
+        def write(sftp, path, text):
+            with sftp.open(path, "w") as file:
+                file.write(text)
+
+        def read(sftp, path):
+            with sftp.open(path) as file:
+                return file.read()
+
+        def refused(call, *args):
+            with pytest.raises(IOError):
+                call(*args)
+
+        with admin_client(url) as api:
+            policy = _policy(api, _rules(sftp=True), user_id=user.id)
+
+            def limit(**limits):
+                api.update_control_policy(
+                    policy.id,
+                    sdk.ControlPolicyDataRequest(
+                        name=policy.name,
+                        ssh=_rules(sftp=True, **limits),
+                        user_id=user.id,
+                    ),
+                )
+
+            # Set up without limits.
+            with files() as sftp:
+                for directory in [work, f"{work}/open", f"{work}/closed"]:
+                    sftp.mkdir(directory)
+                write(sftp, f"{work}/open/a", "a")
+                write(sftp, f"{work}/closed/b", "b")
+                sftp.symlink(f"{work}/closed/b", f"{work}/open/way-out")
+
+            limit(sftp_read_only=True)
+            with files() as sftp:
+                assert read(sftp, f"{work}/open/a") == b"a"
+                assert sorted(sftp.listdir(f"{work}/open")) == ["a", "way-out"]
+                refused(write, sftp, f"{work}/open/new", "n")
+                refused(sftp.remove, f"{work}/open/a")
+                refused(sftp.rename, f"{work}/open/a", f"{work}/open/c")
+                refused(sftp.mkdir, f"{work}/open/d")
+                refused(sftp.chmod, f"{work}/open/a", 0o777)
+                refused(sftp.symlink, "/etc", f"{work}/open/etc")
+                # The channel is still good after all that.
+                assert read(sftp, f"{work}/open/a") == b"a"
+
+            limit(sftp_paths=[f"{work}/open"])
+            with files() as sftp:
+                write(sftp, f"{work}/open/new", "n")
+                assert read(sftp, f"{work}/open/new") == b"n"
+                sftp.remove(f"{work}/open/new")
+                refused(read, sftp, f"{work}/closed/b")
+                # A link is judged by where it leads, and so is "..".
+                refused(read, sftp, f"{work}/open/way-out")
+                refused(read, sftp, f"{work}/open/../closed/b")
+                refused(sftp.rename, f"{work}/open/a", f"{work}/closed/a")
+                refused(sftp.listdir, "/etc")
+                # Relative to the home directory.
+                refused(read, sftp, ".profile")
+                assert read(sftp, f"{work}/open/a") == b"a"
+
+            entries = _audited(
+                api,
+                1,
+                _type="CommandControlRefused1",
+                policy_name=policy.name,
+                request="sftp",
+            )
+            assert entries
 
     def test_forwarding_is_refused_until_it_is_allowed(
         self,

@@ -8,6 +8,7 @@ use uuid::Uuid;
 use warpgate_common::UserSessionId;
 
 use super::error::SshClientError;
+use super::sftp_gate::{FileChannel, Relay, SftpViolation};
 use crate::{ChannelOperation, RCEvent};
 
 pub struct SessionChannel {
@@ -17,6 +18,8 @@ pub struct SessionChannel {
     events_tx: Sender<RCEvent>,
     session_id: UserSessionId,
     closed: bool,
+    /// Set when the control policies limit file transfer: everything passes through it.
+    files: Option<FileChannel>,
 }
 
 impl SessionChannel {
@@ -26,6 +29,7 @@ impl SessionChannel {
         ops_rx: UnboundedReceiver<ChannelOperation>,
         events_tx: Sender<RCEvent>,
         session_id: UserSessionId,
+        files: Option<FileChannel>,
     ) -> Self {
         Self {
             client_channel,
@@ -34,6 +38,7 @@ impl SessionChannel {
             events_tx,
             session_id,
             closed: false,
+            files,
         }
     }
 
@@ -43,10 +48,19 @@ impl SessionChannel {
                 incoming_data = self.ops_rx.recv() => {
                     match incoming_data {
                         Some(ChannelOperation::Data(data)) => {
-                            self.client_channel.data(&*data).await?;
+                            if let Some(files) = &mut self.files {
+                                let relayed = files.client_sent(&data);
+                                if !self.relay(relayed).await? {
+                                    break;
+                                }
+                            } else {
+                                self.client_channel.data(&*data).await?;
+                            }
                         }
                         Some(ChannelOperation::ExtendedData { ext, data }) => {
-                            self.client_channel.extended_data(ext, &*data).await?;
+                            if self.files.as_ref().is_none_or(FileChannel::takes_extended_data) {
+                                self.client_channel.extended_data(ext, &*data).await?;
+                            }
                         }
                         Some(ChannelOperation::RequestPty(request)) => {
                             self.client_channel.request_pty(
@@ -68,19 +82,31 @@ impl SessionChannel {
                             ).await?;
                         },
                         Some(ChannelOperation::RequestShell) => {
+                            if let Some(files) = &mut self.files {
+                                files.start(None);
+                            }
                             self.client_channel.request_shell(true).await?;
                         },
                         Some(ChannelOperation::RequestEnv(name, value)) => {
                             self.client_channel.set_env(false, name, value).await?;
                         },
                         Some(ChannelOperation::RequestExec(command)) => {
+                            if let Some(files) = &mut self.files {
+                                files.start(None);
+                            }
                             self.client_channel.exec(true, command).await?;
                         },
                         Some(ChannelOperation::RequestSubsystem(name)) => {
+                            if let Some(files) = &mut self.files {
+                                files.start(Some(&name));
+                            }
                             self.client_channel.request_subsystem(true, &name).await?;
                         },
                         Some(ChannelOperation::Eof) => {
-                            self.client_channel.eof().await?;
+                            // Held back while requests before it are.
+                            if self.files.as_mut().is_none_or(FileChannel::client_eof) {
+                                self.client_channel.eof().await?;
+                            }
                         },
                         Some(ChannelOperation::Signal(signal)) => {
                             self.client_channel.signal(signal).await?;
@@ -107,10 +133,20 @@ impl SessionChannel {
                         Some(russh::ChannelMsg::Data { data }) => {
                             let bytes: &[u8] = &data;
                             debug!("channel data: {bytes:?}");
-                            self.events_tx.send(RCEvent::Output(
-                                self.channel_id,
-                                Bytes::from(bytes.to_vec()),
-                            )).await.map_err(|_| SshClientError::MpscError)?;
+                            if let Some(files) = &mut self.files {
+                                let relayed = files.target_sent(bytes);
+                                if !self.relay(relayed).await? {
+                                    break;
+                                }
+                                if self.files.as_mut().is_some_and(FileChannel::take_eof) {
+                                    self.client_channel.eof().await?;
+                                }
+                            } else {
+                                self.events_tx.send(RCEvent::Output(
+                                    self.channel_id,
+                                    Bytes::from(bytes.to_vec()),
+                                )).await.map_err(|_| SshClientError::MpscError)?;
+                            }
                         }
                         Some(russh::ChannelMsg::Close) => {
                             break;
@@ -156,6 +192,34 @@ impl SessionChannel {
         }
         self.close_and_wait().await;
         Ok(())
+    }
+
+    /// Sends on what the file gate let through, each way. `false` when the stream cannot be
+    /// followed, so the channel has to end.
+    async fn relay(
+        &mut self,
+        relayed: Result<Relay, SftpViolation>,
+    ) -> Result<bool, SshClientError> {
+        let relay = match relayed {
+            Ok(relay) => relay,
+            Err(violation) => {
+                warn!(channel=%self.channel_id, session=%self.session_id, %violation, "Command control ends a file transfer it cannot follow");
+                return Ok(false);
+            }
+        };
+        if !relay.to_target.is_empty() {
+            self.client_channel.data(&*relay.to_target).await?;
+        }
+        if !relay.to_client.is_empty() {
+            self.events_tx
+                .send(RCEvent::Output(
+                    self.channel_id,
+                    Bytes::from(relay.to_client),
+                ))
+                .await
+                .map_err(|_| SshClientError::MpscError)?;
+        }
+        Ok(true)
     }
 
     /// Delivers the close, rather than attempting it.
