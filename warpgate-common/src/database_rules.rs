@@ -374,6 +374,16 @@ impl Lexer {
         Ok(Some(text))
     }
 
+    /// Whether the last token is a name with nothing after it.
+    fn directly_follows_name(&self, tokens: &[Token]) -> bool {
+        matches!(tokens.last(), Some(Token::Word(_) | Token::Name(_)))
+            && self
+                .at
+                .checked_sub(1)
+                .and_then(|at| self.chars.get(at))
+                .is_some_and(|&c| is_name_char(c) || c == '`' || c == '"')
+    }
+
     /// Whether `name.` stands right before, with nothing between.
     fn follows_name_and_dot(&self) -> bool {
         let back = |by: usize| {
@@ -470,6 +480,12 @@ impl Lexer {
                 }
                 '{' | '}' if !pg => {
                     return Err(SqlRefusal::Unreadable("ODBC escapes are not allowed"));
+                }
+                '.' if self.peek(1).is_some_and(|c| c.is_ascii_digit())
+                    && !self.directly_follows_name(&tokens) =>
+                {
+                    self.number();
+                    tokens.push(Token::Number);
                 }
                 c if !pg && c.is_ascii_digit() && self.follows_name_and_dot() => {
                     tokens.push(self.word()?);
@@ -574,22 +590,53 @@ fn chain_at(tokens: &[Token], mut at: usize) -> (Vec<&str>, usize) {
     (chain, at)
 }
 
+/// Where in a list of tables a MySQL statement is, inside one pair of brackets.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// In a list of tables.
+    list: bool,
+    /// The list was opened by `FROM` or a join, which can have conditions.
+    joined: bool,
+    /// In such a condition, where columns are named.
+    condition: bool,
+    /// In the arguments of a function that takes a `FROM` of its own.
+    arguments: bool,
+    /// Past the start of a query, whose clause words end a list of tables. Elsewhere they
+    /// are options, as in `SET DEFAULT` or `UNION=(...)`.
+    query: bool,
+}
+
+impl Place {
+    const fn open(&mut self, joined: bool) {
+        self.list = true;
+        self.joined = joined;
+        self.condition = false;
+        self.arguments = false;
+    }
+}
+
+/// The bracket of an index hint that starts at `at`: `USE INDEX FOR ORDER BY (...)`.
+fn index_hint(tokens: &[Token], at: usize) -> Option<usize> {
+    if !matches!(word(tokens, at), Some("use" | "force" | "ignore"))
+        || !matches!(word(tokens, at + 1), Some("index" | "key"))
+    {
+        return None;
+    }
+    let mut next = at + 2;
+    if word(tokens, next) == Some("for") {
+        next += match (word(tokens, next + 1), word(tokens, next + 2)) {
+            (Some("join"), _) => 2,
+            (Some("order" | "group"), Some("by")) => 3,
+            _ => return None,
+        };
+    }
+    symbol(tokens, next, '(').then_some(next)
+}
+
 /// For each token of a MySQL statement, whether a table is named there, so that a dotted
 /// name is a database and its table rather than a table and its column. It errs towards
 /// yes: everything between `FROM` and the next clause counts, whatever stands in it.
 fn table_positions(tokens: &[Token]) -> Vec<bool> {
-    #[derive(Clone, Copy, Default)]
-    struct Place {
-        /// In a list of tables.
-        list: bool,
-        /// The list was opened by `FROM` or a join, which can have conditions.
-        joined: bool,
-        /// In such a condition, where columns are named.
-        condition: bool,
-        /// In the arguments of a function that takes a `FROM` of its own.
-        arguments: bool,
-    }
-
     let first = word(tokens, 0).unwrap_or_default();
     // These name objects all through.
     let always = matches!(first, "grant" | "revoke" | "show");
@@ -597,18 +644,57 @@ fn table_positions(tokens: &[Token]) -> Vec<bool> {
         first,
         "select" | "with" | "values" | "delete" | "set" | "do"
     );
+    let query = matches!(
+        first,
+        "select" | "with" | "values" | "insert" | "replace" | "update" | "delete" | "set" | "do"
+    );
+    // Beside a dot or after `@` a word is a name, even one that is reserved elsewhere.
+    let is_name = |at: usize| {
+        symbol(tokens, at + 1, '.')
+            || at
+                .checked_sub(1)
+                .is_some_and(|before| symbol(tokens, before, '.') || symbol(tokens, before, '@'))
+    };
+    let keyword_before = |at: usize| {
+        at.checked_sub(1)
+            .filter(|&before| !is_name(before))
+            .and_then(|before| word(tokens, before))
+    };
+
     let mut places = vec![Place {
         list: starts_in_list,
+        query,
         ..Default::default()
     }];
     let mut found = vec![false; tokens.len()];
     let mut at = 0;
     while at < tokens.len() {
+        if !is_name(at)
+            && let Some(group) = index_hint(tokens, at)
+        {
+            // A hint has words of its own, which end nothing.
+            at = past_group(tokens, group);
+            continue;
+        }
         let here = places.last().copied().unwrap_or_default();
-        let before = at.checked_sub(1).and_then(|before| word(tokens, before));
         if symbol(tokens, at, '(') {
+            // A call, not a table of that name with its columns or its query.
+            let named_like_one = at.checked_sub(2).is_some_and(|two| {
+                matches!(
+                    word(tokens, two),
+                    Some("into" | "table" | "insert" | "replace" | "exists" | "ignore")
+                )
+            });
+            let arguments = !named_like_one
+                && matches!(
+                    keyword_before(at),
+                    Some("extract" | "substring" | "trim" | "overlay")
+                );
             places.push(Place {
-                arguments: matches!(before, Some("extract" | "substring" | "trim" | "overlay")),
+                // Brackets in a condition hold an expression: its commas part no tables.
+                list: here.list && !here.condition,
+                condition: false,
+                arguments,
                 ..here
             });
         } else if symbol(tokens, at, ')') {
@@ -616,47 +702,53 @@ fn table_positions(tokens: &[Token]) -> Vec<bool> {
                 places.pop();
             }
         } else if let Some(place) = places.last_mut() {
-            let open = Place {
-                list: true,
-                ..Default::default()
-            };
-            let joined = Place {
-                joined: true,
-                ..open
-            };
             match word(tokens, at) {
                 None if symbol(tokens, at, ',') => place.condition = false,
-                // An index hint has words of its own, which end nothing.
-                Some("use" | "force" | "ignore")
-                    if matches!(word(tokens, at + 1), Some("index" | "key")) =>
-                {
-                    if let Some(group) = (at..tokens.len()).find(|&i| symbol(tokens, i, '(')) {
-                        at = past_group(tokens, group);
-                        continue;
-                    }
-                }
+                // What opens a list is taken even where it could be a name.
                 // `EXTRACT(YEAR FROM t.created)` names a column.
                 Some("from") if place.arguments => {}
-                Some("from" | "join" | "straight_join") => *place = joined,
-                Some("into" | "table" | "tables" | "references") => *place = open,
-                Some("insert" | "replace") if !symbol(tokens, at + 1, '(') => *place = open,
+                Some("from" | "join" | "straight_join") => place.open(true),
+                Some("into" | "table" | "tables" | "references") => place.open(false),
+                Some("insert" | "replace") if !symbol(tokens, at + 1, '(') => place.open(false),
                 // Not `FOR UPDATE`, `ON UPDATE` or an upsert.
-                Some("update") if !matches!(before, Some("key" | "do" | "for" | "on")) => {
-                    *place = open;
+                Some("update")
+                    if !matches!(keyword_before(at), Some("key" | "do" | "for" | "on")) =>
+                {
+                    place.open(false);
                 }
-                // The columns of a join, not the tables of a `DELETE`.
-                Some("using") if first != "delete" && symbol(tokens, at + 1, '(') => {
-                    place.condition = place.joined;
+                // The tables of a `DELETE`, not the columns of a join.
+                Some("using") if first == "delete" || !symbol(tokens, at + 1, '(') => {
+                    place.open(false);
                 }
-                Some("using") => *place = open,
-                Some("on") => place.condition = place.joined,
+                // What follows ends or suspends a list, which a name never does.
+                _ if is_name(at) => {}
+                // An upsert's assignments name columns. No condition can read like this.
+                Some("on")
+                    if word(tokens, at + 1) == Some("duplicate")
+                        && word(tokens, at + 2) == Some("key")
+                        && word(tokens, at + 3) == Some("update") =>
+                {
+                    place.list = false;
+                }
+                Some("using" | "on") => place.condition = place.joined,
+                Some("with") => place.arguments = false,
+                Some("select") => {
+                    place.arguments = false;
+                    place.query = true;
+                    place.list &= always;
+                }
+                // Also a function, in the condition of a join.
+                Some("values") => {
+                    place.arguments = false;
+                    place.list &= always || place.joined || !place.query;
+                }
                 // MariaDB's history of a table, which stays in the list.
                 Some("for") if matches!(word(tokens, at + 1), Some("system_time" | "portion")) => {}
                 // Words that are reserved, so that none can be a table's alias.
                 Some(
-                    "where" | "group" | "order" | "having" | "limit" | "union" | "set" | "select"
-                    | "values" | "for" | "lock",
-                ) => place.list = false,
+                    "where" | "group" | "order" | "having" | "limit" | "union" | "set" | "for"
+                    | "lock",
+                ) => place.list &= always || !place.query,
                 _ => {}
             }
         }
@@ -818,27 +910,53 @@ fn plain_transaction(first: &str, rest: &[Token]) -> bool {
     })
 }
 
-/// Whether what follows `CREATE` or `ALTER` defines something that runs.
+/// Whether `CREATE` or `ALTER` may define something that runs: anything but the objects
+/// known not to. What stands before the object is skipped.
 fn makes_code(rest: &[Token]) -> bool {
-    const CODE: &[&str] = &[
-        "function",
-        "procedure",
-        "trigger",
-        "event",
-        "rule",
-        "extension",
-    ];
-    const OTHER: &[&str] = &[
+    const PLAIN: &[&str] = &[
         "table", "view", "index", "database", "schema", "sequence", "type", "role", "user",
         "domain",
     ];
-    rest.iter()
-        .find_map(|token| match token {
-            Token::Word(word) if CODE.contains(&word.as_str()) => Some(true),
-            Token::Word(word) if OTHER.contains(&word.as_str()) => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
+    const MODIFIERS: &[&str] = &[
+        "or",
+        "replace",
+        "temporary",
+        "temp",
+        "global",
+        "local",
+        "unlogged",
+        "unique",
+        "fulltext",
+        "spatial",
+        "online",
+        "offline",
+        "ignore",
+        "materialized",
+        "recursive",
+    ];
+    let mut at = 0;
+    while let Some(found) = word(rest, at) {
+        match found {
+            "algorithm" => at += 2 + usize::from(symbol(rest, at + 1, '=')),
+            "sql" if word(rest, at + 1) == Some("security") => at += 3,
+            // `DEFINER = user@host`, or `CURRENT_USER()`.
+            "definer" => {
+                at += 2 + usize::from(symbol(rest, at + 1, '='));
+                if symbol(rest, at, '(') {
+                    at = past_group(rest, at);
+                }
+                if symbol(rest, at, '@') {
+                    at += 2;
+                    while symbol(rest, at, '.') {
+                        at += 2;
+                    }
+                }
+            }
+            _ if MODIFIERS.contains(&found) => at += 1,
+            _ => return !PLAIN.contains(&found),
+        }
+    }
+    true
 }
 
 /// What follows `EXPLAIN` and its options.
@@ -1637,9 +1755,19 @@ impl DatabaseControlRules {
             let variable = at > 0 && symbol(tokens, at - 1, '@');
             let table = tables.get(at).copied().unwrap_or(true);
             let wildcard = symbol(tokens, next, '*') && symbol(tokens, next.saturating_sub(1), '.');
+            // `NEXT VALUE FOR db.s`, `NEXTVAL(db.s)` and the like name an object too.
+            let sequence = at.checked_sub(2).is_some_and(|two| {
+                (word(tokens, two) == Some("value") && word(tokens, two + 1) == Some("for"))
+                    || (symbol(tokens, two + 1, '(')
+                        && tokens.get(two).and_then(Token::name).is_some_and(|name| {
+                            ["nextval", "lastval", "setval"]
+                                .iter()
+                                .any(|function| name.eq_ignore_ascii_case(function))
+                        }))
+            });
             let database = match chain.as_slice() {
                 [database, _, _, ..] => Some(*database),
-                [database, _] if table || symbol(tokens, next, '(') => Some(*database),
+                [database, _] if table || sequence || symbol(tokens, next, '(') => Some(*database),
                 [database] if wildcard && table => Some(*database),
                 _ => None,
             };
@@ -1674,6 +1802,22 @@ impl DatabaseControlRules {
             "create" | "alter" | "drop" | "grant" | "revoke" | "comment"
         );
         let index = first == "create" && (1..4).any(|at| word(tokens, at) == Some("index"));
+        // MariaDB's `NEXT VALUE FOR s` is `nextval(s)` written without a call.
+        let next_value = (0..tokens.len()).any(|at| {
+            word(tokens, at) == Some("next")
+                && word(tokens, at + 1) == Some("value")
+                && word(tokens, at + 2) == Some("for")
+        });
+        let may_advance = !self.read_only
+            && (self.functions.mode == SqlFunctionMode::Any
+                || self
+                    .functions
+                    .extra
+                    .iter()
+                    .any(|extra| extra.eq_ignore_ascii_case("nextval")));
+        if next_value && !may_advance {
+            return Err(SqlRefusal::Function("nextval".to_owned()));
+        }
         let ctes = cte_names(tokens);
         for (at, token) in tokens.iter().enumerate() {
             let Some(name) = token.name() else {
@@ -2186,6 +2330,58 @@ mod tests {
             "create database if not exists app",
             "select .5",
             "select extract(year from o.at), trim(both ' ' from o.name) from app.orders o",
+        ] {
+            assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_words_and_numbers_are_not_mistaken_for_clauses() {
+        let mut rules = writing();
+        rules.databases = vec!["app".into()];
+        for sql in [
+            "select a, .5from other.t",
+            "select 1e5.5from other.t",
+            "select * from app.order, other.secret",
+            "select * from app.a join app.b on a.x = @limit, other.secret",
+            "select * from app.a join app.b on values(a.x) is null, other.secret",
+            "alter table app.t alter column c set default 1, rename to other.t",
+            "create table app.t (a int) engine = merge union = (other.t)",
+            "insert into app.trim (select * from other.secret)",
+            "insert into trim (select * from other.secret)",
+            "create table app.overlay (select * from other.t)",
+            "select next value for other.s",
+            "select nextval(other.s)",
+            "select * from app.a join app.b on coalesce(a.x, b.y) = 1, other.secret",
+            "select * from app.a join app.b on a.x in (select y from other.t)",
+            "insert into app.t select a from app.u on duplicate key update a = (select b from other.t)",
+        ] {
+            assert!(rules.check(sql, MySql).is_err(), "{sql}");
+        }
+        for sql in [
+            "select * from app.a join app.b on a.id = coalesce(b.id, a.x)",
+            "insert into app.t select u.a, u.b from app.u on duplicate key update t.a = u.a, t.b = u.b",
+        ] {
+            assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "select .5 into outfile '/tmp/x'",
+            "select .5into outfile '/tmp/x'",
+        ] {
+            assert!(writing().check(sql, MySql).is_err(), "{sql}");
+        }
+        assert!(reading().check("select next value for s", MySql).is_err());
+
+        rules.statements.retain(|kind| *kind != Call);
+        for sql in [
+            "create definer=user@localhost trigger t before insert on a for each row set @x = 1",
+            "create or replace definer = `u`@`%` procedure p() select 1",
+        ] {
+            assert!(rules.check(sql, MySql).is_err(), "{sql}");
+        }
+        for sql in [
+            "create or replace algorithm = merge definer = current_user() view app.v as select 1",
+            "create temporary table app.x (a int)",
         ] {
             assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
         }
