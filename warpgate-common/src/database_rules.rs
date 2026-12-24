@@ -1213,15 +1213,18 @@ impl DatabaseControlRules {
     }
 
     /// Whether a connection may make `name` its database. On MySQL one whose every table
-    /// is denied is refused too: names written without it would reach them.
+    /// is denied is refused too: names written without it would reach them. The catalogue
+    /// need not be listed as a database, but a deny entry for it counts.
     pub fn allows_selecting(&self, name: &str, dialect: SqlDialect) -> bool {
-        let wholly_denied = dialect == SqlDialect::MySql
+        let mysql = dialect == SqlDialect::MySql;
+        let catalogue = mysql && name.eq_ignore_ascii_case("information_schema");
+        let wholly_denied = mysql
             && self.tables.deny.iter().any(|entry| {
                 entry.split_once('.').is_some_and(|(database, table)| {
                     table == "*" && database.to_lowercase() == name.to_lowercase()
                 })
             });
-        self.allows_database(name) && !wholly_denied
+        (catalogue || self.allows_database(name)) && !wholly_denied
     }
 
     fn require(&self, kinds: &[SqlStatementKind]) -> Result<(), SqlRefusal> {
@@ -1331,7 +1334,6 @@ impl DatabaseControlRules {
         if !pg {
             if first == "use"
                 && let Some(name) = rest.first().and_then(Token::name)
-                && !name.eq_ignore_ascii_case("information_schema")
                 && !self.allows_selecting(name, dialect)
             {
                 return Err(SqlRefusal::Database(name.to_owned()));
@@ -1863,6 +1865,13 @@ mod tests {
         assert!(!rules.allows_selecting("hr", MySql));
         // A PostgreSQL database is not the schema of the same name.
         assert!(rules.allows_selecting("hr", Postgres));
+
+        // The catalogue need not be listed, but denying it counts.
+        rules.databases = vec!["app".into()];
+        assert!(rules.allows_selecting("information_schema", MySql));
+        rules.tables.deny = vec!["information_schema.*".into()];
+        assert!(!rules.allows_selecting("information_schema", MySql));
+        assert!(rules.check("use information_schema", MySql).is_err());
     }
 
     #[test]
