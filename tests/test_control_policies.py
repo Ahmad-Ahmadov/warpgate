@@ -39,7 +39,13 @@ from .test_ssh_menu_approval import (
 )
 from .test_ssh_proto import setup_user_and_target
 from .test_web_ssh import _create_session, _open_stream, _wait_for_phase, _web_ssh_login
-from .util import alloc_port, wait_port
+from .util import (
+    alloc_port,
+    mysql_client_opts,
+    mysql_client_ssl_opt,
+    wait_mysql_port,
+    wait_port,
+)
 
 
 @pytest.fixture(scope="module")
@@ -1109,3 +1115,68 @@ class Test:
         # A refusal leaves the connection usable.
         status, stdout, stderr = psql("drop table tbl", "select 'after'")
         assert b"does not allow" in stderr and b"after" in stdout, stderr
+
+    def test_mysql_queries_are_held_to_the_rules(
+        self,
+        processes: ProcessManager,
+        timeout,
+        shared_wg: WarpgateProcess,
+    ):
+        db_port = processes.start_mysql_server()
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target = _database_user_and_target(
+                api,
+                sdk.TargetOptionsTargetMySqlOptions(
+                    kind="MySql",
+                    host="localhost",
+                    port=db_port,
+                    username="root",
+                    auth=_database_auth(),
+                    tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
+                ),
+            )
+            _database_policy(api, _database_rules(databases=["db"]), user_id=user.id)
+        wait_mysql_port(db_port)
+        wait_port(shared_wg.mysql_port, recv=False)
+
+        def mysql(queries, database="db"):
+            client = processes.start(
+                [
+                    "mysql",
+                    "--user",
+                    f"{user.username}#{target.name}",
+                    "-p123",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(shared_wg.mysql_port),
+                    # Go on after a refused statement.
+                    "--force",
+                    *mysql_client_opts,
+                    mysql_client_ssl_opt,
+                    database,
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            return client.communicate(queries, timeout=timeout)
+
+        stdout, stderr = mysql(b"select 'marker';")
+        assert b"marker" in stdout, stderr
+
+        for query in (
+            b"drop table `table`;",
+            b"insert into `table` values (1, 'a');",
+            b"set session transaction read write;",
+            b"select * from mysql.user;",
+            b"use mysql;",
+        ):
+            stdout, stderr = mysql(query + b" select 'after';")
+            assert b"does not allow" in stderr, (query, stderr)
+            # A refusal leaves the connection usable.
+            assert b"after" in stdout, (query, stderr)
+
+        stdout, stderr = mysql(b"select 'marker';", database="mysql")
+        assert b"marker" not in stdout and b"does not allow" in stderr, stderr
