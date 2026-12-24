@@ -41,11 +41,11 @@ impl AppliedDatabasePolicy {
         }
     }
 
-    fn decide_database(&self, name: &str) -> Result<(), SqlRefusal> {
+    fn decide_database(&self, name: &str, dialect: SqlDialect) -> Result<(), SqlRefusal> {
         if self
             .rules
             .as_ref()
-            .is_some_and(|rules| rules.allows_database(name))
+            .is_some_and(|rules| rules.allows_selecting(name, dialect))
         {
             Ok(())
         } else {
@@ -128,7 +128,7 @@ impl DatabaseControls {
     /// Decide the use of a database, and record what was refused or would have been.
     pub fn admit_database(&self, session_id: Uuid, name: &str) -> Result<(), ControlRefusal> {
         self.admit(session_id, "database", "this database", |policy| {
-            policy.decide_database(name)
+            policy.decide_database(name, self.dialect)
         })
     }
 

@@ -1212,6 +1212,18 @@ impl DatabaseControlRules {
         self.databases.is_empty() || self.databases.iter().any(|allowed| allowed == name)
     }
 
+    /// Whether a connection may make `name` its database. On MySQL one whose every table
+    /// is denied is refused too: names written without it would reach them.
+    pub fn allows_selecting(&self, name: &str, dialect: SqlDialect) -> bool {
+        let wholly_denied = dialect == SqlDialect::MySql
+            && self.tables.deny.iter().any(|entry| {
+                entry.split_once('.').is_some_and(|(database, table)| {
+                    table == "*" && database.to_lowercase() == name.to_lowercase()
+                })
+            });
+        self.allows_database(name) && !wholly_denied
+    }
+
     fn require(&self, kinds: &[SqlStatementKind]) -> Result<(), SqlRefusal> {
         for &kind in kinds {
             if self.read_only && kind.writes() {
@@ -1317,6 +1329,13 @@ impl DatabaseControlRules {
             return Err(SqlRefusal::ReadOnly);
         }
         if !pg {
+            if first == "use"
+                && let Some(name) = rest.first().and_then(Token::name)
+                && !name.eq_ignore_ascii_case("information_schema")
+                && !self.allows_selecting(name, dialect)
+            {
+                return Err(SqlRefusal::Database(name.to_owned()));
+            }
             self.check_databases(tokens, first)?;
         }
         self.check_functions(tokens, first)?;
@@ -1831,6 +1850,19 @@ mod tests {
         ] {
             assert!(rules.check(sql, MySql).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_wholly_denied_mysql_database_is_not_selected() {
+        let mut rules = reading();
+        rules.tables.deny = vec!["hr.*".into()];
+        for sql in ["use hr", "use `HR`", "select * from hr.salaries"] {
+            assert!(rules.check(sql, MySql).is_err(), "{sql}");
+        }
+        assert_eq!(rules.check("use app", MySql), Ok(()));
+        assert!(!rules.allows_selecting("hr", MySql));
+        // A PostgreSQL database is not the schema of the same name.
+        assert!(rules.allows_selecting("hr", Postgres));
     }
 
     #[test]

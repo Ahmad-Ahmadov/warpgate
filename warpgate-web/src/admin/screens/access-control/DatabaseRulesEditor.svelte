@@ -119,13 +119,25 @@
         label="Denied tables"
         rows={2}
         bind:value={denied}
-        hint="One per line: table, schema.table or schema.*"
+        hint="One per line: table, schema.table or schema.*. On PostgreSQL, schema.* only catches names that include the schema."
     />
     <Select
         label="COPY (PostgreSQL)"
         options={copyOptions}
         bind:value={rules.copy}
     />
+    <details>
+        <summary>A read-only account for the target</summary>
+        <pre>-- PostgreSQL
+CREATE ROLE reader LOGIN PASSWORD '...';
+GRANT CONNECT ON DATABASE app TO reader;
+GRANT USAGE ON SCHEMA public TO reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO reader;
+
+-- MySQL
+CREATE USER 'reader'@'%' IDENTIFIED BY '...';
+GRANT SELECT, SHOW VIEW ON app.* TO 'reader'@'%';</pre>
+    </details>
 </div>
 
 <style>
@@ -133,6 +145,15 @@
         display: flex;
         flex-direction: column;
         gap: var(--wg-space-md);
+    }
+
+    details {
+        font: var(--wg-text-label-md);
+        color: var(--wg-text-subtle);
+    }
+
+    pre {
+        overflow-x: auto;
     }
 
     .hint {
