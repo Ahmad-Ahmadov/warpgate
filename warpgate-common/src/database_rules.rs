@@ -911,12 +911,19 @@ fn plain_transaction(first: &str, rest: &[Token]) -> bool {
 }
 
 /// Whether `CREATE` or `ALTER` may define something that runs: anything but the objects
-/// known not to. What stands before the object is skipped.
+/// known not to.
 fn makes_code(rest: &[Token]) -> bool {
     const PLAIN: &[&str] = &[
         "table", "view", "index", "database", "schema", "sequence", "type", "role", "user",
         "domain",
     ];
+    object_word(rest).is_none_or(|found| !PLAIN.contains(&found))
+}
+
+/// The kind of object `CREATE`, `ALTER`, `DROP` or `RENAME` is about, past what can stand
+/// before it. `DEFINER` is not read past, so it counts as something that runs: MySQL's
+/// `user@host` cannot be followed closely enough, and little else takes one.
+fn object_word(rest: &[Token]) -> Option<&str> {
     const MODIFIERS: &[&str] = &[
         "or",
         "replace",
@@ -939,24 +946,11 @@ fn makes_code(rest: &[Token]) -> bool {
         match found {
             "algorithm" => at += 2 + usize::from(symbol(rest, at + 1, '=')),
             "sql" if word(rest, at + 1) == Some("security") => at += 3,
-            // `DEFINER = user@host`, or `CURRENT_USER()`.
-            "definer" => {
-                at += 2 + usize::from(symbol(rest, at + 1, '='));
-                if symbol(rest, at, '(') {
-                    at = past_group(rest, at);
-                }
-                if symbol(rest, at, '@') {
-                    at += 2;
-                    while symbol(rest, at, '.') {
-                        at += 2;
-                    }
-                }
-            }
             _ if MODIFIERS.contains(&found) => at += 1,
-            _ => return !PLAIN.contains(&found),
+            _ => return Some(found),
         }
     }
-    true
+    None
 }
 
 /// What follows `EXPLAIN` and its options.
@@ -1628,6 +1622,31 @@ impl DatabaseControlRules {
         // Routines, triggers and events run code of their own.
         if matches!(first, "create" | "alter") && makes_code(rest) {
             self.require(&[Kind::Call])?;
+        }
+        // Users, roles and default privileges decide who may do what.
+        let object = object_word(rest);
+        if (matches!(first, "create" | "alter" | "drop" | "rename")
+            && matches!(object, Some("user" | "role" | "group")))
+            || (first == "alter" && object == Some("default"))
+        {
+            self.require(&[Kind::Grant])?;
+        }
+        if pg {
+            // PostgreSQL's `SET GLOBAL`.
+            if first == "alter" && object == Some("system") {
+                return Err(SqlRefusal::Setting("system".to_owned()));
+            }
+            // It takes whole statements here, grants and triggers too.
+            if first == "create" && object == Some("schema") && has_word(rest, &["create", "grant"])
+            {
+                return Err(SqlRefusal::Unreadable(
+                    "CREATE SCHEMA cannot hold other statements",
+                ));
+            }
+            // `CREATE TABLE ... AS WITH` can change rows in passing.
+            if first == "create" && !cte_names(tokens).is_empty() {
+                self.require(&hidden_writes(tokens, dialect)?)?;
+            }
         }
         if matches!(first, "set" | "reset") {
             self.check_setting(tokens)?;
@@ -2376,15 +2395,50 @@ mod tests {
         for sql in [
             "create definer=user@localhost trigger t before insert on a for each row set @x = 1",
             "create or replace definer = `u`@`%` procedure p() select 1",
+            // The host ends where MySQL says it does, not at the next word.
+            "create definer=u@ trigger view before insert on app.a for each row set @x = 1",
+            "create definer=u@localhost. procedure user() select 1",
+            "create definer = current_user() view app.v as select 1",
         ] {
             assert!(rules.check(sql, MySql).is_err(), "{sql}");
         }
         for sql in [
-            "create or replace algorithm = merge definer = current_user() view app.v as select 1",
+            "create or replace algorithm = merge sql security invoker view app.v as select 1",
             "create temporary table app.x (a int)",
+            "create table app.user (a int)",
         ] {
             assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
         }
+    }
+
+    #[test]
+    fn statements_inside_others_need_their_own_kinds() {
+        let mut rules = writing();
+        rules
+            .statements
+            .retain(|kind| !matches!(kind, Delete | Grant));
+        for sql in [
+            "create table x as with d as (delete from t returning *) select * from d",
+            "create table x as (with d as (with y as (select 1) delete from t returning *) \
+             select * from d)",
+            "create schema s grant select on all tables in schema public to public",
+            "create schema s create table a (b int)",
+            "create user u superuser",
+            "alter role u superuser",
+            "drop user u",
+            "alter default privileges grant select on tables to public",
+            "alter system set statement_timeout = 0",
+        ] {
+            assert!(rules.check(sql, Postgres).is_err(), "{sql}");
+        }
+        for sql in [
+            "create table x as with d as (select 1) select * from d",
+            "create schema if not exists s",
+            "drop table role",
+        ] {
+            assert_eq!(rules.check(sql, Postgres), Ok(()), "{sql}");
+        }
+        assert!(rules.check("rename user a to b", MySql).is_err());
     }
 
     #[test]
