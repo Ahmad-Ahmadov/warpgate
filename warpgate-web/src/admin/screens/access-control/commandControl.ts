@@ -10,7 +10,18 @@ export function defaultSshRules(): SshControlRules {
     return {
         version: 1,
         shell: false,
-        exec: { mode: SshExecMode.None, commands: [], denied: [] },
+        exec: {
+            mode: SshExecMode.None,
+            commands: [],
+            denied: [],
+            patterns: [],
+            deniedPrograms: [],
+            pipes: false,
+            sequences: false,
+            sudo: false,
+            scpDownload: false,
+            scpUpload: false,
+        },
         sftp: false,
         forwarding: {
             local: false,
@@ -33,6 +44,8 @@ export function cloneSshRules(rules: SshControlRules): SshControlRules {
             ...rules.exec,
             commands: [...(rules.exec.commands ?? [])],
             denied: [...(rules.exec.denied ?? [])],
+            patterns: [...(rules.exec.patterns ?? [])],
+            deniedPrograms: [...(rules.exec.deniedPrograms ?? [])],
         },
         forwarding: { ...defaults.forwarding, ...rules.forwarding },
         env: [...(rules.env ?? [])],
@@ -52,6 +65,25 @@ export function linesToList(text: string): string[] {
 
 export function listToLines(list: readonly string[] | undefined): string {
     return (list ?? []).join('\n')
+}
+
+/**
+ * Programs that can start other programs, or a shell, from inside: allowing one
+ * allows more than it names.
+ */
+const RUNS_OTHERS = new Set(
+    'ash awk bash busybox csh dash docker ed env expect find flock ftp gdb git ionice kubectl ksh less lua make man more nano nice node nohup perl php python python2 python3 rsync ruby script sh sed setsid ssh stdbuf strace systemd-run tar taskset tclsh tee time timeout vi vim watch xargs zip zsh'.split(
+        ' ',
+    ),
+)
+
+/** The programs among `entries` (commands or patterns) that can run others. */
+export function escapingPrograms(entries: readonly string[]): string[] {
+    const found = entries
+        .map(entry => entry.split(' ')[0] ?? '')
+        .map(program => program.slice(program.lastIndexOf('/') + 1))
+        .filter(program => RUNS_OTHERS.has(program))
+    return [...new Set(found)]
 }
 
 /** Who and what a policy covers, one phrase per condition. */

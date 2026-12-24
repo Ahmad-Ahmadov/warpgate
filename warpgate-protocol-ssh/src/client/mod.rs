@@ -314,6 +314,7 @@ pub async fn resolve_approved_ssh_chain(
             target_name: target.name.clone(),
             account_id: Some(authorized.account.id),
             account: Some(username.clone()),
+            posix_shell: admitted.options().posix_shell,
         },
     )
     .await
@@ -610,17 +611,30 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) -> Result<(), SshClientError> {
         let sending = self.state == RCState::Connected;
-        let refused = request_of(&op)
-            .and_then(|request| self.admit(sending, Some(channel_id), &request).err());
-        if let Some(refusal) = refused {
-            self.refuse_channel_op(channel_id, &op, refusal, reply)
-                .await;
-            return Ok(());
-        }
+        let decision =
+            request_of(&op).map(|request| self.admit(sending, Some(channel_id), &request));
+        let forward = match decision {
+            Some(Err(refusal)) => {
+                self.refuse_channel_op(channel_id, &op, refusal, reply)
+                    .await;
+                return Ok(());
+            }
+            Some(Ok(forward)) => forward,
+            None => None,
+        };
+        // A queued operation is kept as it was asked for, and decided again when it is sent.
         if !sending {
             self.pending_ops.push((channel_id, op));
             return Ok(());
         }
+        // Only the command as command control read it reaches the target.
+        let op = match (op, forward) {
+            (ChannelOperation::RequestExec(_), Some(command)) => {
+                info!(channel=%channel_id, %command, "Command control forwards the command as read");
+                ChannelOperation::RequestExec(command)
+            }
+            (op, _) => op,
+        };
 
         match op {
             ChannelOperation::OpenShell => {
@@ -653,26 +667,26 @@ impl RemoteClient {
         Ok(())
     }
 
-    /// Whether the connection's control policies let `request` reach the target. Each request
-    /// is decided once: as it is sent, or, for one still waiting for the connection, as soon
-    /// as the answer is known to be no.
+    /// Whether the connection's control policies let `request` reach the target, and, for a
+    /// command, what to send instead. Each request is decided once: as it is sent, or, for one
+    /// still waiting for the connection, as soon as the answer is known to be no.
     fn admit(
         &self,
         sending: bool,
         channel: Option<Uuid>,
         request: &SshRequest<'_>,
-    ) -> Result<(), ControlRefusal> {
+    ) -> Result<Option<String>, ControlRefusal> {
         match &self.controls {
             Some(controls) if sending || controls.refused_by(request).is_some() => {
                 controls.admit(self.id.0, channel, request)
             }
             // Still waiting: decided when it is sent.
-            Some(_) => Ok(()),
+            Some(_) => Ok(None),
             None if sending => Err(ControlRefusal(
                 "Warpgate does not know what this connection may do, so it refused the request."
                     .into(),
             )),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 

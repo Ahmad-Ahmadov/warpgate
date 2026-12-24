@@ -183,8 +183,10 @@
             : undefined,
     )
     const rulesProblem = $derived(
-        ssh.exec.mode === 'list' && !ssh.exec.commands?.length
-            ? 'List at least one command, or set commands to “None”.'
+        ssh.exec.mode === 'list' &&
+            !ssh.exec.commands?.length &&
+            !ssh.exec.patterns?.length
+            ? 'List at least one command or pattern, or set commands to “None”.'
             : undefined,
     )
     const canSave = $derived(

@@ -767,3 +767,65 @@ class Test:
                     time.sleep(0.2)
         finally:
             transport.close()
+
+    def test_commands_allowed_by_pattern_are_read_and_forwarded_as_read(
+        self,
+        processes: ProcessManager,
+        timeout,
+        ssh_server,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        rules = _rules(
+            exec=sdk.SshExecControl(
+                mode=sdk.SshExecMode.LIST,
+                patterns=["echo **", "cat"],
+                pipes=True,
+                denied_programs=["rm"],
+            )
+        )
+        connections = {}
+        with admin_client(url) as api:
+            for posix_shell in (True, False):
+                user, target = setup_user_and_target(
+                    processes,
+                    shared_wg,
+                    wg_c_ed25519_pubkey,
+                    ssh_port=ssh_server,
+                    posix_shell=posix_shell,
+                )
+                _policy(api, rules, user_id=user.id)
+                connections[posix_shell] = (user, target)
+
+            user, target = connections[True]
+            asked = api.evaluate_control_policies(
+                sdk.ControlEvaluationRequest(
+                    user_id=user.id,
+                    target_id=target.id,
+                    request=sdk.SshRequestKind.EXEC,
+                    value="echo $HOME",
+                )
+            )
+            assert not asked.allowed
+            assert "$" in asked.message
+
+        run = lambda pair, command: _run(
+            processes, shared_wg, *pair, timeout, command
+        )
+        status, stdout, stderr = run(connections[True], "echo   'a  b'  |   cat")
+        assert (status, stdout) == (0, b"a  b\n"), stderr
+
+        for command in (
+            "echo $(id)",
+            "echo a; echo b",
+            "echo a > /tmp/x",
+            "echo a | rm x",
+            "id",
+        ):
+            status, stdout, _ = run(connections[True], command)
+            assert status != 0 and not stdout, command
+
+        # The same rules on a target whose shell is not known.
+        status, stdout, _ = run(connections[False], "echo a")
+        assert status != 0 and not stdout

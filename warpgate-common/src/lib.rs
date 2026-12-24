@@ -10,6 +10,7 @@ pub mod fuzzy;
 pub mod helpers;
 pub mod http_headers;
 pub mod secrets;
+mod shell_command;
 mod state;
 mod try_macro;
 mod types;
@@ -24,5 +25,6 @@ pub use secrets::{
     BackendType, MaybeSecretRef, SecretBackendConfig, SecretError, SecretRef, SecretResolver,
     StoredSecrets, VaultAppRoleAuth, VaultAuthConfig, VaultKubernetesAuth, VaultTokenAuth,
 };
+pub use shell_command::{CommandLine, ShellOperator, ShellRefusal, parse_command_line};
 pub use state::GlobalParams;
 pub use types::*;

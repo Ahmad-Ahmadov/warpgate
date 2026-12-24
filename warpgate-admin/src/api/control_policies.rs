@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::{
     AdminPermission, ControlPolicyKind, ControlPolicyMode, SshControlRules, SshRequest,
-    SshRequestKind, TargetId, UserId, WarpgateError,
+    SshRequestKind, TargetId, TargetOptions, UserId, WarpgateError,
 };
 use warpgate_core::SessionsFilter;
 use warpgate_core::control_policy::{
@@ -363,6 +363,8 @@ async fn evaluation_subject(
         }
         only
     };
+    let posix_shell = serde_json::from_value::<TargetOptions>(target.options.clone())
+        .is_ok_and(|options| matches!(options, TargetOptions::Ssh(ssh) if ssh.posix_shell));
     Ok(Ok(ControlSubject {
         user_id: body.user_id,
         username: user.username,
@@ -370,6 +372,7 @@ async fn evaluation_subject(
         target_name: target.name,
         account_id: account.map(|account| account.id),
         account: account.map(|account| account.display_name()),
+        posix_shell,
     }))
 }
 
@@ -572,7 +575,7 @@ impl ControlPoliciesApi {
                         id: policy.id,
                         name: policy.name.clone(),
                         mode: policy.mode,
-                        allows: policy.allows(&request),
+                        allows: controls.allows(policy, &request),
                         readable: policy.rules.is_some(),
                     })
                     .collect(),

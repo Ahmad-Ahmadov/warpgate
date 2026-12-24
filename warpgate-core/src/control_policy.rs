@@ -27,8 +27,8 @@ use time::OffsetDateTime;
 use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::{
-    ControlPolicyKind, ControlPolicyMode, RoleId, SshControlRules, SshRequest, TargetGroupId,
-    TargetId, UserId, UserSessionId,
+    ControlPolicyKind, ControlPolicyMode, RoleId, RuleRefusal, SshControlRules, SshRequest,
+    TargetGroupId, TargetId, UserId, UserSessionId,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_db_entities::{
@@ -89,6 +89,9 @@ pub struct ControlSubject {
     pub account_id: Option<Uuid>,
     /// The name signed in with on the target.
     pub account: Option<String>,
+    /// The target is marked as running a POSIX shell, so a command can be read and
+    /// forwarded as it was read.
+    pub posix_shell: bool,
 }
 
 /// One policy, as it applies to a connection.
@@ -102,10 +105,17 @@ pub struct AppliedControlPolicy {
 }
 
 impl AppliedControlPolicy {
-    pub fn allows(&self, request: &SshRequest<'_>) -> bool {
+    /// What this policy says about `request`; see [`SshControlRules::decide`].
+    pub fn decide(
+        &self,
+        request: &SshRequest<'_>,
+        posix_shell: bool,
+    ) -> Result<Option<String>, RuleRefusal> {
         self.rules
             .as_ref()
-            .is_some_and(|rules| rules.allows(request))
+            .map_or(Err(RuleRefusal::NotAllowed), |rules| {
+                rules.decide(request, posix_shell)
+            })
     }
 }
 
@@ -168,11 +178,16 @@ impl ConnectionControls {
             .find(|policy| policy.mode == ControlPolicyMode::Enforce && policy.rules.is_none())
     }
 
+    /// Whether `policy`, one of this connection's, allows `request`.
+    pub fn allows(&self, policy: &AppliedControlPolicy, request: &SshRequest<'_>) -> bool {
+        policy.decide(request, self.subject.posix_shell).is_ok()
+    }
+
     /// The first enforcing policy that does not allow `request`. Records nothing.
     pub fn refused_by(&self, request: &SshRequest<'_>) -> Option<&AppliedControlPolicy> {
-        self.policies
-            .iter()
-            .find(|policy| policy.mode == ControlPolicyMode::Enforce && !policy.allows(request))
+        self.policies.iter().find(|policy| {
+            policy.mode == ControlPolicyMode::Enforce && !self.allows(policy, request)
+        })
     }
 
     /// The monitored policies that would refuse `request` if they were enforced.
@@ -181,14 +196,28 @@ impl ConnectionControls {
         request: SshRequest<'a>,
     ) -> impl Iterator<Item = &'a AppliedControlPolicy> {
         self.policies.iter().filter(move |policy| {
-            policy.mode == ControlPolicyMode::Monitor && !policy.allows(&request)
+            policy.mode == ControlPolicyMode::Monitor && !self.allows(policy, &request)
         })
     }
 
     /// Whether the enforced policies allow `request`, with the reason if not. Records nothing.
-    pub fn check(&self, request: &SshRequest<'_>) -> Result<(), ControlRefusal> {
-        self.refused_by(request)
-            .map_or(Ok(()), |policy| Err(refusal(policy, request)))
+    ///
+    /// `Ok(Some(..))` is the command to send in place of the one asked for: a policy allowed
+    /// it by reading it, and only what was read may reach the target. Monitored policies
+    /// never change what is sent.
+    pub fn check(&self, request: &SshRequest<'_>) -> Result<Option<String>, ControlRefusal> {
+        let mut forward = None;
+        for policy in &self.policies {
+            if policy.mode != ControlPolicyMode::Enforce {
+                continue;
+            }
+            match policy.decide(request, self.subject.posix_shell) {
+                // Every rewrite of one command is the same.
+                Ok(rewritten) => forward = forward.or(rewritten),
+                Err(why) => return Err(refusal(policy, request, &why)),
+            }
+        }
+        Ok(forward)
     }
 
     /// Decide a request that is being made, and record what was refused or would have been.
@@ -197,7 +226,7 @@ impl ConnectionControls {
         session_id: Uuid,
         channel: Option<Uuid>,
         request: &SshRequest<'_>,
-    ) -> Result<(), ControlRefusal> {
+    ) -> Result<Option<String>, ControlRefusal> {
         for policy in self.would_be_refused_by(*request) {
             self.record(session_id, channel, request, policy);
         }
@@ -232,8 +261,16 @@ impl ConnectionControls {
     }
 }
 
-fn refusal(policy: &AppliedControlPolicy, request: &SshRequest<'_>) -> ControlRefusal {
+fn refusal(
+    policy: &AppliedControlPolicy,
+    request: &SshRequest<'_>,
+    why: &RuleRefusal,
+) -> ControlRefusal {
     let what = request.describe();
+    let because = why
+        .reason()
+        .map(|reason| format!(": {reason}"))
+        .unwrap_or_default();
     let name = &policy.name;
     ControlRefusal(if policy.rules.is_none() {
         format!(
@@ -242,8 +279,8 @@ fn refusal(policy: &AppliedControlPolicy, request: &SshRequest<'_>) -> ControlRe
         )
     } else {
         format!(
-            "The policy \"{name}\" does not allow {what} on this target. Ask an administrator \
-             if you need it."
+            "The policy \"{name}\" does not allow {what} on this target{because}. Ask an \
+             administrator if you need it."
         )
     })
 }
@@ -706,6 +743,7 @@ mod combination_tests {
             target_name: "target".into(),
             account_id: None,
             account: None,
+            posix_shell: true,
         }
     }
 
@@ -714,10 +752,51 @@ mod combination_tests {
             exec: SshExecControl {
                 mode: SshExecMode::List,
                 commands: commands.iter().map(|&c| c.to_owned()).collect(),
-                denied: vec![],
+                ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_command_read_by_a_policy_is_forwarded_as_it_was_read() {
+        let patterns = SshControlRules {
+            exec: SshExecControl {
+                mode: SshExecMode::List,
+                patterns: vec!["ls **".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let request = SshRequest::Exec("ls   '-l'");
+        let enforced = ConnectionControls::new(
+            subject(),
+            vec![policy(
+                "a",
+                ControlPolicyMode::Enforce,
+                Some(patterns.clone()),
+            )],
+        );
+        assert_eq!(enforced.check(&request), Ok(Some("ls -l".into())));
+        let monitored = ConnectionControls::new(
+            subject(),
+            vec![policy(
+                "a",
+                ControlPolicyMode::Monitor,
+                Some(patterns.clone()),
+            )],
+        );
+        assert_eq!(monitored.check(&request), Ok(None));
+        // Not without knowing the target reads it the same way.
+        let unknown_shell = ConnectionControls::new(
+            ControlSubject {
+                posix_shell: false,
+                ..subject()
+            },
+            vec![policy("a", ControlPolicyMode::Enforce, Some(patterns))],
+        );
+        let refused = unknown_shell.check(&request).expect_err("refused");
+        assert!(refused.0.contains("POSIX"), "{refused}");
     }
 
     fn policy(

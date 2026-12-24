@@ -217,6 +217,7 @@ async fn disabled_policies_and_unreadable_rules() {
         target_name: "target".into(),
         account_id: None,
         account: None,
+        posix_shell: true,
     };
     let controls = connection_controls(&db, subject.clone()).await.unwrap();
     assert_eq!(controls.policies().len(), 1);

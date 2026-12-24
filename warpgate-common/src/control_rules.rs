@@ -6,13 +6,21 @@
 //! answer is `warpgate_protocol_ssh`.
 //!
 //! * Whatever a rule set does not allow is refused: `{}` allows signing in and nothing else.
-//! * Nothing is matched by pattern and no command line is interpreted: a command is allowed
-//!   or denied only when it is exactly, byte for byte, an entry of the list.
+//! * A command listed exactly, byte for byte, is allowed or denied without being read.
+//!   Anything more (patterns, pipes, sudo, denied programs) needs the command to be read as
+//!   a POSIX shell would read it, which only `shell_command` does: what it does not
+//!   understand is refused, and what it does is forwarded in one canonical form. That needs
+//!   the target to be marked as having a POSIX shell.
 //! * Unknown fields and versions are errors, so rules written by a newer server are not
 //!   half-understood by an older one: they are unreadable, and unreadable rules allow nothing.
 
+use std::fmt;
+
 use poem_openapi::{Enum, Object};
 use serde::{Deserialize, Serialize};
+
+use crate::shell_command::{Stars, parse_pattern_words};
+use crate::{CommandLine, ShellOperator, ShellRefusal, parse_command_line};
 
 /// The only rule format there is.
 pub const CONTROL_RULES_VERSION: u32 = 1;
@@ -96,6 +104,176 @@ pub enum SshExecMode {
     List,
 }
 
+/// Programs that run other programs as another user. Behind them a deny list or a pattern
+/// would be checking the wrong command, so only `sudo -n` is understood.
+const PRIVILEGED: &[&str] = &["doas", "pkexec", "run0", "su", "sudo", "sudoedit"];
+
+fn basename(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+fn is_privileged(program: &str) -> bool {
+    PRIVILEGED.contains(&basename(program))
+}
+
+/// Why rules do not allow a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleRefusal {
+    /// Nothing allows it; there is no more to say.
+    NotAllowed,
+    Denied,
+    DeniedProgram(String),
+    Unreadable(ShellRefusal),
+    NotPosixShell,
+    Operator(ShellOperator),
+    Privilege,
+}
+
+impl RuleRefusal {
+    /// What to tell the person who asked, beyond that it is not allowed.
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::NotAllowed => None,
+            _ => Some(self.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for RuleRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAllowed => f.write_str("it is not allowed"),
+            Self::Denied => f.write_str("it is on the denied list"),
+            Self::DeniedProgram(program) => write!(f, "{program} is a denied program"),
+            Self::Unreadable(why) => write!(f, "command control cannot read it safely: {why}"),
+            Self::NotPosixShell => f.write_str(
+                "reading it needs a POSIX shell, which this target is not marked as having",
+            ),
+            Self::Operator(operator) => {
+                write!(f, "the operator {} is not allowed", operator.as_str())
+            }
+            Self::Privilege => f.write_str(
+                "sudo is allowed only as `sudo -n <command>` where the policy turns it on, and \
+                 su, doas and pkexec are not",
+            ),
+        }
+    }
+}
+
+enum ArgumentPattern {
+    Exact(String),
+    /// `*`: one value that is not an option.
+    One,
+    /// `prefix*`
+    Prefix(String),
+    /// `**`, at the end: anything.
+    Rest,
+}
+
+/// One line of `patterns`: a program and what its arguments may be.
+struct CommandPattern {
+    program: String,
+    arguments: Vec<ArgumentPattern>,
+}
+
+impl CommandPattern {
+    fn parse(input: &str) -> Result<Self, String> {
+        let mut words = parse_pattern_words(input)
+            .map_err(|why| why.to_string())?
+            .into_iter();
+        let program = words.next().map(|word| word.text).unwrap_or_default();
+        if is_privileged(&program) {
+            return Err("write the command itself and turn sudo on".into());
+        }
+        let mut arguments = vec![];
+        for word in words {
+            if matches!(arguments.last(), Some(ArgumentPattern::Rest)) {
+                return Err("\"**\" can only be last".into());
+            }
+            arguments.push(match word.stars {
+                Stars::None => ArgumentPattern::Exact(word.text),
+                Stars::One => ArgumentPattern::One,
+                Stars::Suffix => ArgumentPattern::Prefix(word.text),
+                Stars::Rest => ArgumentPattern::Rest,
+            });
+        }
+        Ok(Self { program, arguments })
+    }
+
+    fn matches(&self, words: &[String]) -> bool {
+        let Some((program, arguments)) = words.split_first() else {
+            return false;
+        };
+        if *program != self.program {
+            return false;
+        }
+        let mut arguments = arguments.iter();
+        for pattern in &self.arguments {
+            let fits = match pattern {
+                ArgumentPattern::Rest => return true,
+                ArgumentPattern::Exact(value) => arguments.next() == Some(value),
+                ArgumentPattern::One => arguments.next().is_some_and(|a| !a.starts_with('-')),
+                ArgumentPattern::Prefix(prefix) => arguments.next().is_some_and(|a| {
+                    a.starts_with(prefix.as_str())
+                        && (!a.starts_with('-') || prefix.starts_with('-'))
+                        // A path kept under a directory must not climb out of it.
+                        && !a.split('/').any(|part| part == "..")
+                }),
+            };
+            if !fits {
+                return false;
+            }
+        }
+        arguments.next().is_none()
+    }
+}
+
+/// Which way an `scp` run on the target moves files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScpDirection {
+    Download,
+    Upload,
+}
+
+/// `words` as the `scp` the legacy protocol runs on the target, or `None`.
+fn scp_direction(words: &[String]) -> Option<ScpDirection> {
+    let (program, mut rest) = words.split_first()?;
+    if program != "scp" && program != "/usr/bin/scp" {
+        return None;
+    }
+    let mut direction = None;
+    while let Some((flag, after)) = rest.split_first() {
+        if flag == "--" {
+            rest = after;
+            return direction.filter(|_| !rest.is_empty());
+        }
+        let Some(letters) = flag.strip_prefix('-') else {
+            break;
+        };
+        if letters.is_empty() {
+            return None;
+        }
+        for letter in letters.chars() {
+            let way = match letter {
+                'f' => ScpDirection::Download,
+                't' => ScpDirection::Upload,
+                'v' | 'r' | 'p' | 'd' | 'q' => continue,
+                _ => return None,
+            };
+            if direction.replace(way).is_some() {
+                return None;
+            }
+        }
+        rest = after;
+    }
+    // Without `--`, nothing after the flags may look like one.
+    direction.filter(|_| !rest.is_empty() && rest.iter().all(|path| !path.starts_with('-')))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Commands run on their own, without an interactive shell.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Object)]
 #[serde(default, deny_unknown_fields)]
@@ -110,19 +288,170 @@ pub struct SshExecControl {
     /// this is only a guardrail: the same thing written differently is not matched.
     #[oai(default)]
     pub denied: Vec<String>,
+    // The fields below are left out of stored rules while unused, so that a server from
+    // before them can still read those rules.
+    /// With `mode` `list`, commands allowed by their words: a program, then its arguments,
+    /// where `*` is one value that is not an option, `prefix*` a value starting so and
+    /// without `..`, and `**` at the end anything.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    /// Programs that may not be run, by name, whatever path they are given by. A guardrail:
+    /// a program that runs others gets round it.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub denied_programs: Vec<String>,
+    /// With `mode` `list`: allowed commands may be joined with `|`.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub pipes: bool,
+    /// With `mode` `list`: allowed commands may be joined with `;`, `&&` and `||`.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub sequences: bool,
+    /// Allowed commands may be run as `sudo -n <command>`.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub sudo: bool,
+    /// Copying from the target with the legacy scp protocol.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub scp_download: bool,
+    /// Copying to the target with the legacy scp protocol.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub scp_upload: bool,
 }
 
 impl SshExecControl {
-    pub fn allows(&self, command: &str) -> bool {
+    /// Whether `command` may be run. `Ok(Some(..))` is what to send the target in its place:
+    /// the command as it was read.
+    pub fn decide(&self, command: &str, posix_shell: bool) -> Result<Option<String>, RuleRefusal> {
         let listed = |list: &[String]| list.iter().any(|entry| entry == command);
         if listed(&self.denied) {
-            return false;
+            return Err(RuleRefusal::Denied);
         }
-        match self.mode {
+        let exact = match self.mode {
             SshExecMode::Any => true,
             SshExecMode::None => false,
             SshExecMode::List => listed(&self.commands),
+        };
+        // Allowed as written, with nothing that needs it to be read.
+        if exact && self.denied_programs.is_empty() {
+            return Ok(None);
         }
+        if !exact && !self.reads_commands() {
+            return Err(RuleRefusal::NotAllowed);
+        }
+        if !posix_shell {
+            return Err(RuleRefusal::NotPosixShell);
+        }
+        let line = parse_command_line(command).map_err(RuleRefusal::Unreadable)?;
+        self.check_line(&line, exact)?;
+        Ok(Some(line.render()))
+    }
+
+    /// Whether something not listed word for word can still be allowed.
+    fn reads_commands(&self) -> bool {
+        let by_words = self.mode == SshExecMode::List
+            && (!self.patterns.is_empty() || self.pipes || self.sequences || self.sudo);
+        by_words || self.scp_download || self.scp_upload
+    }
+
+    /// `listed`: the whole line is allowed as it stands, leaving only what is denied.
+    fn check_line(&self, line: &CommandLine, listed: bool) -> Result<(), RuleRefusal> {
+        if let [words] = line.commands.as_slice()
+            && !listed
+            && self.allows_scp(words)
+        {
+            return self.check_denied(words);
+        }
+        if !listed {
+            if self.mode != SshExecMode::List {
+                return Err(RuleRefusal::NotAllowed);
+            }
+            for &operator in &line.operators {
+                let allowed = if operator == ShellOperator::Pipe {
+                    self.pipes
+                } else {
+                    self.sequences
+                };
+                if !allowed {
+                    return Err(RuleRefusal::Operator(operator));
+                }
+            }
+        }
+        for words in &line.commands {
+            self.check_command(words, listed)?;
+        }
+        Ok(())
+    }
+
+    fn allows_scp(&self, words: &[String]) -> bool {
+        match scp_direction(words) {
+            Some(ScpDirection::Download) => self.scp_download,
+            Some(ScpDirection::Upload) => self.scp_upload,
+            None => false,
+        }
+    }
+
+    fn check_command(&self, words: &[String], listed: bool) -> Result<(), RuleRefusal> {
+        let words = match words.first() {
+            Some(program) if is_privileged(program) => self.under_sudo(words)?,
+            _ => words,
+        };
+        self.check_denied(words)?;
+        if listed || self.permits(words) {
+            Ok(())
+        } else {
+            Err(RuleRefusal::NotAllowed)
+        }
+    }
+
+    fn check_denied(&self, words: &[String]) -> Result<(), RuleRefusal> {
+        let program = words.first().map(|program| basename(program));
+        match program {
+            Some(program) if self.denied_programs.iter().any(|denied| denied == program) => {
+                Err(RuleRefusal::DeniedProgram(program.to_owned()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The command `sudo -n` is asked to run. Nothing else sudo can do is understood, and
+    /// the program has to be sudo itself, not something of the same name elsewhere.
+    fn under_sudo<'a>(&self, words: &'a [String]) -> Result<&'a [String], RuleRefusal> {
+        let [program, flag, rest @ ..] = words else {
+            return Err(RuleRefusal::Privilege);
+        };
+        if !self.sudo || (program != "sudo" && program != "/usr/bin/sudo") || flag != "-n" {
+            return Err(RuleRefusal::Privilege);
+        }
+        let inner = match rest {
+            [dashes, inner @ ..] if dashes == "--" => inner,
+            _ => rest,
+        };
+        match inner.first() {
+            // sudo takes `-x` as its own option and `A=b` as a variable to set.
+            Some(program)
+                if !program.starts_with('-')
+                    && !program.contains('=')
+                    && !is_privileged(program) =>
+            {
+                Ok(inner)
+            }
+            _ => Err(RuleRefusal::Privilege),
+        }
+    }
+
+    /// Whether one command is listed, by its words or by a pattern.
+    fn permits(&self, words: &[String]) -> bool {
+        self.commands.iter().any(|entry| {
+            parse_command_line(entry)
+                .is_ok_and(|line| matches!(line.commands.as_slice(), [only] if only == words))
+        }) || self.patterns.iter().any(|pattern| {
+            CommandPattern::parse(pattern).is_ok_and(|pattern| pattern.matches(words))
+        })
     }
 }
 
@@ -338,10 +667,16 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 }
 
 impl SshControlRules {
-    pub fn allows(&self, request: &SshRequest<'_>) -> bool {
-        match *request {
+    /// Whether the rules allow `request` on a target whose shell is, or is not, known to be a
+    /// POSIX one. `Ok(Some(..))` is a command to run in place of the one asked for.
+    pub fn decide(
+        &self,
+        request: &SshRequest<'_>,
+        posix_shell: bool,
+    ) -> Result<Option<String>, RuleRefusal> {
+        let allowed = match *request {
+            SshRequest::Exec(command) => return self.exec.decide(command, posix_shell),
             SshRequest::Shell => self.shell,
-            SshRequest::Exec(command) => self.exec.allows(command),
             SshRequest::Subsystem(name) => name == "sftp" && self.sftp,
             SshRequest::Env(name) => self
                 .env
@@ -354,6 +689,11 @@ impl SshControlRules {
             }
             SshRequest::X11 => self.forwarding.x11,
             SshRequest::AgentForward => self.forwarding.agent,
+        };
+        if allowed {
+            Ok(None)
+        } else {
+            Err(RuleRefusal::NotAllowed)
         }
     }
 
@@ -373,23 +713,34 @@ impl SshControlRules {
             ));
         }
         match self.exec.mode {
-            SshExecMode::List if self.exec.commands.is_empty() => {
+            SshExecMode::List if self.exec.commands.is_empty() && self.exec.patterns.is_empty() => {
                 return Err(
-                    "List at least one command, or set the command mode to \"none\".".into(),
+                    "List at least one command or pattern, or set the command mode to \"none\"."
+                        .into(),
                 );
             }
             SshExecMode::Any | SshExecMode::None if !self.exec.commands.is_empty() => {
                 return Err("A list of allowed commands needs the command mode \"list\".".into());
             }
-            SshExecMode::None if !self.exec.denied.is_empty() => {
+            SshExecMode::None
+                if !self.exec.denied.is_empty() || !self.exec.denied_programs.is_empty() =>
+            {
                 return Err(
-                    "No command is allowed in the command mode \"none\". Remove the denied \
-                     commands."
+                    "No command is allowed in the command mode \"none\". Remove what is denied."
                         .into(),
                 );
             }
             _ => {}
         }
+        if self.exec.mode != SshExecMode::List
+            && (!self.exec.patterns.is_empty() || self.exec.pipes || self.exec.sequences)
+        {
+            return Err("Patterns, pipes and sequences need the command mode \"list\".".into());
+        }
+        if self.exec.mode == SshExecMode::None && self.exec.sudo {
+            return Err("sudo needs commands to run: change the command mode.".into());
+        }
+        self.validate_patterns()?;
         for commands in [&self.exec.commands, &self.exec.denied] {
             if commands.len() > MAX_CONTROL_COMMANDS {
                 return Err(format!(
@@ -434,19 +785,70 @@ impl SshControlRules {
         Ok(())
     }
 
+    fn validate_patterns(&self) -> Result<(), String> {
+        if self.exec.patterns.len() > MAX_CONTROL_COMMANDS
+            || self.exec.denied_programs.len() > MAX_CONTROL_COMMANDS
+        {
+            return Err(format!(
+                "A list holds up to {MAX_CONTROL_COMMANDS} entries."
+            ));
+        }
+        for pattern in &self.exec.patterns {
+            if pattern.len() > MAX_CONTROL_COMMAND_LENGTH {
+                return Err(format!(
+                    "A pattern is up to {MAX_CONTROL_COMMAND_LENGTH} bytes long."
+                ));
+            }
+            if let Err(why) = CommandPattern::parse(pattern) {
+                return Err(format!("\"{pattern}\" cannot be used as a pattern: {why}."));
+            }
+        }
+        for program in &self.exec.denied_programs {
+            let malformed = program.is_empty()
+                || program.len() > MAX_CONTROL_ENV_NAME_LENGTH
+                || program
+                    .chars()
+                    .any(|c| "/*=".contains(c) || c.is_whitespace() || c.is_control());
+            if malformed {
+                return Err(
+                    "A denied program is a name on its own, without a path, spaces or \"*\"."
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The rules in words, without any command text.
     pub fn describe(&self) -> String {
         let allowed = |value: bool| if value { "allowed" } else { "refused" };
-        let commands = match self.exec.mode {
+        let exec = &self.exec;
+        let mut commands = vec![match exec.mode {
             SshExecMode::None => "none".to_owned(),
-            SshExecMode::Any if self.exec.denied.is_empty() => "any".to_owned(),
-            SshExecMode::Any => format!("any, {} denied", self.exec.denied.len()),
-            SshExecMode::List => format!(
-                "{} listed, {} denied",
-                self.exec.commands.len(),
-                self.exec.denied.len()
-            ),
-        };
+            SshExecMode::Any => "any".to_owned(),
+            SshExecMode::List => format!("{} listed", exec.commands.len()),
+        }];
+        for (count, what) in [
+            (exec.patterns.len(), "patterns"),
+            (exec.denied.len(), "denied"),
+            (exec.denied_programs.len(), "programs denied"),
+        ] {
+            if count > 0 {
+                commands.push(format!("{count} {what}"));
+            }
+        }
+        for (on, what) in [
+            (exec.pipes, "pipes"),
+            (exec.sequences, "sequences"),
+            (exec.sudo, "sudo -n"),
+            (exec.scp_download, "scp download"),
+            (exec.scp_upload, "scp upload"),
+        ] {
+            if on {
+                commands.push(what.to_owned());
+            }
+        }
+        let commands = commands.join(", ");
         let forwarding = [
             ("local", self.forwarding.local),
             ("remote", self.forwarding.remote),
@@ -478,15 +880,47 @@ mod tests {
 
     use super::*;
 
+    impl SshControlRules {
+        /// Allowed on a target not marked as having a POSIX shell.
+        fn allows(&self, request: &SshRequest<'_>) -> bool {
+            self.decide(request, false).is_ok()
+        }
+    }
+
+    fn owned(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&c| c.to_owned()).collect()
+    }
+
     fn listed(commands: &[&str], denied: &[&str]) -> SshControlRules {
         SshControlRules {
             exec: SshExecControl {
                 mode: SshExecMode::List,
-                commands: commands.iter().map(|&c| c.to_owned()).collect(),
-                denied: denied.iter().map(|&c| c.to_owned()).collect(),
+                commands: owned(commands),
+                denied: owned(denied),
+                ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    fn patterns(patterns: &[&str]) -> SshExecControl {
+        SshExecControl {
+            mode: SshExecMode::List,
+            patterns: owned(patterns),
+            ..Default::default()
+        }
+    }
+
+    fn any_but(programs: &[&str]) -> SshExecControl {
+        SshExecControl {
+            mode: SshExecMode::Any,
+            denied_programs: owned(programs),
+            ..Default::default()
+        }
+    }
+
+    fn runs(exec: &SshExecControl, command: &str) -> bool {
+        exec.decide(command, true).is_ok()
     }
 
     const EVERY_REQUEST: [SshRequest<'static>; 10] = [
@@ -540,13 +974,193 @@ mod tests {
         let any = SshControlRules {
             exec: SshExecControl {
                 mode: SshExecMode::Any,
-                commands: vec![],
                 denied: vec!["reboot".into()],
+                ..Default::default()
             },
             ..Default::default()
         };
         assert!(!any.allows(&SshRequest::Exec("reboot")));
         assert!(any.allows(&SshRequest::Exec("uptime")));
+    }
+
+    #[test]
+    fn patterns_allow_by_words_and_forward_what_was_read() {
+        let exec = patterns(&[
+            "systemctl status *",
+            "journalctl -u nginx -n **",
+            "cat /var/log/*",
+        ]);
+        for (command, forwarded) in [
+            ("systemctl status nginx", "systemctl status nginx"),
+            ("systemctl   status 'nginx'", "systemctl status nginx"),
+            (
+                "journalctl -u nginx -n 100 -f",
+                "journalctl -u nginx -n 100 -f",
+            ),
+            ("journalctl -u nginx -n", "journalctl -u nginx -n"),
+            ("cat '/var/log/a b'", "cat '/var/log/a b'"),
+        ] {
+            assert_eq!(
+                exec.decide(command, true),
+                Ok(Some(forwarded.to_owned())),
+                "{command}"
+            );
+        }
+        for command in [
+            "systemctl status",
+            "systemctl status a b",
+            "systemctl status --host=evil",
+            "systemctl stop nginx",
+            "/tmp/systemctl status nginx",
+            "cat /var/log/../../etc/shadow",
+            "cat /etc/shadow",
+            "cat /var/log/a /etc/shadow",
+            "systemctl status nginx; id",
+            "systemctl status nginx | sh",
+            "systemctl status $(id)",
+            "systemctl status nginx > /etc/passwd",
+            "systemctl status nginx\nid",
+        ] {
+            assert!(!runs(&exec, command), "{command}");
+        }
+        assert_eq!(
+            exec.decide("systemctl status nginx", false),
+            Err(RuleRefusal::NotPosixShell)
+        );
+    }
+
+    #[test]
+    fn pipes_and_sequences_check_every_command() {
+        let mut exec = patterns(&["journalctl **", "grep *"]);
+        exec.commands = owned(&["uptime"]);
+        assert!(!runs(&exec, "journalctl -u a | grep error"));
+        exec.pipes = true;
+        assert!(runs(&exec, "journalctl -u a | grep error"));
+        assert!(runs(&exec, "uptime | grep load"));
+        assert!(!runs(&exec, "journalctl | sh"));
+        assert!(!runs(&exec, "journalctl; uptime"));
+        assert!(!runs(&exec, "journalctl && uptime"));
+        exec.sequences = true;
+        assert!(runs(&exec, "journalctl; uptime && grep x || uptime"));
+        assert!(!runs(&exec, "uptime; reboot"));
+    }
+
+    #[test]
+    fn denied_programs_are_found_wherever_they_are_run() {
+        let exec = any_but(&["rm"]);
+        assert_eq!(
+            exec.decide("ls  -l | wc", true),
+            Ok(Some("ls -l | wc".to_owned()))
+        );
+        for command in [
+            "rm x",
+            "/bin/rm x",
+            "'r'm x",
+            "ls; rm x",
+            "ls && /usr/bin/rm x",
+            "ls | rm x",
+            "sudo rm x",
+            "su -c 'rm x'",
+            "ls $(rm x)",
+            "echo `rm x`",
+            "time rm x",
+        ] {
+            assert!(!runs(&exec, command), "{command}");
+        }
+        // A program that runs another gets round the list: it is a guardrail.
+        assert!(runs(&exec, "env rm x"));
+        // Without the list nothing is read.
+        assert_eq!(any_but(&[]).decide("echo $(id) > f", false), Ok(None));
+    }
+
+    #[test]
+    fn sudo_runs_only_allowed_commands_and_only_without_a_password() {
+        let mut exec = patterns(&["systemctl restart nginx"]);
+        assert!(!runs(&exec, "sudo -n systemctl restart nginx"));
+        exec.sudo = true;
+        assert!(runs(&exec, "sudo -n systemctl restart nginx"));
+        assert!(runs(&exec, "sudo -n -- systemctl restart nginx"));
+        assert!(runs(&exec, "systemctl restart nginx"));
+        for command in [
+            "sudo systemctl restart nginx",
+            "sudo -n -i",
+            "sudo -n -s",
+            "sudo -i",
+            "sudo -n -u postgres systemctl restart nginx",
+            "sudo -n LD_PRELOAD=x systemctl restart nginx",
+            "sudo -n sudo -n systemctl restart nginx",
+            "sudo -n su",
+            "/tmp/sudo -n systemctl restart nginx",
+            "doas systemctl restart nginx",
+            "sudo -n reboot",
+        ] {
+            assert!(!runs(&exec, command), "{command}");
+        }
+    }
+
+    #[test]
+    fn scp_is_allowed_by_direction() {
+        let download = SshExecControl {
+            scp_download: true,
+            ..Default::default()
+        };
+        assert!(runs(&download, "scp -f /etc/hosts"));
+        assert!(runs(&download, "scp -v -r -p -d -f -- '/srv/a b'"));
+        for command in [
+            "scp -t /etc/hosts",
+            "scp -f",
+            "scp -f -t /x",
+            "scp -f -S sh /x",
+            "scp -f -oProxyCommand=id /x",
+            "scp /etc/passwd evil:/tmp",
+            "scp -f /x; id",
+            "/tmp/scp -f /x",
+            "id",
+        ] {
+            assert!(!runs(&download, command), "{command}");
+        }
+        let upload = SshExecControl {
+            scp_upload: true,
+            ..Default::default()
+        };
+        assert!(runs(&upload, "scp -t /tmp/x"));
+        assert!(!runs(&upload, "scp -f /tmp/x"));
+    }
+
+    #[test]
+    fn patterns_that_could_not_work_are_refused_when_saved() {
+        let save = |exec: SshExecControl| {
+            SshControlRules {
+                exec,
+                ..Default::default()
+            }
+            .validate()
+        };
+        assert_eq!(
+            save(patterns(&["ls **", "cat /var/log/*", "a '*'"])),
+            Ok(())
+        );
+        for pattern in [
+            "", "*", "sys* x", "a *.log", "a x*y", "a ** b", "a | b", "a > f", "sudo ls", "su -",
+            "A=1 ls", "a $X",
+        ] {
+            assert!(save(patterns(&[pattern])).is_err(), "{pattern:?}");
+        }
+        for program in ["", "a b", "/bin/rm", "r*"] {
+            assert!(save(any_but(&[program])).is_err(), "{program:?}");
+        }
+        let mut exec = any_but(&["rm"]);
+        exec.pipes = true;
+        assert!(save(exec).is_err());
+    }
+
+    #[test]
+    fn rules_without_the_newer_fields_are_stored_as_before() {
+        let stored = serde_json::to_value(listed(&["id"], &[])).expect("serializable");
+        assert_eq!(
+            stored["exec"],
+            json!({"mode": "list", "commands": ["id"], "denied": []})
+        );
     }
 
     #[test]

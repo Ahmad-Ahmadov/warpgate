@@ -8,7 +8,11 @@
     import Select from 'ui/Select.svelte'
     import Textarea from 'ui/Textarea.svelte'
     import Toggle from 'ui/Toggle.svelte'
-    import { linesToList, listToLines } from './commandControl'
+    import {
+        escapingPrograms,
+        linesToList,
+        listToLines,
+    } from './commandControl'
 
     interface Props {
         rules: SshControlRules
@@ -18,16 +22,73 @@
 
     // The text fields keep what was typed; the rules get the entries in it.
     let commands = $state(listToLines(rules.exec.commands))
+    let patterns = $state(listToLines(rules.exec.patterns))
     let denied = $state(listToLines(rules.exec.denied))
+    let deniedPrograms = $state(listToLines(rules.exec.deniedPrograms))
     let env = $state(listToLines(rules.env))
 
+    // What a command mode has no use for is left out of what is saved.
     $effect(() => {
+        const mode = rules.exec.mode
         rules.exec.commands =
-            rules.exec.mode === SshExecMode.List ? linesToList(commands) : []
+            mode === SshExecMode.List ? linesToList(commands) : []
+        rules.exec.patterns =
+            mode === SshExecMode.List ? linesToList(patterns) : []
         rules.exec.denied =
-            rules.exec.mode === SshExecMode.None ? [] : linesToList(denied)
+            mode === SshExecMode.None ? [] : linesToList(denied)
+        rules.exec.deniedPrograms =
+            mode === SshExecMode.None ? [] : linesToList(deniedPrograms)
+        if (mode !== SshExecMode.List) {
+            rules.exec.pipes = false
+            rules.exec.sequences = false
+        }
+        if (mode === SshExecMode.None) {
+            rules.exec.sudo = false
+        }
         rules.env = linesToList(env)
     })
+
+    const escaping = $derived(
+        rules.exec.mode === SshExecMode.List
+            ? escapingPrograms([
+                  ...linesToList(commands),
+                  ...linesToList(patterns),
+              ])
+            : [],
+    )
+    /** Some rule is about words and operators, so commands have to be read. */
+    const reads = $derived(
+        (rules.exec.mode === SshExecMode.List &&
+            (linesToList(patterns).length > 0 ||
+                rules.exec.pipes ||
+                rules.exec.sequences ||
+                rules.exec.sudo)) ||
+            (rules.exec.mode !== SshExecMode.None &&
+                linesToList(deniedPrograms).length > 0) ||
+            (rules.exec.mode !== SshExecMode.Any &&
+                (rules.exec.scpDownload || rules.exec.scpUpload)),
+    )
+
+    const JOINING = [
+        { key: 'pipes', label: 'Pipes', hint: 'Allowed commands joined with |' },
+        {
+            key: 'sequences',
+            label: 'Sequences',
+            hint: 'Allowed commands joined with ;, && or ||',
+        },
+    ] as const
+    const SCP = [
+        {
+            key: 'scpDownload',
+            label: 'scp download',
+            hint: 'From the target, with the legacy protocol (scp -O).',
+        },
+        {
+            key: 'scpUpload',
+            label: 'scp upload',
+            hint: 'To the target, with the legacy protocol (scp -O).',
+        },
+    ] as const
 
     const FORWARDING = [
         {
@@ -97,25 +158,82 @@
     {#if rules.exec.mode === SshExecMode.List}
         <Textarea
             label="Allowed commands"
-            rows={5}
+            rows={4}
             bind:value={commands}
             placeholder={'systemctl status nginx\njournalctl -u nginx -n 100'}
             hint="One command per line, matched exactly: the same command with another space or argument is refused."
         />
+        <Textarea
+            label="Allowed patterns"
+            rows={4}
+            bind:value={patterns}
+            placeholder={'systemctl status *\njournalctl -u nginx **\ncat /var/log/nginx/*'}
+            hint="A program and its arguments. * is one value that is not an option, start* a value beginning so (without ..), ** at the end anything."
+        />
+        <div class="switches">
+            {#each JOINING as item (item.key)}
+                <Toggle
+                    label={item.label}
+                    checked={rules.exec[item.key] ?? false}
+                    onchange={value => (rules.exec[item.key] = value)}
+                    hint={item.hint}
+                />
+            {/each}
+        </div>
     {/if}
     {#if rules.exec.mode !== SshExecMode.None}
         <Textarea
             label="Denied commands"
-            rows={3}
+            rows={2}
             bind:value={denied}
             hint="One command per line, matched exactly. A denied command stays refused."
         />
+        <Textarea
+            label="Denied programs"
+            rows={2}
+            bind:value={deniedPrograms}
+            placeholder={'rm\nshutdown'}
+            hint="Program names, whatever path they are run by. A command that cannot be read is refused."
+        />
+        <Toggle
+            label="sudo"
+            checked={rules.exec.sudo ?? false}
+            onchange={value => (rules.exec.sudo = value)}
+            hint="Allowed commands may be run as sudo -n <command>. Other uses of sudo, and su, are refused wherever commands are read."
+        />
     {/if}
-    {#if rules.exec.mode === SshExecMode.Any && linesToList(denied).length}
+    {#if rules.exec.mode !== SshExecMode.Any}
+        <div class="switches">
+            {#each SCP as item (item.key)}
+                <Toggle
+                    label={item.label}
+                    checked={rules.exec[item.key] ?? false}
+                    onchange={value => (rules.exec[item.key] = value)}
+                    hint={item.hint}
+                />
+            {/each}
+        </div>
+    {/if}
+    {#if reads}
+        <p class="hint">
+            These rules need the command read, so the target must have “POSIX
+            shell” on. Plain words, quotes and the operators you allow are
+            understood; variables, globs, substitutions and redirections are
+            refused.
+        </p>
+    {/if}
+    {#if escaping.length}
         <Callout tone="warning">
-            A deny list catches mistakes, not intent: the same command written
-            differently is not matched. To restrict what can run, list what is
-            allowed instead.
+            <code>{escaping.join(', ')}</code> can run other programs from
+            inside, so allowing {escaping.length === 1 ? 'it' : 'them'} allows
+            more than is listed here.
+        </Callout>
+    {/if}
+    {#if rules.exec.mode === SshExecMode.Any && (linesToList(denied).length || linesToList(deniedPrograms).length)}
+        <Callout tone="warning">
+            A deny list catches mistakes, not intent: a program that runs others
+            gets round it. To restrict what can run, list what is allowed
+            instead.
         </Callout>
     {/if}
 </div>

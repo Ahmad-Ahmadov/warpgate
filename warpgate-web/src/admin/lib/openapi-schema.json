@@ -11726,6 +11726,47 @@
             "items": {
               "type": "string"
             }
+          },
+          "patterns": {
+            "type": "array",
+            "description": "With `mode` `list`, commands allowed by their words: a program, then its arguments,\nwhere `*` is one value that is not an option, `prefix*` a value starting so and\nwithout `..`, and `**` at the end anything.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied_programs": {
+            "type": "array",
+            "description": "Programs that may not be run, by name, whatever path they are given by. A guardrail:\na program that runs others gets round it.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "pipes": {
+            "type": "boolean",
+            "description": "With `mode` `list`: allowed commands may be joined with `|`.",
+            "default": false
+          },
+          "sequences": {
+            "type": "boolean",
+            "description": "With `mode` `list`: allowed commands may be joined with `;`, `&&` and `||`.",
+            "default": false
+          },
+          "sudo": {
+            "type": "boolean",
+            "description": "Allowed commands may be run as `sudo -n <command>`.",
+            "default": false
+          },
+          "scp_download": {
+            "type": "boolean",
+            "description": "Copying from the target with the legacy scp protocol.",
+            "default": false
+          },
+          "scp_upload": {
+            "type": "boolean",
+            "description": "Copying to the target with the legacy scp protocol.",
+            "default": false
           }
         }
       },
@@ -12761,6 +12802,11 @@
           "jump_host": {
             "type": "string",
             "format": "uuid"
+          },
+          "posix_shell": {
+            "type": "boolean",
+            "description": "The account's shell reads commands as a POSIX shell does (sh, bash, dash, zsh, ksh),\nnot cmd.exe, PowerShell, fish, csh or a network device. Command control needs it to\nallow a command by anything but its exact text.",
+            "default": false
           }
         }
       },

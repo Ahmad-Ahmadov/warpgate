@@ -53,6 +53,7 @@ def setup_user_and_target(
     username="root",
     auth=None,
     jump_host=None,
+    posix_shell=False,
 ):
     if ssh_port is None:
         ssh_port = processes.start_ssh_server(
@@ -96,6 +97,7 @@ def setup_user_and_target(
                             sdk.SSHTargetAuthSshTargetPublicKeyAuth(kind="PublicKey")
                         ),
                         jump_host=jump_host,
+                        posix_shell=posix_shell,
                     )
                 ),
             )
