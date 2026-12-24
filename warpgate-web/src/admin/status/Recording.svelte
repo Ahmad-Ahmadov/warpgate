@@ -392,16 +392,15 @@
         height: var(--wg-control-height);
         padding: 0 var(--wg-control-padding-x);
         border-radius: var(--wg-radius-control);
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
         font: var(--wg-text-label-md);
         font-weight: 600;
         text-decoration: none;
     }
 
     .download:hover {
-        background: var(--wg-primary-container);
-        color: var(--wg-on-primary-container);
+        background: var(--wg-action-hover);
     }
 
     .download:focus-visible {

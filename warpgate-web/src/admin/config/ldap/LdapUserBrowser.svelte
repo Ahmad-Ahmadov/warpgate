@@ -91,7 +91,7 @@
 
             {#if users.length === 0}
                 <div class="text-center my-5">
-                    <Button class="btn btn-primary" click={loadUsers}>
+                    <Button variant="primary" click={loadUsers}>
                         Load Users from LDAP
                     </Button>
                 </div>
@@ -116,14 +116,16 @@
                     </span>
                     <div class="d-flex gap-2">
                         <Button
-                            class="btn btn-sm btn-primary"
+                            variant="primary"
+                            size="compact"
                             click={batchImport}
                             disabled={selectedUserDns.length === 0}
                         >
                             Import {selectedUserDns.length} selected
                         </Button>
                         <Button
-                            class="btn btn-sm btn-secondary"
+                            size="compact"
+                            label="Reload users from LDAP"
                             click={loadUsers}
                         >
                             <Fa icon={faRefresh} />

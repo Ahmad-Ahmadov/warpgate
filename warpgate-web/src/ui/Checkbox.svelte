@@ -144,7 +144,7 @@
         border: var(--wg-border-width) solid var(--wg-border-strong);
         border-radius: var(--wg-radius-sm);
         background: var(--wg-surface-sunken);
-        color: var(--wg-on-primary);
+        color: var(--wg-on-action);
         transition:
             background var(--wg-duration-fast) var(--wg-easing),
             border-color var(--wg-duration-fast) var(--wg-easing);
@@ -152,8 +152,8 @@
 
     input:checked + .wg-check-box,
     input:indeterminate + .wg-check-box {
-        background: var(--wg-primary);
-        border-color: var(--wg-primary);
+        background: var(--wg-action);
+        border-color: var(--wg-action);
     }
 
     input:focus-visible + .wg-check-box {

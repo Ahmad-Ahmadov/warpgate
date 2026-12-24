@@ -212,14 +212,13 @@
 
     .action-primary {
         border-color: transparent;
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
         font-weight: 600;
     }
 
     .action-primary:hover {
-        background: var(--wg-primary-container);
-        color: var(--wg-on-primary-container);
+        background: var(--wg-action-hover);
     }
 
     .action:focus-visible {
@@ -233,7 +232,7 @@
         height: 7px;
         border-radius: var(--wg-radius-full);
         background: var(--wg-secondary);
-        box-shadow: 0 0 0 2px var(--wg-on-primary);
+        box-shadow: 0 0 0 2px var(--wg-on-action);
         animation: live-pulse 1.6s var(--wg-easing) infinite;
     }
 

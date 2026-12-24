@@ -134,7 +134,7 @@
     }
 
     .choice input {
-        accent-color: var(--wg-primary);
+        accent-color: var(--wg-action);
     }
 
     .choice input:focus-visible {

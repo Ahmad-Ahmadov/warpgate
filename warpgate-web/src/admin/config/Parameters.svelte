@@ -321,7 +321,7 @@
                                 id="password-policy"
                                 title="Password policy"
                             >
-                                <label class="wg-field-group">
+                                <label class="wg-field-group mb-2">
                                     <span class="wg-field-label"
                                         >Minimum length (0 = no
                                         requirement)</span
@@ -1448,7 +1448,7 @@
                         <StickyActionBar>
                             <Button
                                 type="button"
-                                class="btn btn-primary"
+                                variant="primary"
                                 disabled={!formValid}
                                 click={save}
                             >

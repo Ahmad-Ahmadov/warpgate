@@ -110,7 +110,7 @@
         z-index: 10;
         height: var(--wg-topbar-height);
         padding: 0 var(--wg-content-padding);
-        background: var(--wg-surface-container);
+        background: var(--wg-topbar-bg);
         border-bottom: var(--wg-border-width) solid var(--wg-border);
     }
 
