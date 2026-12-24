@@ -174,7 +174,7 @@
             rows={2}
             bind:value={sftpPaths}
             placeholder={'/srv/app\n/var/log/nginx'}
-            hint="One absolute path per line, with everything under it. Leave empty for anywhere. Links are judged by where they lead."
+            hint="One absolute path per line, with everything under it. Leave empty for anywhere. Write them without links: a path is judged by where it leads."
         />
         <Textarea
             label="Denied paths"
@@ -186,7 +186,8 @@
         {#if filesLimited && (rules.shell || rules.exec.mode !== SshExecMode.None || rules.exec.scpDownload || rules.exec.scpUpload)}
             <Callout tone="warning">
                 These limits hold SFTP only. A shell, commands and legacy scp
-                reach the same files without them.
+                reach the same files without them, and work here only on targets
+                with “POSIX shell” switched on.
             </Callout>
         {/if}
     {/if}

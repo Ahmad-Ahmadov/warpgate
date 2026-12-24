@@ -276,6 +276,31 @@ impl ConnectionControls {
         })
     }
 
+    /// The denied paths of the policies limiting file transfer, each once.
+    pub fn denied_file_paths(&self) -> Vec<String> {
+        let mut paths = self
+            .file_policies()
+            .filter_map(|policy| policy.rules.as_ref())
+            .flat_map(|rules| rules.sftp_denied_paths.iter().cloned())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// Denies, beside each written path, where the target says it really leads: `aliases` are
+    /// pairs of the two. Adds to what is denied and never to what is allowed.
+    pub fn deny_also(&mut self, aliases: &[(String, String)]) {
+        for rules in self.policies.iter_mut().filter_map(|p| p.rules.as_mut()) {
+            let more = aliases
+                .iter()
+                .filter(|(written, _)| rules.sftp_denied_paths.contains(written))
+                .map(|(_, leads_to)| leads_to.clone())
+                .collect::<Vec<_>>();
+            rules.sftp_denied_paths.extend(more);
+        }
+    }
+
     /// The policies that do not allow a file operation doing all of `checks`: the first
     /// enforced one, and every monitored one. Records nothing.
     pub fn file_refusals(

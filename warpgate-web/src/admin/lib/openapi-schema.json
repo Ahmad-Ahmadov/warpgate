@@ -11671,7 +11671,7 @@
           },
           "sftp": {
             "type": "boolean",
-            "description": "File transfer over the SFTP subsystem. Other subsystems are always refused.",
+            "description": "File transfer over the SFTP subsystem. Other subsystems are always refused. While it\nis limited, a shell or command also needs the target to be marked as having a POSIX\nshell.",
             "default": false
           },
           "sftp_read_only": {
@@ -11681,7 +11681,7 @@
           },
           "sftp_paths": {
             "type": "array",
-            "description": "The only directories and files SFTP may touch, as absolute paths; anywhere if empty.\nLinks are followed on the target first, so a path is judged by where it leads.",
+            "description": "The only directories and files SFTP may touch, as absolute paths; anywhere if empty.\nLinks are followed on the target first, so a path is judged by where it leads: write\nthese as the target resolves them, without links.",
             "default": [],
             "items": {
               "type": "string"
@@ -11689,7 +11689,7 @@
           },
           "sftp_denied_paths": {
             "type": "array",
-            "description": "Directories and files SFTP may not touch, also inside the allowed ones. Compared with\nthe case as written.",
+            "description": "Directories and files SFTP may not touch, also inside the allowed ones. Compared with\nthe case as written. Where one is reached through a link, what it leads to is denied\ntoo.",
             "default": [],
             "items": {
               "type": "string"

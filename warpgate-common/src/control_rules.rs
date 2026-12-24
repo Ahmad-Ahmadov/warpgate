@@ -177,6 +177,9 @@ pub enum RuleRefusal {
     SftpPath,
     /// A file operation whose effect cannot be checked against the limits.
     SftpUnsupported,
+    /// A shell or command while file transfer is limited, on an account that may be forced
+    /// to serve files.
+    UnprovenShell,
 }
 
 impl RuleRefusal {
@@ -215,6 +218,10 @@ impl fmt::Display for RuleRefusal {
             Self::SftpUnsupported => {
                 f.write_str("this file operation cannot be checked against the limits")
             }
+            Self::UnprovenShell => f.write_str(
+                "with file transfer limited, this needs the target to be marked as having a \
+                 POSIX shell",
+            ),
         }
     }
 }
@@ -584,7 +591,9 @@ pub struct SshControlRules {
     #[oai(default)]
     pub shell: bool,
     pub exec: SshExecControl,
-    /// File transfer over the SFTP subsystem. Other subsystems are always refused.
+    /// File transfer over the SFTP subsystem. Other subsystems are always refused. While it
+    /// is limited, a shell or command also needs the target to be marked as having a POSIX
+    /// shell.
     #[oai(default)]
     pub sftp: bool,
     /// SFTP may only read: nothing is uploaded, changed, moved or removed.
@@ -592,12 +601,14 @@ pub struct SshControlRules {
     #[serde(skip_serializing_if = "is_false")]
     pub sftp_read_only: bool,
     /// The only directories and files SFTP may touch, as absolute paths; anywhere if empty.
-    /// Links are followed on the target first, so a path is judged by where it leads.
+    /// Links are followed on the target first, so a path is judged by where it leads: write
+    /// these as the target resolves them, without links.
     #[oai(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sftp_paths: Vec<String>,
     /// Directories and files SFTP may not touch, also inside the allowed ones. Compared with
-    /// the case as written.
+    /// the case as written. Where one is reached through a link, what it leads to is denied
+    /// too.
     #[oai(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sftp_denied_paths: Vec<String>,
@@ -826,8 +837,17 @@ impl SshControlRules {
         posix_shell: bool,
     ) -> Result<Option<String>, RuleRefusal> {
         let allowed = match *request {
-            SshRequest::Exec(command) => return self.exec.decide(command, posix_shell),
-            SshRequest::Shell => self.shell,
+            SshRequest::Exec(command) => {
+                let forward = self.exec.decide(command, posix_shell)?;
+                self.proven_shell(posix_shell)?;
+                return Ok(forward);
+            }
+            SshRequest::Shell => {
+                if self.shell {
+                    self.proven_shell(posix_shell)?;
+                }
+                self.shell
+            }
             SshRequest::Subsystem(name) => name == "sftp" && self.sftp,
             SshRequest::Env(name) => self
                 .env
@@ -858,6 +878,16 @@ impl SshControlRules {
             Ok(None)
         } else {
             Err(RuleRefusal::NotAllowed)
+        }
+    }
+
+    /// With file transfer limited, a shell or command needs an account known to run a shell:
+    /// one forced to serve files would take SFTP on either, unfiltered.
+    fn proven_shell(&self, posix_shell: bool) -> Result<(), RuleRefusal> {
+        if self.limits_sftp() && !posix_shell {
+            Err(RuleRefusal::UnprovenShell)
+        } else {
+            Ok(())
         }
     }
 
@@ -1596,6 +1626,24 @@ mod tests {
         let open = files(false, &[], &[]);
         assert!(!open.limits_sftp());
         assert_eq!(open.decide_file(SftpAccess::Other, None), Ok(()));
+    }
+
+    #[test]
+    fn limited_file_transfer_needs_a_proven_shell_for_a_shell_or_command() {
+        let mut rules = files(true, &[], &[]);
+        rules.shell = true;
+        rules.exec.mode = SshExecMode::Any;
+        for request in [SshRequest::Shell, SshRequest::Exec("id")] {
+            assert_eq!(
+                rules.decide(&request, false),
+                Err(RuleRefusal::UnprovenShell)
+            );
+            assert!(rules.decide(&request, true).is_ok());
+        }
+        assert!(rules.allows(&SshRequest::Subsystem("sftp")));
+        // Without limits nothing changes.
+        rules.sftp_read_only = false;
+        assert!(rules.allows(&SshRequest::Shell));
     }
 
     #[test]

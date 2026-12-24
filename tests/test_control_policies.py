@@ -439,6 +439,7 @@ class Test:
                 write(sftp, f"{work}/open/a", "a")
                 write(sftp, f"{work}/closed/b", "b")
                 sftp.symlink(f"{work}/closed/b", f"{work}/open/way-out")
+                sftp.symlink(f"{work}/closed", f"{work}/secret")
 
             limit(sftp_read_only=True)
             with files() as sftp:
@@ -467,6 +468,37 @@ class Test:
                 # Relative to the home directory.
                 refused(read, sftp, ".profile")
                 assert read(sftp, f"{work}/open/a") == b"a"
+
+            # A denied path that goes through a link denies what it leads to.
+            limit(sftp_denied_paths=[f"{work}/secret"])
+            with files() as sftp:
+                refused(read, sftp, f"{work}/closed/b")
+                refused(read, sftp, f"{work}/secret/b")
+                assert read(sftp, f"{work}/open/a") == b"a"
+                # A link is not moved: from elsewhere it would lead somewhere else.
+                refused(sftp.rename, f"{work}/open/way-out", f"{work}/open/moved")
+
+            # A terminal asked for first does not reach the file server.
+            transport = _connect(shared_wg, user, target)
+            try:
+                channel = transport.open_session()
+                channel.get_pty()
+                channel.invoke_subsystem("sftp")
+                sftp = paramiko.SFTPClient(channel)
+                assert read(sftp, f"{work}/open/a") == b"a"
+            finally:
+                transport.close()
+
+            # An account not known to have a shell could be one forced to serve files,
+            # which would take SFTP on a command channel, past the limits.
+            limit(sftp_read_only=True, exec=_any_command())
+            transport = _connect(shared_wg, user, target)
+            try:
+                channel = transport.open_session()
+                channel.exec_command("echo unchecked")
+                assert channel.makefile("rb").read() == b""
+            finally:
+                transport.close()
 
             entries = _audited(
                 api,

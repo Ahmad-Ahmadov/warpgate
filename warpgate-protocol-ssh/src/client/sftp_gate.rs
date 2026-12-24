@@ -6,10 +6,15 @@
 //! and nothing else of what is in the stream is changed.
 //!
 //! Path limits are judged on where a path leads, not on how it is written. Before a request
-//! goes on, the gate asks the target to resolve its paths (`REALPATH`, under ids of its own)
-//! and then sends the request with the resolved paths, so what was judged is what runs. This
-//! trusts the target's `REALPATH` to follow links, as OpenSSH's does. A link that changes
-//! between the two is not caught: the gate lets none be made, but renaming can move one.
+//! goes on, the gate asks the target to resolve its paths (`REALPATH`, under ids of its own),
+//! then to look at every step of what came back (`LSTAT`), and sends the request with the
+//! resolved paths. A link still standing in one is refused, so a target whose `REALPATH`
+//! does not follow links fails closed. Before the first request it also asks where the
+//! denied paths lead, and denies that too.
+//!
+//! What was judged can still change before it runs. The gate lets no link be made or moved,
+//! but someone with other access to the same files can, and moving a directory takes along
+//! the links in it. The target's own permissions are the boundary.
 //!
 //! A file server started on a terminal would read other bytes than the gate saw, so a
 //! channel that asks for one keeps it from the target until it is known what runs.
@@ -56,6 +61,14 @@ const STATUS_PERMISSION_DENIED: u32 = 3;
 const STATUS_FAILURE: u32 = 4;
 const STATUS_OP_UNSUPPORTED: u32 = 8;
 
+/// Which attributes are given, ahead of them.
+const ATTR_SIZE: u32 = 1;
+const ATTR_OWNER: u32 = 2;
+const ATTR_PERMISSIONS: u32 = 4;
+/// The file type within the permissions, and its value for a symbolic link.
+const MODE_TYPE: u32 = 0o170_000;
+const MODE_LINK: u32 = 0o120_000;
+
 /// The protocol version spoken. Others lay requests out differently.
 const SPOKEN_VERSION: u32 = 3;
 /// `SSH_FXF_READ` on its own: every other combination of flags writes.
@@ -67,6 +80,8 @@ const MAX_REPLY: usize = 4 << 20;
 /// Of requests waiting while the paths of an earlier one are resolved.
 const MAX_WAITING: usize = 16 << 20;
 const MAX_UNANSWERED: usize = 1 << 16;
+/// Deeper than any real path goes.
+const MAX_DEPTH: usize = 256;
 
 /// The stream is not SFTP the gate can follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -159,6 +174,26 @@ fn join(directory: &[u8], name: &[u8]) -> Vec<u8> {
     path
 }
 
+/// Each step along a path: `/a`, `/a/b` and `/a/b/c` for `/a/b/c`.
+fn prefixes(path: &[u8]) -> Vec<Vec<u8>> {
+    let mut walked = vec![];
+    let mut steps = vec![];
+    for part in path.split(|&b| b == b'/').filter(|part| !part.is_empty()) {
+        walked.push(b'/');
+        walked.extend_from_slice(part);
+        steps.push(walked.clone());
+    }
+    steps
+}
+
+/// Whether limits can be held to a path the target gave: absolute and written out in full.
+fn is_resolved(path: &[u8]) -> bool {
+    let mut parts = path.split(|&b| b == b'/').filter(|part| !part.is_empty());
+    path.starts_with(b"/")
+        && parts.clone().count() <= MAX_DEPTH
+        && !parts.any(|part| part == b"." || part == b"..")
+}
+
 /// Which file an operation on a path is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reach {
@@ -172,6 +207,8 @@ struct PathArgument {
     name: Vec<u8>,
     reach: Reach,
     access: SftpAccess,
+    /// Taken to another place, where a link would lead on from there.
+    moved: bool,
 }
 
 struct Request {
@@ -256,6 +293,7 @@ impl Request {
                     name: fields.string()?.to_vec(),
                     reach,
                     access,
+                    moved: false,
                 })
             })
             .collect::<Result<Vec<_>, SftpViolation>>()?;
@@ -265,6 +303,12 @@ impl Request {
         {
             path.access = Write;
             operation = "write";
+        }
+        // These take their first path to their second.
+        if matches!(operation, "rename" | "link")
+            && let Some(source) = paths.first_mut()
+        {
+            source.moved = true;
         }
         Ok(Self {
             id,
@@ -302,13 +346,11 @@ impl Request {
     }
 }
 
-/// What the gate is asking the target about a path.
+/// What the gate is asking about the path it is resolving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// Where the whole path leads.
     Whole,
-    /// Whether one that leads nowhere exists at all, as a link does.
-    Dangling,
     /// Where its directory leads, to which its name is then added.
     Directory,
 }
@@ -319,14 +361,31 @@ struct Resolving {
     packet: Vec<u8>,
     resolved: Vec<Vec<u8>>,
     step: Step,
-    /// Of the gate's own request to the target.
-    id: u32,
+}
+
+/// What the gate is waiting for the target to tell it.
+enum Task {
+    /// Where the denied paths lead.
+    Prepare(Vec<String>),
+    /// Where the next path of a held request leads.
+    Resolve(Resolving),
+    /// Whether a link still stands along the resolved paths of a held request.
+    Verify(Resolving),
+}
+
+/// Requests of the gate's own, all for one task.
+struct Asking {
+    task: Task,
+    ids: Vec<u32>,
+    /// One for each id, as they come in.
+    answers: Vec<Option<Answer>>,
 }
 
 /// What the target said to the gate.
 enum Answer {
     Path(Vec<u8>),
-    Attributes,
+    /// The type and permissions of a file, if the target gave them.
+    Attributes(Option<u32>),
     Status(u32),
 }
 
@@ -343,10 +402,35 @@ impl Answer {
                 }
                 Ok(Self::Path(fields.string()?.to_vec()))
             }
-            ATTRS => Ok(Self::Attributes),
+            ATTRS => {
+                let flags = fields.u32()?;
+                // The size and then the owner come before the permissions, eight bytes each.
+                for flag in [ATTR_SIZE, ATTR_OWNER] {
+                    if flags & flag != 0 {
+                        fields.u32()?;
+                        fields.u32()?;
+                    }
+                }
+                let mode = (flags & ATTR_PERMISSIONS != 0)
+                    .then(|| fields.u32())
+                    .transpose()?;
+                Ok(Self::Attributes(mode))
+            }
             STATUS => Ok(Self::Status(fields.u32()?)),
             _ => Err(unexpected),
         }
+    }
+
+    /// The path, if one came back that limits can be held to.
+    fn found(&self) -> Option<&[u8]> {
+        match self {
+            Self::Path(path) if is_resolved(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn is_link(&self) -> bool {
+        matches!(self, Self::Attributes(Some(mode)) if mode & MODE_TYPE == MODE_LINK)
     }
 }
 
@@ -369,7 +453,7 @@ pub(crate) struct SftpGate {
     from_target: Vec<u8>,
     waiting: VecDeque<Vec<u8>>,
     waiting_bytes: usize,
-    resolving: Option<Resolving>,
+    asking: Option<Asking>,
     /// Ids of the client's requests that the target has not answered.
     unanswered: HashSet<u32>,
     /// Refusals without a path already recorded: one transfer repeats them for every block.
@@ -389,7 +473,7 @@ impl SftpGate {
             from_target: vec![],
             waiting: VecDeque::new(),
             waiting_bytes: 0,
-            resolving: None,
+            asking: None,
             unanswered: HashSet::new(),
             recorded: HashSet::new(),
             gave_up: false,
@@ -400,9 +484,10 @@ impl SftpGate {
         self.controls.enforces_sftp_limits()
     }
 
-    /// Nothing from the client is being held back.
+    /// Nothing from the client is being held back, or is about to be.
     pub fn idle(&self) -> bool {
-        self.resolving.is_none() && self.waiting.is_empty()
+        self.gave_up
+            || (self.phase != Phase::Version && self.asking.is_none() && self.waiting.is_empty())
     }
 
     pub fn client_sent(&mut self, data: &[u8]) -> Result<Relay, SftpViolation> {
@@ -448,8 +533,12 @@ impl SftpGate {
     /// Passes on everything held, in the order it came.
     fn give_up(&mut self, relay: &mut Relay) {
         self.gave_up = true;
-        if let Some(resolving) = self.resolving.take() {
-            put_string(&mut relay.to_target, &resolving.packet);
+        if let Some(Asking {
+            task: Task::Resolve(held) | Task::Verify(held),
+            ..
+        }) = self.asking.take()
+        {
+            put_string(&mut relay.to_target, &held.packet);
         }
         for packet in self.waiting.drain(..) {
             put_string(&mut relay.to_target, &packet);
@@ -477,9 +566,9 @@ impl SftpGate {
         Ok(())
     }
 
-    /// Deals with the requests waiting, until one needs the target first.
+    /// Deals with the requests waiting, until the gate has to ask the target something.
     fn advance(&mut self, relay: &mut Relay) -> Result<(), SftpViolation> {
-        while self.resolving.is_none() && self.phase != Phase::Version {
+        while self.asking.is_none() && self.phase != Phase::Version {
             let Some(packet) = self.waiting.pop_front() else {
                 break;
             };
@@ -543,14 +632,13 @@ impl SftpGate {
             .iter()
             .any(|(policy, _)| policy.mode == ControlPolicyMode::Enforce);
         if !request.paths.is_empty() && !refused_anyway && self.controls.limits_sftp_paths() {
-            let resolving = Resolving {
+            let held = Resolving {
                 request,
                 packet,
                 resolved: vec![],
                 step: Step::Whole,
-                id: 0,
             };
-            return self.resolve_next(resolving, relay);
+            return self.resolve_next(held, relay);
         }
         self.judge(&request, &packet, None, None, relay)
     }
@@ -619,52 +707,127 @@ impl SftpGate {
         Ok(())
     }
 
-    /// Asks about the next path still to resolve, or judges the request once none is left.
-    fn resolve_next(
-        &mut self,
-        resolving: Resolving,
-        relay: &mut Relay,
-    ) -> Result<(), SftpViolation> {
-        let Some(path) = resolving.request.paths.get(resolving.resolved.len()) else {
-            let Resolving {
-                request,
-                packet,
-                resolved,
-                ..
-            } = resolving;
-            return self.judge(&request, &packet, Some(&resolved), None, relay);
-        };
-        let step = if path.reach == Reach::Entry && split(&path.name).is_some() {
-            Step::Directory
-        } else {
-            Step::Whole
-        };
-        self.ask(resolving, step, relay);
+    /// Puts `questions` to the target, under ids none of the client's unanswered requests has.
+    fn ask(&mut self, task: Task, questions: Vec<(u8, Vec<u8>)>, relay: &mut Relay) {
+        let mut id = u32::MAX;
+        let mut ids = Vec::with_capacity(questions.len());
+        for (kind, path) in questions {
+            while self.unanswered.contains(&id) {
+                id -= 1;
+            }
+            let mut packet = vec![kind];
+            packet.extend_from_slice(&id.to_be_bytes());
+            put_string(&mut packet, &path);
+            put_string(&mut relay.to_target, &packet);
+            ids.push(id);
+            id -= 1;
+        }
+        let answers = ids.iter().map(|_| None).collect();
+        self.asking = Some(Asking { task, ids, answers });
+    }
+
+    /// Asks where the denied paths lead, before anything is judged against them.
+    fn prepare(&mut self, relay: &mut Relay) {
+        let paths = self.controls.denied_file_paths();
+        let mut questions = vec![];
+        for path in &paths {
+            let path = path.as_bytes();
+            questions.push((REALPATH, path.to_vec()));
+            if let Some((directory, _)) = split(path) {
+                questions.push((REALPATH, directory.to_vec()));
+            }
+            // As written, to tell a target whose `REALPATH` does not follow links.
+            questions.extend(prefixes(path).into_iter().map(|step| (LSTAT, step)));
+        }
+        if !questions.is_empty() {
+            self.ask(Task::Prepare(paths), questions, relay);
+        }
+    }
+
+    /// Denies where each denied path really leads, beside how it is written. `answers` are
+    /// in the order [`Self::prepare`] asked.
+    fn prepared(&mut self, paths: &[String], answers: &[Answer]) -> Result<(), SftpViolation> {
+        let mut answers = answers.iter();
+        let mut aliases = vec![];
+        for written in paths {
+            let path = written.as_bytes();
+            let whole = answers.next().and_then(Answer::found);
+            // The entry of that name is denied where its directory really is, too.
+            let entry = split(path).and_then(|(_, name)| {
+                let directory = answers.next().and_then(Answer::found)?;
+                Some(join(directory, name))
+            });
+            // Counted, not searched: every one of them has to be taken.
+            let links = answers
+                .by_ref()
+                .take(prefixes(path).len())
+                .filter(|answer| answer.is_link())
+                .count();
+            if links > 0 && whole.is_some_and(|whole| prefixes(whole) == prefixes(path)) {
+                return Err(SftpViolation(
+                    "the target does not follow links, so a denied path cannot be held",
+                ));
+            }
+            for found in whole.map(<[u8]>::to_vec).into_iter().chain(entry) {
+                if prefixes(&found) != prefixes(path) {
+                    let found = String::from_utf8(found).map_err(|_| {
+                        SftpViolation("a denied path leads to a name that is not text")
+                    })?;
+                    aliases.push((written.clone(), found));
+                }
+            }
+        }
+        self.controls.deny_also(&aliases);
         Ok(())
     }
 
-    fn ask(&mut self, mut resolving: Resolving, step: Step, relay: &mut Relay) {
-        let path = current_path(&resolving);
-        let (kind, about) = match step {
-            Step::Whole => (REALPATH, path),
-            Step::Dangling => (LSTAT, path),
-            Step::Directory => (
-                REALPATH,
-                split(path).map_or(path, |(directory, _)| directory),
-            ),
+    /// Asks about the next path still to resolve, or looks the results over once none is.
+    fn resolve_next(&mut self, held: Resolving, relay: &mut Relay) -> Result<(), SftpViolation> {
+        let step = held.request.paths.get(held.resolved.len()).map(|path| {
+            if path.reach == Reach::Entry && split(&path.name).is_some() {
+                Step::Directory
+            } else {
+                Step::Whole
+            }
+        });
+        let Some(step) = step else {
+            return self.verify(held, relay);
         };
-        // An id none of the client's unanswered requests has.
-        let mut id = u32::MAX;
-        while self.unanswered.contains(&id) {
-            id -= 1;
+        self.resolve(held, step, relay);
+        Ok(())
+    }
+
+    fn resolve(&mut self, mut held: Resolving, step: Step, relay: &mut Relay) {
+        let path = current_path(&held);
+        let about = match step {
+            Step::Whole => path,
+            Step::Directory => split(path).map_or(path, |(directory, _)| directory),
         }
-        let mut packet = vec![kind];
-        packet.extend_from_slice(&id.to_be_bytes());
-        put_string(&mut packet, about);
-        put_string(&mut relay.to_target, &packet);
-        resolving.step = step;
-        resolving.id = id;
-        self.resolving = Some(resolving);
+        .to_vec();
+        held.step = step;
+        self.ask(Task::Resolve(held), vec![(REALPATH, about)], relay);
+    }
+
+    /// Looks at every step of the resolved paths: a target whose `REALPATH` leaves links in
+    /// place would otherwise have them judged by their names.
+    fn verify(&mut self, held: Resolving, relay: &mut Relay) -> Result<(), SftpViolation> {
+        let questions = held
+            .resolved
+            .iter()
+            .flat_map(|path| prefixes(path))
+            .map(|step| (LSTAT, step))
+            .collect::<Vec<_>>();
+        if questions.is_empty() {
+            return self.judge(
+                &held.request,
+                &held.packet,
+                Some(&held.resolved),
+                None,
+                relay,
+            );
+        }
+        self.ask(Task::Verify(held), questions, relay);
+        Ok(())
     }
 
     fn reply(&mut self, packet: &[u8], relay: &mut Relay) -> Result<(), SftpViolation> {
@@ -682,98 +845,146 @@ impl SftpGate {
                     return Err(SftpViolation("the target does not speak SFTP version 3"));
                 }
                 self.phase = Phase::Ready;
+                self.prepare(relay);
                 Ok(())
             }
             Phase::Ready => {
-                let Some(resolving) = self.resolving.take_if(|resolving| resolving.id == number)
-                else {
+                let asked = self.asking.as_mut().and_then(|asking| {
+                    let at = asking.ids.iter().position(|&id| id == number)?;
+                    asking.answers.get_mut(at)
+                });
+                let Some(answer) = asked else {
                     self.unanswered.remove(&number);
                     put_string(&mut relay.to_client, packet);
                     return Ok(());
                 };
-                match Answer::parse(packet) {
-                    Ok(answer) => self.resolved(resolving, answer, relay),
-                    Err(violation) => {
-                        if !self.enforcing() {
-                            put_string(&mut relay.to_target, &resolving.packet);
-                        }
-                        Err(violation)
-                    }
+                if answer.is_some() {
+                    return Err(SftpViolation("the target answered twice"));
                 }
+                *answer = Some(Answer::parse(packet)?);
+                self.answered(relay)
             }
+        }
+    }
+
+    /// Acts on what was asked, once every answer is in.
+    fn answered(&mut self, relay: &mut Relay) -> Result<(), SftpViolation> {
+        let Some(asking) = self
+            .asking
+            .take_if(|asking| asking.answers.iter().all(Option::is_some))
+        else {
+            return Ok(());
+        };
+        let answers = asking.answers.into_iter().flatten().collect::<Vec<_>>();
+        match asking.task {
+            Task::Prepare(paths) => self.prepared(&paths, &answers),
+            Task::Resolve(held) => self.resolved(held, &answers, relay),
+            Task::Verify(held) => self.verified(held, &answers, relay),
         }
     }
 
     fn resolved(
         &mut self,
-        mut resolving: Resolving,
-        answer: Answer,
+        mut held: Resolving,
+        answers: &[Answer],
         relay: &mut Relay,
     ) -> Result<(), SftpViolation> {
-        let path = current_path(&resolving);
-        let name = split(path).map(|(_, name)| name.to_vec());
-        match (resolving.step, answer) {
-            (Step::Whole | Step::Directory, Answer::Path(found)) => {
+        let name = split(current_path(&held)).map(|(_, name)| name.to_vec());
+        match answers.first() {
+            Some(Answer::Path(found)) => {
                 let found = match name {
-                    Some(name) if resolving.step == Step::Directory => join(&found, &name),
-                    _ => found,
+                    Some(name) if held.step == Step::Directory => join(found, &name),
+                    _ => found.clone(),
                 };
                 // Limits are on absolute paths; anything else could match nothing denied.
-                if !found.starts_with(b"/") {
-                    return self.unresolved(&resolving, STATUS_FAILURE, relay);
+                if !is_resolved(&found) {
+                    return self.unresolved(&held, STATUS_FAILURE, relay);
                 }
-                resolving.resolved.push(found);
-                self.resolve_next(resolving, relay)
+                held.resolved.push(found);
+                self.resolve_next(held, relay)
             }
-            (Step::Whole, Answer::Status(STATUS_NO_SUCH_FILE)) => {
-                self.ask(resolving, Step::Dangling, relay);
+            // An old target cannot resolve what does not exist, but it can its directory.
+            Some(Answer::Status(STATUS_NO_SUCH_FILE))
+                if held.step == Step::Whole && name.is_some() =>
+            {
+                self.resolve(held, Step::Directory, relay);
                 Ok(())
             }
-            // It exists, so it is a link that leads nowhere yet: writing to it would write
-            // wherever it points.
-            (Step::Dangling, Answer::Attributes) => self.judge(
-                &resolving.request,
-                &resolving.packet,
-                None,
-                Some(SftpAccess::Other),
-                relay,
-            ),
-            (Step::Dangling, Answer::Status(STATUS_NO_SUCH_FILE)) if name.is_some() => {
-                self.ask(resolving, Step::Directory, relay);
-                Ok(())
-            }
-            (_, Answer::Status(code)) if code != 0 => self.unresolved(&resolving, code, relay),
-            _ => self.unresolved(&resolving, STATUS_FAILURE, relay),
+            Some(Answer::Status(code)) if *code != 0 => self.unresolved(&held, *code, relay),
+            _ => self.unresolved(&held, STATUS_FAILURE, relay),
         }
+    }
+
+    /// `answers` are to every step of every resolved path, in order.
+    fn verified(
+        &mut self,
+        held: Resolving,
+        answers: &[Answer],
+        relay: &mut Relay,
+    ) -> Result<(), SftpViolation> {
+        let mut answers = answers.iter();
+        for (path, argument) in held.resolved.iter().zip(&held.request.paths) {
+            let depth = prefixes(path).len();
+            for (level, answer) in answers.by_ref().take(depth).enumerate() {
+                // The entry itself may be a link where it is only looked at or removed.
+                let may_be_link =
+                    level + 1 == depth && argument.reach == Reach::Entry && !argument.moved;
+                match answer {
+                    // Nothing there, so nothing beyond it either.
+                    Answer::Status(STATUS_NO_SUCH_FILE) => {}
+                    Answer::Attributes(Some(_)) if may_be_link || !answer.is_link() => {}
+                    Answer::Attributes(Some(_)) => {
+                        return self.judge(
+                            &held.request,
+                            &held.packet,
+                            None,
+                            Some(SftpAccess::Other),
+                            relay,
+                        );
+                    }
+                    Answer::Status(code) if *code != 0 => {
+                        return self.unresolved(&held, *code, relay);
+                    }
+                    // What it is cannot be told.
+                    _ => return self.unresolved(&held, STATUS_FAILURE, relay),
+                }
+            }
+        }
+        self.judge(
+            &held.request,
+            &held.packet,
+            Some(&held.resolved),
+            None,
+            relay,
+        )
     }
 
     /// The target could not say where a path leads, so it is not sent the request.
     fn unresolved(
         &mut self,
-        resolving: &Resolving,
+        held: &Resolving,
         code: u32,
         relay: &mut Relay,
     ) -> Result<(), SftpViolation> {
         if self.enforcing() {
             reply_status(
                 relay,
-                resolving.request.id,
+                held.request.id,
                 code,
                 "Warpgate could not resolve the path on the target.",
             );
             Ok(())
         } else {
-            self.forward(resolving.request.id, &resolving.packet, relay)
+            self.forward(held.request.id, &held.packet, relay)
         }
     }
 }
 
 /// The path being resolved, as the client wrote it.
-fn current_path(resolving: &Resolving) -> &[u8] {
-    resolving
-        .request
+fn current_path(held: &Resolving) -> &[u8] {
+    held.request
         .paths
-        .get(resolving.resolved.len())
+        .get(held.resolved.len())
         .map(|path| path.name.as_slice())
         .filter(|path| !path.is_empty())
         .unwrap_or(b".")
