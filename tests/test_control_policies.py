@@ -27,6 +27,7 @@ from .test_api import (
     _create_admin_role,
     _create_user_api_token,
     _create_user_with_role,
+    _ssh_target_request,
     make_limited_admin_role_payload,
 )
 from .test_ssh_menu_approval import (
@@ -154,6 +155,34 @@ class Test:
 
             api.delete_control_policy(policy.id)
             api.delete_target_group(group.id)
+
+    def test_moving_a_target_out_of_a_covered_group_needs_the_policy_permission(
+        self, shared_wg: WarpgateProcess
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            group = api.create_target_group(
+                sdk.TargetGroupDataRequest(name=f"group-{uuid4()}", description="")
+            )
+            request = _ssh_target_request(f"moved-{uuid4()}")
+            request.group_id = group.id
+            target = api.create_target(request)
+            _policy(api, _rules(), target_group_id=group.id)
+            role = _create_admin_role(
+                api, make_limited_admin_role_payload(targets_edit=True)
+            )
+            user = _create_user_with_role(api, role.id)
+
+        request.group_id = None
+        token = _create_user_api_token(url, user.username, "123")
+        with admin_client(url, token) as limited:
+            with pytest.raises(sdk.ApiException) as error:
+                limited.update_target(target.id, request)
+            assert error.value.status == 403
+
+        # Whoever manages the policies may.
+        with admin_client(url) as api:
+            api.update_target(target.id, request)
 
     def test_an_access_group_with_policies_cannot_be_deleted(
         self, shared_wg: WarpgateProcess

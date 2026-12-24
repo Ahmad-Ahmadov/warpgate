@@ -222,6 +222,17 @@ impl DetailApi {
             .await
             .map_err(WarpgateError::from)?
             .and_then(|target| target.group_id);
+        // Leaving a group that command control policies cover lifts restrictions, which is
+        // for who manages those policies to decide, not for anyone who may edit a target.
+        if previous_group != body.group_id
+            && !admin.has_permission(AdminPermission::AccessRolesAssign)
+            && !control_policy::policies_of_target_groups(&txn, previous_group.map(|group| group.0))
+                .await
+                .map_err(WarpgateError::from)?
+                .is_empty()
+        {
+            admin.require(AdminPermission::AccessRolesAssign)?;
+        }
         let result = store::update(&txn, Actor::Admin, id.0, &body).await;
         let target = match result {
             Ok(target) => {
