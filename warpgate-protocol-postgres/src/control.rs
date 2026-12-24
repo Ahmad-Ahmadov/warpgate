@@ -47,6 +47,21 @@ pub fn restrict_parameters(parameters: &mut BTreeMap<String, String>, controls: 
     }
 }
 
+/// Whether the server reports that it no longer reads queries the way they are checked.
+/// Something changed a pinned setting, and the connection cannot go on.
+pub fn loses_pinned_setting(message: &PgWireBackendMessage) -> bool {
+    let PgWireBackendMessage::ParameterStatus(status) = message else {
+        return false;
+    };
+    match status.name.as_str() {
+        "standard_conforming_strings" => status.value != "on",
+        "client_encoding" => !["UTF8", "UNICODE"]
+            .iter()
+            .any(|name| status.value.eq_ignore_ascii_case(name)),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct Refusals {
     /// The marker sent in place of a query, and what to say about it.
@@ -114,6 +129,7 @@ impl Refusals {
 mod tests {
     use pgwire::error::ErrorInfo;
     use pgwire::messages::response::ErrorResponse;
+    use pgwire::messages::startup::ParameterStatus;
 
     use super::*;
 
@@ -123,6 +139,20 @@ mod tests {
             "42601".into(),
             message.into(),
         )))
+    }
+
+    #[test]
+    fn a_changed_pinned_setting_is_noticed() {
+        let status = |name: &str, value: &str| {
+            PgWireBackendMessage::ParameterStatus(ParameterStatus::new(name.into(), value.into()))
+        };
+        assert!(loses_pinned_setting(&status(
+            "standard_conforming_strings",
+            "off"
+        )));
+        assert!(loses_pinned_setting(&status("client_encoding", "SJIS")));
+        assert!(!loses_pinned_setting(&status("client_encoding", "UTF8")));
+        assert!(!loses_pinned_setting(&status("TimeZone", "UTC")));
     }
 
     #[test]

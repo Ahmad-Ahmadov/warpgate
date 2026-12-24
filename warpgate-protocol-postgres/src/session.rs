@@ -519,6 +519,17 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                                 query_in_progress = false;
                             }
                             Self::maybe_log_server_msg(&msg.0);
+                            if controls.is_enforced() && control::loses_pinned_setting(&msg.0) {
+                                warn!("A setting that queries are checked under was changed");
+                                self.send_error_response(
+                                    "42501".into(),
+                                    "A query changed how the server reads queries, so Warpgate \
+                                     closed the connection."
+                                        .into(),
+                                )
+                                .await?;
+                                break;
+                            }
                             msg = self.maybe_transform_server_msg(msg);
                             refusals.rewrite(&mut msg.0);
                             self.stream.push(msg)?;

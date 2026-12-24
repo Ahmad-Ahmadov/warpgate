@@ -252,6 +252,10 @@ fn identifier(mut name: String, dialect: SqlDialect) -> String {
     name
 }
 
+const fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
 impl Lexer {
     fn peek(&self, ahead: usize) -> Option<char> {
         self.chars.get(self.at + ahead).copied()
@@ -260,6 +264,28 @@ impl Lexer {
     fn skip_while(&mut self, matches: impl Fn(char) -> bool) {
         while self.peek(0).is_some_and(&matches) {
             self.at += 1;
+        }
+    }
+
+    /// How far ahead the quote is that carries on a PostgreSQL literal just closed:
+    /// `'a'` on one line and `'b'` on a later one are one string, read the way the first is.
+    fn continuation(&self) -> Option<usize> {
+        let mut ahead = 0;
+        let mut new_line = false;
+        loop {
+            match self.peek(ahead)? {
+                '\n' | '\r' => new_line = true,
+                ' ' | '\t' | '\x0b' | '\x0c' => {}
+                '-' if self.peek(ahead + 1) == Some('-') => {
+                    while self.peek(ahead).is_some_and(|c| c != '\n' && c != '\r') {
+                        ahead += 1;
+                    }
+                    continue;
+                }
+                '\'' if new_line => return Some(ahead),
+                _ => return None,
+            }
+            ahead += 1;
         }
     }
 
@@ -278,6 +304,11 @@ impl Lexer {
             } else if self.peek(0) == Some(quote) {
                 text.push(quote);
                 self.at += 1;
+            } else if quote == '\''
+                && self.dialect == SqlDialect::Postgres
+                && let Some(ahead) = self.continuation()
+            {
+                self.at += ahead + 1;
             } else {
                 return Ok(text);
             }
@@ -320,11 +351,11 @@ impl Lexer {
         if self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
             return Ok(None);
         }
+        // PostgreSQL puts no limit on the length of a tag.
         let mut length = 1;
-        while length <= 64
-            && self
-                .peek(length)
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii())
+        while self
+            .peek(length)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii())
         {
             length += 1;
         }
@@ -343,27 +374,34 @@ impl Lexer {
         Ok(Some(text))
     }
 
-    fn number(&mut self) {
+    /// Skips a number. Says whether letters right after it could make the whole a name in
+    /// MySQL: not after a decimal point or an exponent, where `1e5into` is `1e5 into`.
+    fn number(&mut self) -> bool {
         if self.peek(0) == Some('0') && matches!(self.peek(1), Some('x' | 'X')) {
             self.at += 2;
             self.skip_while(|c| c.is_ascii_hexdigit());
-            return;
+            return true;
         }
-        // Letters that follow are read as a word of their own: `1into` hides nothing.
-        self.skip_while(|c| c.is_ascii_digit() || c == '.');
+        let mut plain = true;
+        while let Some(c) = self.peek(0).filter(|c| c.is_ascii_digit() || *c == '.') {
+            plain &= c != '.';
+            self.at += 1;
+        }
         if matches!(self.peek(0), Some('e' | 'E')) {
             let sign = usize::from(matches!(self.peek(1), Some('+' | '-')));
             if self.peek(1 + sign).is_some_and(|c| c.is_ascii_digit()) {
                 self.at += 1 + sign;
                 self.skip_while(|c| c.is_ascii_digit());
+                plain = false;
             }
         }
+        plain
     }
 
     fn word(&mut self) -> Result<Token, SqlRefusal> {
         let pg = self.dialect == SqlDialect::Postgres;
         let start = self.at;
-        self.skip_while(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii());
+        self.skip_while(is_name_char);
         let word = self
             .chars
             .iter()
@@ -393,7 +431,7 @@ impl Lexer {
                     && (pg
                         || self
                             .peek(2)
-                            .is_none_or(|c| c.is_whitespace() || c.is_control())) =>
+                            .is_none_or(|c| c == ' ' || c.is_ascii_control())) =>
                 {
                     self.skip_while(|c| c != '\n' && c != '\r');
                 }
@@ -414,12 +452,23 @@ impl Lexer {
                         tokens.push(Token::Symbol('$'));
                     }
                 }
+                // Newer MySQL reads `$$ ... $$` as text, older as a name.
+                '$' => {
+                    return Err(SqlRefusal::Unreadable("a name cannot start with $"));
+                }
                 '{' | '}' if !pg => {
                     return Err(SqlRefusal::Unreadable("ODBC escapes are not allowed"));
                 }
                 c if c.is_ascii_digit() => {
-                    self.number();
-                    tokens.push(Token::Number);
+                    let start = self.at;
+                    let may_be_name = self.number();
+                    // MySQL reads `1abc` as one name.
+                    if !pg && may_be_name && self.peek(0).is_some_and(is_name_char) {
+                        self.at = start;
+                        tokens.push(self.word()?);
+                    } else {
+                        tokens.push(Token::Number);
+                    }
                 }
                 c if c.is_ascii_alphabetic() || c == '_' || c == '$' || !c.is_ascii() => {
                     tokens.push(self.word()?);
@@ -1244,8 +1293,25 @@ impl DatabaseControlRules {
         ) {
             self.require(&hidden_writes(tokens, dialect)?)?;
         }
+        // An upsert changes rows that are there.
+        let upsert = (0..tokens.len()).any(|at| {
+            matches!(word(tokens, at), Some("do" | "key")) && word(tokens, at + 1) == Some("update")
+        });
+        if matches!(first, "insert" | "replace") && upsert {
+            self.require(&[Kind::Update])?;
+        }
         if matches!(first, "set" | "reset") {
             self.check_setting(tokens)?;
+        }
+        // Updating this view sets settings, the pinned ones included.
+        if pg
+            && has_word(tokens, &["update"])
+            && tokens
+                .iter()
+                .filter_map(Token::name)
+                .any(|name| name.eq_ignore_ascii_case("pg_settings"))
+        {
+            return Err(SqlRefusal::Setting("pg_settings".to_owned()));
         }
         if self.read_only && matches!(first, "begin" | "start") && has_word(tokens, &["write"]) {
             return Err(SqlRefusal::ReadOnly);
@@ -1549,7 +1615,10 @@ impl DatabaseControlRules {
 #[cfg(test)]
 mod tests {
     use SqlDialect::{MySql, Postgres};
-    use SqlStatementKind::{Explain, Insert, Select, Session, Show, Transaction};
+    use SqlStatementKind::{
+        Call, Ddl, Delete, Explain, Grant, Insert, Maintenance, Select, Session, Show, Transaction,
+        Update,
+    };
 
     use super::*;
 
@@ -1638,6 +1707,68 @@ mod tests {
             "prepare p from 'delete from t'",
         ] {
             assert!(reading().check(sql, MySql).is_err(), "{sql}");
+        }
+    }
+
+    /// Allows every kind of statement.
+    fn writing() -> DatabaseControlRules {
+        DatabaseControlRules {
+            statements: vec![
+                Select,
+                Insert,
+                Update,
+                Delete,
+                Ddl,
+                Grant,
+                Transaction,
+                Session,
+                Show,
+                Explain,
+                Call,
+                Maintenance,
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nothing_is_hidden_from_the_reader() {
+        let tag = "t".repeat(200);
+        for sql in [
+            format!("select ${tag}$ ' ${tag}$; drop table t; --'"),
+            "select E''\n '\\' ' ; drop table t; --'".to_owned(),
+            "select E'' -- and\n '\\' ' ; drop table t; --'".to_owned(),
+            "update pg_settings set setting = 'off' where name = 'x'".to_owned(),
+            "update pg_catalog.\"pg_settings\" set setting = 'off'".to_owned(),
+        ] {
+            assert!(writing().check(&sql, Postgres).is_err(), "{sql}");
+        }
+        for sql in [
+            "select $$'$$ from secret.t where '1'='1'",
+            "select 1e5into outfile '/tmp/x'",
+            "select 1 --\u{a0}1 into outfile '/tmp/x'",
+        ] {
+            assert!(writing().check(sql, MySql).is_err(), "{sql}");
+        }
+        let inserting = DatabaseControlRules {
+            statements: vec![Insert],
+            ..Default::default()
+        };
+        for (sql, dialect) in [
+            (
+                "insert into t values (1) on conflict (a) do update set a = 2",
+                Postgres,
+            ),
+            (
+                "insert into t values (1) on duplicate key update a = 2",
+                MySql,
+            ),
+        ] {
+            assert_eq!(
+                inserting.check(sql, dialect),
+                Err(SqlRefusal::Kind(SqlStatementKind::Update)),
+                "{sql}"
+            );
         }
     }
 
