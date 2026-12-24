@@ -11721,7 +11721,7 @@
           },
           "denied": {
             "type": "array",
-            "description": "Commands refused even if the rest of the rules would allow them. With `mode` `any`\nthis is only a guardrail: the same thing written differently is not matched.",
+            "description": "Commands refused even if the rest of the rules would allow them. On a target marked\nas having a POSIX shell the same words written differently are refused too, also in a\npipe or a sequence and under sudo. With `mode` `any` this is only a guardrail.",
             "default": [],
             "items": {
               "type": "string"

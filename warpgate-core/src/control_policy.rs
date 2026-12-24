@@ -799,6 +799,42 @@ mod combination_tests {
         assert!(refused.0.contains("POSIX"), "{refused}");
     }
 
+    #[test]
+    fn a_rewritten_command_is_not_one_another_policy_denies() {
+        let reads = SshControlRules {
+            exec: SshExecControl {
+                mode: SshExecMode::List,
+                patterns: vec!["reboot".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let denies = SshControlRules {
+            exec: SshExecControl {
+                mode: SshExecMode::Any,
+                denied: vec!["reboot".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let controls = ConnectionControls::new(
+            subject(),
+            vec![
+                policy("a", ControlPolicyMode::Enforce, Some(reads)),
+                policy("b", ControlPolicyMode::Enforce, Some(denies)),
+            ],
+        );
+        for command in ["reboot", "'reboot'", "reboot "] {
+            let request = SshRequest::Exec(command);
+            assert!(controls.check(&request).is_err(), "{command:?}");
+            assert_eq!(
+                controls.refused_by(&request).map(|p| p.name.as_str()),
+                Some("b"),
+                "{command:?}"
+            );
+        }
+    }
+
     fn policy(
         name: &str,
         mode: ControlPolicyMode,

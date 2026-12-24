@@ -186,7 +186,7 @@
             label="Denied commands"
             rows={2}
             bind:value={denied}
-            hint="One command per line, matched exactly. A denied command stays refused."
+            hint="One command per line. On a target with a POSIX shell, writing it differently is refused too."
         />
         <Textarea
             label="Denied programs"

@@ -11,6 +11,8 @@
 //!   a POSIX shell would read it, which only `shell_command` does: what it does not
 //!   understand is refused, and what it does is forwarded in one canonical form. That needs
 //!   the target to be marked as having a POSIX shell.
+//! * Where a command can be read, the denied list is also held against its words, so writing
+//!   one differently does not get past it, nor past the list of another policy.
 //! * Unknown fields and versions are errors, so rules written by a newer server are not
 //!   half-understood by an older one: they are unreadable, and unreadable rules allow nothing.
 
@@ -114,6 +116,32 @@ fn basename(program: &str) -> &str {
 
 fn is_privileged(program: &str) -> bool {
     PRIVILEGED.contains(&basename(program))
+}
+
+/// A command without the `sudo [-n] [--]` it is run under, and whether there was one.
+fn without_sudo(words: &[String]) -> (bool, &[String]) {
+    let Some((program, mut rest)) = words.split_first() else {
+        return (false, words);
+    };
+    if program != "sudo" && program != "/usr/bin/sudo" {
+        return (false, words);
+    }
+    for flag in ["-n", "--"] {
+        if let Some((first, after)) = rest.split_first()
+            && first == flag
+        {
+            rest = after;
+        }
+    }
+    (true, rest)
+}
+
+/// Whether running `words` is running the `denied` command. One denied on its own is denied
+/// under sudo as well; one denied under sudo stays allowed without it.
+fn same_command(denied: &[String], words: &[String]) -> bool {
+    let (denied_under_sudo, denied) = without_sudo(denied);
+    let (under_sudo, words) = without_sudo(words);
+    denied == words && (under_sudo || !denied_under_sudo)
 }
 
 /// Why rules do not allow a request.
@@ -284,8 +312,9 @@ pub struct SshExecControl {
     /// The commands allowed when `mode` is `list`, each compared exactly.
     #[oai(default)]
     pub commands: Vec<String>,
-    /// Commands refused even if the rest of the rules would allow them. With `mode` `any`
-    /// this is only a guardrail: the same thing written differently is not matched.
+    /// Commands refused even if the rest of the rules would allow them. On a target marked
+    /// as having a POSIX shell the same words written differently are refused too, also in a
+    /// pipe or a sequence and under sudo. With `mode` `any` this is only a guardrail.
     #[oai(default)]
     pub denied: Vec<String>,
     // The fields below are left out of stored rules while unused, so that a server from
@@ -338,6 +367,13 @@ impl SshExecControl {
         };
         // Allowed as written, with nothing that needs it to be read.
         if exact && self.denied_programs.is_empty() {
+            // Still refused if it can be told to be a denied command written differently.
+            if posix_shell
+                && !self.denied.is_empty()
+                && parse_command_line(command).is_ok_and(|line| self.denies(&line))
+            {
+                return Err(RuleRefusal::Denied);
+            }
             return Ok(None);
         }
         if !exact && !self.reads_commands() {
@@ -347,8 +383,23 @@ impl SshExecControl {
             return Err(RuleRefusal::NotPosixShell);
         }
         let line = parse_command_line(command).map_err(RuleRefusal::Unreadable)?;
+        // What is forwarded is the line as read, so that is what must not be denied.
+        if self.denies(&line) {
+            return Err(RuleRefusal::Denied);
+        }
         self.check_line(&line, exact)?;
         Ok(Some(line.render()))
+    }
+
+    /// Whether the line, as read, is a denied one or runs a denied command.
+    fn denies(&self, line: &CommandLine) -> bool {
+        self.denied.iter().any(|entry| {
+            parse_command_line(entry).is_ok_and(|entry| {
+                entry == *line
+                    || matches!(entry.commands.as_slice(), [denied]
+                        if line.commands.iter().any(|words| same_command(denied, words)))
+            })
+        })
     }
 
     /// Whether something not listed word for word can still be allowed.
@@ -981,6 +1032,56 @@ mod tests {
         };
         assert!(!any.allows(&SshRequest::Exec("reboot")));
         assert!(any.allows(&SshRequest::Exec("uptime")));
+    }
+
+    #[test]
+    fn a_denied_command_is_refused_however_it_is_written() {
+        let exec = SshExecControl {
+            mode: SshExecMode::Any,
+            denied: owned(&["reboot", "systemctl stop nginx", "sudo -n halt"]),
+            ..Default::default()
+        };
+        for command in [
+            "reboot ",
+            " reboot",
+            "'reboot'",
+            "re'bo'ot",
+            "ls; reboot",
+            "ls | reboot",
+            "ls && sudo -n reboot",
+            "sudo reboot",
+            "systemctl   stop \"nginx\"",
+            "sudo -n -- halt",
+            "sudo halt",
+        ] {
+            assert_eq!(
+                exec.decide(command, true),
+                Err(RuleRefusal::Denied),
+                "{command}"
+            );
+        }
+        // Other commands are not the denied ones.
+        for command in ["reboot now", "systemctl stop sshd", "halt", "echo reboot"] {
+            assert!(runs(&exec, command), "{command}");
+        }
+        // Where commands cannot be read, only the exact bytes are matched.
+        assert_eq!(exec.decide("'reboot'", false), Ok(None));
+
+        // The same when the command is read and forwarded in its canonical form.
+        let mut listed = patterns(&["reboot", "systemctl * nginx"]);
+        listed.denied = owned(&["reboot", "systemctl stop nginx"]);
+        assert!(runs(&listed, "systemctl status nginx"));
+        for command in [
+            "'reboot'",
+            "systemctl  stop nginx",
+            "systemctl stop 'nginx'",
+        ] {
+            assert_eq!(
+                listed.decide(command, true),
+                Err(RuleRefusal::Denied),
+                "{command}"
+            );
+        }
     }
 
     #[test]
