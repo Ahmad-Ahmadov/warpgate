@@ -24,6 +24,7 @@
         type User,
     } from 'admin/lib/api'
     import { stringifyError } from 'common/errors'
+    import { downloadBlob } from 'common/helpers'
     import { TargetKind } from 'gateway/lib/api'
     import Badge from 'ui/Badge.svelte'
     import Button from 'ui/Button.svelte'
@@ -45,8 +46,10 @@
         defaultDatabaseRules,
         defaultSshRules,
         modeLabel,
+        POLICY_TEMPLATES,
         policyScope,
     } from './commandControl'
+    import ControlReport from './ControlReport.svelte'
     import ControlTester from './ControlTester.svelte'
     import DatabaseRulesEditor from './DatabaseRulesEditor.svelte'
     import SshRulesEditor from './SshRulesEditor.svelte'
@@ -60,6 +63,9 @@
     let error = $state<string | null>(null)
     let search = $state('')
     let testerOpen = $state(false)
+    let reportOpen = $state(false)
+    /** The template the new policy's rules started from. */
+    let template = $state('')
 
     const shown = $derived.by(() => {
         const needle = search.trim().toLowerCase()
@@ -189,9 +195,24 @@
         database = policy?.database
             ? cloneDatabaseRules(policy.database)
             : defaultDatabaseRules()
+        template = ''
         editorVersion += 1
         saveError = null
         editorOpen = true
+    }
+
+    /** Start the rules over from a template; what the policy covers stays. */
+    function applyTemplate(id: string) {
+        const chosen = POLICY_TEMPLATES.find(item => item.id === id)
+        const nextKind = chosen?.kind ?? kind
+        if (nextKind !== kind) {
+            targetId = ''
+            accountId = ''
+        }
+        kind = nextKind
+        ssh = chosen?.ssh?.() ?? defaultSshRules()
+        database = chosen?.database?.() ?? defaultDatabaseRules()
+        editorVersion += 1
     }
 
     const scopeProblem = $derived(
@@ -332,6 +353,25 @@
         <Button
             variant="ghost"
             size="compact"
+            onclick={() => (reportOpen = true)}
+        >
+            Refusals
+        </Button>
+        <Button
+            variant="ghost"
+            size="compact"
+            disabled={loading || !policies.length}
+            onclick={() =>
+                downloadBlob(
+                    JSON.stringify(policies, null, 2),
+                    'warpgate-command-control.json',
+                )}
+        >
+            Export
+        </Button>
+        <Button
+            variant="ghost"
+            size="compact"
             disabled={!$adminPermissions.accessRolesAssign || loading}
             onclick={() => (testerOpen = true)}
         >
@@ -468,6 +508,7 @@
 {/if}
 
 <ControlTester bind:open={testerOpen} {users} {targets} />
+<ControlReport bind:open={reportOpen} />
 
 <Modal
     bind:open={editorOpen}
@@ -488,6 +529,23 @@
     >
         <section class="section">
             <h3>Policy</h3>
+            {#if !editing}
+                <Select
+                    label="Start from"
+                    options={[
+                        { value: '', label: 'A blank policy' },
+                        ...POLICY_TEMPLATES.map(item => ({
+                            value: item.id,
+                            label: item.label,
+                        })),
+                    ]}
+                    bind:value={template}
+                    onchange={event =>
+                        applyTemplate(
+                            (event.target as HTMLSelectElement).value,
+                        )}
+                />
+            {/if}
             <div class="pair">
                 <Input
                     label="Name"

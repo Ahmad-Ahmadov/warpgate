@@ -143,6 +143,71 @@ export function cloneSshRules(rules: SshControlRules): SshControlRules {
     }
 }
 
+/** A starting point for a new policy, for its rules only. */
+export interface PolicyTemplate {
+    id: string
+    label: string
+    kind: ControlPolicyKind
+    ssh?: () => SshControlRules
+    database?: () => DatabaseControlRules
+}
+
+export const POLICY_TEMPLATES: PolicyTemplate[] = [
+    {
+        id: 'sftp-read',
+        label: 'SSH: read files over SFTP, nothing else',
+        kind: ControlPolicyKind.Ssh,
+        ssh: () => ({
+            ...defaultSshRules(),
+            sftp: true,
+            sftpReadOnly: true,
+        }),
+    },
+    {
+        id: 'diagnostics',
+        label: 'SSH: a few diagnostic commands',
+        kind: ControlPolicyKind.Ssh,
+        ssh: () => {
+            const rules = defaultSshRules()
+            rules.exec.mode = SshExecMode.List
+            rules.exec.commands = ['uptime', 'df -h', 'free -m', 'uname -a']
+            return rules
+        },
+    },
+    {
+        id: 'forwarding',
+        label: 'SSH: port forwarding only',
+        kind: ControlPolicyKind.Ssh,
+        ssh: () => {
+            const rules = defaultSshRules()
+            rules.forwarding.local = true
+            return rules
+        },
+    },
+    {
+        id: 'database-read',
+        label: 'Database: read-only queries',
+        kind: ControlPolicyKind.Database,
+        database: defaultDatabaseRules,
+    },
+    {
+        id: 'database-data',
+        label: 'Database: change data, not structure',
+        kind: ControlPolicyKind.Database,
+        database: () => {
+            const rules = defaultDatabaseRules()
+            rules.readOnly = false
+            rules.statements = [
+                ...(rules.statements ?? []),
+                SqlStatementKind.Insert,
+                SqlStatementKind.Update,
+                SqlStatementKind.Delete,
+            ]
+            return rules
+        },
+    },
+]
+
 /**
  * One entry per line. The server refuses entries that start or end with a
  * space, so spaces around a line are dropped, as are empty lines.
