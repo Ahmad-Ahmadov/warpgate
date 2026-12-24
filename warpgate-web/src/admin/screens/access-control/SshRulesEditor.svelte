@@ -231,9 +231,9 @@
     {/if}
     {#if rules.exec.mode === SshExecMode.Any && (linesToList(denied).length || linesToList(deniedPrograms).length)}
         <Callout tone="warning">
-            A deny list catches mistakes, not intent: a program that runs others
-            gets round it. To restrict what can run, list what is allowed
-            instead.
+            A deny list catches mistakes, not intent: variables, redirections
+            or a program that runs others get round it. To restrict what can
+            run, list what is allowed instead.
         </Callout>
     {/if}
 </div>

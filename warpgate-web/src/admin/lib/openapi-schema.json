@@ -11721,7 +11721,7 @@
           },
           "denied": {
             "type": "array",
-            "description": "Commands refused even if the rest of the rules would allow them. On a target marked\nas having a POSIX shell the same words written differently are refused too, also in a\npipe or a sequence and under sudo. With `mode` `any` this is only a guardrail.",
+            "description": "Commands refused even if the rest of the rules would allow them. On a target marked\nas having a POSIX shell the same words written differently are refused too, also in a\npipe or a sequence and under sudo. With `mode` `any` this is only a guardrail: a\ncommand written so that it cannot be read (with variables, globs or redirections), or\nrun by another program such as `sh -c`, is matched only byte for byte.",
             "default": [],
             "items": {
               "type": "string"
