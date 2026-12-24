@@ -45,7 +45,7 @@ export const SQL_STATEMENTS: {
         kind: SqlStatementKind.Grant,
         label: 'Grant and revoke',
         writes: true,
-        hint: 'GRANT and REVOKE. Also needed to create, alter or drop users and roles.',
+        hint: 'GRANT and REVOKE. Also needed to change users, roles, ownership or row security.',
     },
     {
         kind: SqlStatementKind.Call,

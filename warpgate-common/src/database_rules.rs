@@ -953,6 +953,29 @@ fn object_word(rest: &[Token]) -> Option<&str> {
     None
 }
 
+/// Whether a statement changes who may do what, though it is not `GRANT` or `REVOKE`:
+/// users and roles, default privileges, row security, and who owns an object.
+fn changes_permissions(first: &str, rest: &[Token]) -> bool {
+    if !matches!(first, "create" | "alter" | "drop" | "rename") {
+        return false;
+    }
+    let says = |phrase: &[&str]| {
+        rest.windows(phrase.len()).any(|found| {
+            found
+                .iter()
+                .zip(phrase)
+                .all(|(token, word)| is_word(token, word))
+        })
+    };
+    match object_word(rest) {
+        Some("user" | "role" | "group" | "policy") => true,
+        Some("owned") => first == "drop",
+        Some("default") => first == "alter",
+        // Renaming a column called `owner` reads the same, and is asked for more too.
+        _ => first == "alter" && (says(&["owner", "to"]) || says(&["row", "level", "security"])),
+    }
+}
+
 /// What follows `EXPLAIN` and its options.
 fn explained(mut tokens: &[Token]) -> &[Token] {
     const OPTIONS: &[&str] = &[
@@ -1623,18 +1646,21 @@ impl DatabaseControlRules {
         if matches!(first, "create" | "alter") && makes_code(rest) {
             self.require(&[Kind::Call])?;
         }
-        // Users, roles and default privileges decide who may do what.
-        let object = object_word(rest);
-        if (matches!(first, "create" | "alter" | "drop" | "rename")
-            && matches!(object, Some("user" | "role" | "group")))
-            || (first == "alter" && object == Some("default"))
-        {
+        if changes_permissions(first, rest) {
             self.require(&[Kind::Grant])?;
         }
+        let object = object_word(rest);
         if pg {
-            // PostgreSQL's `SET GLOBAL`.
-            if first == "alter" && object == Some("system") {
-                return Err(SqlRefusal::Setting("system".to_owned()));
+            // Settings kept for later sessions: `SET GLOBAL` and the like by other names.
+            if first == "alter"
+                && (object == Some("system")
+                    || (matches!(object, Some("database" | "role" | "user"))
+                        && has_word(rest, &["set", "reset"])))
+            {
+                return Err(SqlRefusal::Setting(format!(
+                    "alter {}",
+                    object.unwrap_or_default()
+                )));
             }
             // It takes whole statements here, grants and triggers too.
             if first == "create" && object == Some("schema") && has_word(rest, &["create", "grant"])
@@ -2439,6 +2465,36 @@ mod tests {
             assert_eq!(rules.check(sql, Postgres), Ok(()), "{sql}");
         }
         assert!(rules.check("rename user a to b", MySql).is_err());
+
+        for sql in [
+            "drop owned by u",
+            "alter table t owner to u",
+            "alter schema s owner to u",
+            "alter table t disable row level security",
+            "create policy p on t using (true)",
+            "drop policy p on t",
+        ] {
+            assert!(rules.check(sql, Postgres).is_err(), "{sql}");
+        }
+        for sql in [
+            "alter table t add column owned int",
+            "alter table t set (fillfactor = 70)",
+            "alter database d rename to e",
+        ] {
+            assert_eq!(rules.check(sql, Postgres), Ok(()), "{sql}");
+        }
+        assert_eq!(
+            rules.check("alter database app character set utf8mb4", MySql),
+            Ok(())
+        );
+        // Not even with every kind of statement allowed.
+        for sql in [
+            "alter database d set search_path = s",
+            "alter database d set role = r",
+            "alter role u in database d reset all",
+        ] {
+            assert!(writing().check(sql, Postgres).is_err(), "{sql}");
+        }
     }
 
     #[test]
