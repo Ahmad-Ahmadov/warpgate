@@ -1,5 +1,6 @@
 mod client;
 mod common;
+mod control;
 mod error;
 mod session;
 mod session_handle;

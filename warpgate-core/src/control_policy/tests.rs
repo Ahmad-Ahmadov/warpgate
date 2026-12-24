@@ -114,6 +114,7 @@ fn data(name: &str, scope: ControlScope) -> ControlPolicyData {
         enabled: true,
         scope,
         ssh: Some(SshControlRules::default()),
+        database: None,
     }
 }
 

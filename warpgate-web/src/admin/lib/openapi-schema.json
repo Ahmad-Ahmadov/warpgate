@@ -7141,6 +7141,52 @@
         "operationId": "evaluate_control_policies"
       }
     },
+    "/control-policies/evaluate-sql": {
+      "post": {
+        "summary": "Ask what one query on one database connection would get. Nothing is connected to, run\nor recorded.",
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/SqlEvaluationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControlEvaluation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "evaluate_sql_control_policies"
+      }
+    },
     "/gitops/sync": {
       "post": {
         "summary": "Syncs the GitOps source now and waits for the outcome",
@@ -8323,6 +8369,9 @@
           "ssh": {
             "$ref": "#/components/schemas/SshControlRules"
           },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseControlRules"
+          },
           "summary": {
             "type": "string",
             "description": "The rules in words, without command lines."
@@ -8390,7 +8439,7 @@
           "target_id": {
             "type": "string",
             "format": "uuid",
-            "description": "Cover one SSH target."
+            "description": "Cover one target of the policy's kind."
           },
           "target_account_id": {
             "type": "string",
@@ -8404,6 +8453,9 @@
           },
           "ssh": {
             "$ref": "#/components/schemas/SshControlRules"
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseControlRules"
           }
         }
       },
@@ -14387,6 +14439,161 @@
           },
           "approval": {
             "$ref": "#/components/schemas/AccessRuleApproval"
+          }
+        }
+      },
+      "DatabaseControlRules": {
+        "type": "object",
+        "title": "DatabaseControlRules",
+        "description": "What a database connection may send. Everything left out is refused.",
+        "required": [
+          "functions",
+          "tables"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "default": 1
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Nothing may change data or objects.",
+            "default": false
+          },
+          "databases": {
+            "type": "array",
+            "description": "The databases that may be used; any if empty.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "statements": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SqlStatementKind"
+            }
+          },
+          "functions": {
+            "$ref": "#/components/schemas/SqlFunctionControl"
+          },
+          "tables": {
+            "$ref": "#/components/schemas/SqlTableControl"
+          },
+          "copy": {
+            "default": "deny",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SqlCopyMode"
+              },
+              {
+                "default": "deny"
+              }
+            ]
+          }
+        }
+      },
+      "SqlCopyMode": {
+        "type": "string",
+        "description": "Which way PostgreSQL's `COPY` may move rows, to or from the client only.",
+        "enum": [
+          "deny",
+          "out",
+          "in",
+          "both"
+        ]
+      },
+      "SqlEvaluationRequest": {
+        "type": "object",
+        "title": "SqlEvaluationRequest",
+        "required": [
+          "user_id",
+          "target_id",
+          "sql"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "target_account_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Needed when the target has more than one account."
+          },
+          "sql": {
+            "type": "string",
+            "description": "The query to ask about. It is not sent anywhere and not recorded."
+          }
+        }
+      },
+      "SqlFunctionControl": {
+        "type": "object",
+        "title": "SqlFunctionControl",
+        "properties": {
+          "mode": {
+            "default": "safe_list",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SqlFunctionMode"
+              },
+              {
+                "default": "safe_list"
+              }
+            ]
+          },
+          "extra": {
+            "type": "array",
+            "description": "More functions for the safe list, as `name` or `schema.name`.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "SqlFunctionMode": {
+        "type": "string",
+        "enum": [
+          "safe_list",
+          "any"
+        ]
+      },
+      "SqlStatementKind": {
+        "type": "string",
+        "description": "A kind of statement a rule can allow.",
+        "enum": [
+          "select",
+          "insert",
+          "update",
+          "delete",
+          "ddl",
+          "grant",
+          "transaction",
+          "session",
+          "show",
+          "explain",
+          "call",
+          "maintenance"
+        ]
+      },
+      "SqlTableControl": {
+        "type": "object",
+        "title": "SqlTableControl",
+        "properties": {
+          "deny": {
+            "type": "array",
+            "description": "Tables that may not be named: `table`, `schema.table` or `schema.*`. A guardrail only.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
           }
         }
       }

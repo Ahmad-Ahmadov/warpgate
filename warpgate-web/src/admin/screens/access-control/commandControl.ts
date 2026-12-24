@@ -1,9 +1,94 @@
 import {
     type ControlPolicy,
+    ControlPolicyKind,
     ControlPolicyMode,
+    type DatabaseControlRules,
+    SqlCopyMode,
+    SqlFunctionMode,
+    SqlStatementKind,
     type SshControlRules,
     SshExecMode,
 } from 'admin/lib/api'
+
+/** The statement kinds a database policy can allow. */
+export const SQL_STATEMENTS: {
+    kind: SqlStatementKind
+    label: string
+    writes: boolean
+    hint?: string
+}[] = [
+    { kind: SqlStatementKind.Select, label: 'Select', writes: false },
+    { kind: SqlStatementKind.Show, label: 'Show', writes: false },
+    { kind: SqlStatementKind.Explain, label: 'Explain', writes: false },
+    {
+        kind: SqlStatementKind.Transaction,
+        label: 'Transactions',
+        writes: false,
+        hint: 'BEGIN, COMMIT, ROLLBACK and savepoints.',
+    },
+    {
+        kind: SqlStatementKind.Session,
+        label: 'Session settings',
+        writes: false,
+        hint: 'SET, RESET and USE. Most database clients need this.',
+    },
+    { kind: SqlStatementKind.Insert, label: 'Insert', writes: true },
+    { kind: SqlStatementKind.Update, label: 'Update', writes: true },
+    { kind: SqlStatementKind.Delete, label: 'Delete', writes: true },
+    {
+        kind: SqlStatementKind.Ddl,
+        label: 'Schema changes',
+        writes: true,
+        hint: 'CREATE, ALTER and DROP.',
+    },
+    { kind: SqlStatementKind.Grant, label: 'Grant and revoke', writes: true },
+    {
+        kind: SqlStatementKind.Call,
+        label: 'Procedures and code blocks',
+        writes: true,
+        hint: 'CALL and DO run code that cannot be checked.',
+    },
+    {
+        kind: SqlStatementKind.Maintenance,
+        label: 'Maintenance and locks',
+        writes: true,
+        hint: 'VACUUM, ANALYZE, LOCK and the like.',
+    },
+]
+
+/** What a new database policy starts from: reading. */
+export function defaultDatabaseRules(): DatabaseControlRules {
+    return {
+        version: 1,
+        readOnly: true,
+        databases: [],
+        statements: [
+            SqlStatementKind.Select,
+            SqlStatementKind.Show,
+            SqlStatementKind.Explain,
+            SqlStatementKind.Transaction,
+            SqlStatementKind.Session,
+        ],
+        functions: { mode: SqlFunctionMode.SafeList, extra: [] },
+        tables: { deny: [] },
+        copy: SqlCopyMode.Deny,
+    }
+}
+
+export function cloneDatabaseRules(
+    rules: DatabaseControlRules,
+): DatabaseControlRules {
+    return {
+        ...rules,
+        databases: [...(rules.databases ?? [])],
+        statements: [...(rules.statements ?? [])],
+        functions: {
+            mode: rules.functions.mode ?? SqlFunctionMode.SafeList,
+            extra: [...(rules.functions.extra ?? [])],
+        },
+        tables: { deny: [...(rules.tables.deny ?? [])] },
+    }
+}
 
 /** What a new SSH policy starts from: signing in works, and nothing else. */
 export function defaultSshRules(): SshControlRules {
@@ -120,8 +205,14 @@ export function modeLabel(mode: ControlPolicyMode): string {
 /** Whether a policy can apply to a connection to this target, by any user. */
 export function appliesToTarget(
     policy: ControlPolicy,
-    target: { id: string; groupId?: string },
+    target: { id: string; groupId?: string; database: boolean },
 ): boolean {
+    const kind = target.database
+        ? ControlPolicyKind.Database
+        : ControlPolicyKind.Ssh
+    if (policy.kind !== kind) {
+        return false
+    }
     if (policy.targetId && policy.targetId !== target.id) {
         return false
     }

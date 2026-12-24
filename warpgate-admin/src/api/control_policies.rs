@@ -15,8 +15,8 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::{
-    AdminPermission, ControlPolicyKind, ControlPolicyMode, SshControlRules, SshRequest,
-    SshRequestKind, TargetId, TargetOptions, UserId, WarpgateError,
+    AdminPermission, ControlPolicyKind, ControlPolicyMode, DatabaseControlRules, SqlDialect,
+    SshControlRules, SshRequest, SshRequestKind, TargetId, TargetOptions, UserId, WarpgateError,
 };
 use warpgate_core::SessionsFilter;
 use warpgate_core::control_policy::{
@@ -56,6 +56,7 @@ struct ControlPolicyView {
     // Absent if the stored rules cannot be read, and then nothing is allowed. (A doc comment
     // here would give generated clients a second copy of the type.)
     ssh: Option<SshControlRules>,
+    database: Option<DatabaseControlRules>,
     /// The rules in words, without command lines.
     summary: String,
     created_at: OffsetDateTime,
@@ -78,7 +79,7 @@ struct ControlPolicyDataRequest {
     user_id: Option<Uuid>,
     /// Cover the members of an access group.
     role_id: Option<Uuid>,
-    /// Cover one SSH target.
+    /// Cover one target of the policy's kind.
     target_id: Option<Uuid>,
     /// Cover one account on the target (needs `target_id`).
     target_account_id: Option<Uuid>,
@@ -86,6 +87,19 @@ struct ControlPolicyDataRequest {
     target_group_id: Option<Uuid>,
     // The rules of the `ssh` kind.
     ssh: Option<SshControlRules>,
+    // The rules of the `database` kind.
+    database: Option<DatabaseControlRules>,
+}
+
+#[derive(Object)]
+#[oai(rename = "SqlEvaluationRequest")]
+struct SqlEvaluationRequest {
+    user_id: Uuid,
+    target_id: Uuid,
+    /// Needed when the target has more than one account.
+    target_account_id: Option<Uuid>,
+    /// The query to ask about. It is not sent anywhere and not recorded.
+    sql: String,
 }
 
 const fn default_kind() -> ControlPolicyKind {
@@ -239,12 +253,13 @@ fn name_of(names: &HashMap<Uuid, String>, id: Option<Uuid>) -> Option<String> {
 }
 
 fn present(names: &Names, policy: ControlPolicy::Model) -> ControlPolicyView {
-    let rules = SshControlRules::from_stored(policy.rules);
+    let kind = ControlPolicyKind::from_stored(&policy.kind);
+    let (ssh, database, summary) = rules_of(kind, policy.rules);
     ControlPolicyView {
         id: policy.id,
         name: policy.name,
         description: policy.description,
-        kind: ControlPolicyKind::from_stored(&policy.kind),
+        kind,
         mode: ControlPolicyMode::from_stored(&policy.mode),
         enabled: policy.enabled,
         user_id: policy.user_id,
@@ -257,13 +272,35 @@ fn present(names: &Names, policy: ControlPolicy::Model) -> ControlPolicyView {
         account: name_of(&names.accounts, policy.target_account_id),
         target_group_id: policy.target_group_id,
         target_group_name: name_of(&names.groups, policy.target_group_id),
-        summary: rules.as_ref().map_or_else(
-            || "The rules cannot be read. Save the policy again.".to_owned(),
-            SshControlRules::describe,
-        ),
-        ssh: rules,
+        summary: summary
+            .unwrap_or_else(|| "The rules cannot be read. Save the policy again.".to_owned()),
+        ssh,
+        database,
         created_at: policy.created_at,
         updated_at: policy.updated_at,
+    }
+}
+
+/// Stored rules of `kind`, and what they say in words; nothing if they cannot be read.
+fn rules_of(
+    kind: ControlPolicyKind,
+    stored: serde_json::Value,
+) -> (
+    Option<SshControlRules>,
+    Option<DatabaseControlRules>,
+    Option<String>,
+) {
+    match kind {
+        ControlPolicyKind::Ssh => {
+            let rules = SshControlRules::from_stored(stored);
+            let summary = rules.as_ref().map(SshControlRules::describe);
+            (rules, None, summary)
+        }
+        ControlPolicyKind::Database => {
+            let rules = DatabaseControlRules::from_stored(stored);
+            let summary = rules.as_ref().map(DatabaseControlRules::describe);
+            (None, rules, summary)
+        }
     }
 }
 
@@ -282,8 +319,12 @@ async fn audit_changed(
         mode: policy.mode.clone(),
         scope: control_policy::describe_scope(db, control_policy::scope_of(policy)).await,
         enabled: policy.enabled,
-        rules: SshControlRules::from_stored(policy.rules.clone())
-            .map_or_else(|| "unreadable".to_owned(), |rules| rules.describe()),
+        rules: rules_of(
+            ControlPolicyKind::from_stored(&policy.kind),
+            policy.rules.clone(),
+        )
+        .2
+        .unwrap_or_else(|| "unreadable".to_owned()),
         actor_user_id: actor,
     }
     .emit();
@@ -319,36 +360,38 @@ fn data_of(body: ControlPolicyDataRequest) -> ControlPolicyData {
             target_group_id: body.target_group_id,
         },
         ssh: body.ssh,
+        database: body.database,
     }
 }
 
 /// Whose connection a dry run is about, or what is wrong with the question.
 async fn evaluation_subject(
     db: &DatabaseConnection,
-    body: &ControlEvaluationRequest,
-) -> Result<Result<ControlSubject, &'static str>, WarpgateError> {
-    let Some(user) = User::Entity::find_by_id(UserId(body.user_id))
-        .one(db)
-        .await?
-    else {
+    kind: ControlPolicyKind,
+    user_id: Uuid,
+    target_id: Uuid,
+    target_account_id: Option<Uuid>,
+) -> Result<Result<(ControlSubject, TargetKind), &'static str>, WarpgateError> {
+    let Some(user) = User::Entity::find_by_id(UserId(user_id)).one(db).await? else {
         return Ok(Err("The user does not exist."));
     };
-    let Some(target) = Target::Entity::find_by_id(TargetId(body.target_id))
+    let Some(target) = Target::Entity::find_by_id(TargetId(target_id))
         .one(db)
         .await?
     else {
         return Ok(Err("The target does not exist."));
     };
-    if target.kind != TargetKind::Ssh {
-        return Ok(Err(
-            "Command control covers SSH targets. Choose an SSH target.",
-        ));
+    if !control_policy::covers_target_kind(kind, &target.kind) {
+        return Ok(Err(match kind {
+            ControlPolicyKind::Ssh => "Command control covers SSH targets. Choose an SSH target.",
+            ControlPolicyKind::Database => "Choose a PostgreSQL or MySQL target.",
+        }));
     }
     let accounts = TargetAccount::Entity::find()
-        .filter(TargetAccount::Column::TargetId.eq(body.target_id))
+        .filter(TargetAccount::Column::TargetId.eq(target_id))
         .all(db)
         .await?;
-    let account = if let Some(id) = body.target_account_id {
+    let account = if let Some(id) = target_account_id {
         match accounts.iter().find(|account| account.id == id) {
             Some(account) => Some(account),
             None => return Ok(Err("The account is not one of the target's.")),
@@ -365,15 +408,18 @@ async fn evaluation_subject(
     };
     let posix_shell = serde_json::from_value::<TargetOptions>(target.options.clone())
         .is_ok_and(|options| matches!(options, TargetOptions::Ssh(ssh) if ssh.posix_shell));
-    Ok(Ok(ControlSubject {
-        user_id: body.user_id,
-        username: user.username,
-        target_id: body.target_id,
-        target_name: target.name,
-        account_id: account.map(|account| account.id),
-        account: account.map(|account| account.display_name()),
-        posix_shell,
-    }))
+    Ok(Ok((
+        ControlSubject {
+            user_id,
+            username: user.username,
+            target_id,
+            target_name: target.name,
+            account_id: account.map(|account| account.id),
+            account: account.map(|account| account.display_name()),
+            posix_shell,
+        },
+        target.kind,
+    )))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -503,8 +549,12 @@ impl ControlPoliciesApi {
         let Some(policy) = control_policy::find_policy(db, id.0).await? else {
             return Ok(EndControlPolicySessionsResponse::NotFound);
         };
-        let covered =
-            control_policy::sessions_covered_by(db, control_policy::scope_of(&policy)).await?;
+        let covered = control_policy::sessions_covered_by(
+            db,
+            ControlPolicyKind::from_stored(&policy.kind),
+            control_policy::scope_of(&policy),
+        )
+        .await?;
         let ended = !dry_run.0.unwrap_or(false);
         let (ids, mut users): (Vec<_>, Vec<_>) = covered.into_iter().unzip();
         let sessions = ids.len() as u64;
@@ -546,8 +596,16 @@ impl ControlPoliciesApi {
     ) -> Result<EvaluateControlPoliciesResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
         let db = &admin.services().db;
-        let subject = match evaluation_subject(db, &body).await? {
-            Ok(subject) => subject,
+        let subject = match evaluation_subject(
+            db,
+            ControlPolicyKind::Ssh,
+            body.user_id,
+            body.target_id,
+            body.target_account_id,
+        )
+        .await?
+        {
+            Ok((subject, _)) => subject,
             Err(message) => {
                 return Ok(EvaluateControlPoliciesResponse::BadRequest(Json(
                     message.into(),
@@ -582,6 +640,62 @@ impl ControlPoliciesApi {
                         name: policy.name.clone(),
                         mode: policy.mode,
                         allows: controls.allows(policy, &request),
+                        readable: policy.rules.is_some(),
+                    })
+                    .collect(),
+            },
+        )))
+    }
+
+    /// Ask what one query on one database connection would get. Nothing is connected to, run
+    /// or recorded.
+    #[oai(
+        path = "/control-policies/evaluate-sql",
+        method = "post",
+        operation_id = "evaluate_sql_control_policies"
+    )]
+    async fn api_evaluate_sql(
+        &self,
+        admin: AdminContext,
+        body: Json<SqlEvaluationRequest>,
+    ) -> Result<EvaluateControlPoliciesResponse, WarpgateError> {
+        admin.require(AdminPermission::AccessRolesAssign)?;
+        let db = &admin.services().db;
+        let (subject, target_kind) = match evaluation_subject(
+            db,
+            ControlPolicyKind::Database,
+            body.user_id,
+            body.target_id,
+            body.target_account_id,
+        )
+        .await?
+        {
+            Ok(found) => found,
+            Err(message) => {
+                return Ok(EvaluateControlPoliciesResponse::BadRequest(Json(
+                    message.into(),
+                )));
+            }
+        };
+        let dialect = if target_kind == TargetKind::MySql {
+            SqlDialect::MySql
+        } else {
+            SqlDialect::Postgres
+        };
+        let controls = control_policy::database_controls(db, subject, dialect).await?;
+        let message = controls.check_sql(&body.sql).err().map(|refusal| refusal.0);
+        Ok(EvaluateControlPoliciesResponse::Ok(Json(
+            ControlEvaluation {
+                allowed: message.is_none(),
+                message,
+                policies: controls
+                    .policies()
+                    .iter()
+                    .map(|policy| ControlEvaluationPolicy {
+                        id: policy.id,
+                        name: policy.name.clone(),
+                        mode: policy.mode,
+                        allows: controls.allows_sql(policy, &body.sql),
                         readable: policy.rules.is_some(),
                     })
                     .collect(),

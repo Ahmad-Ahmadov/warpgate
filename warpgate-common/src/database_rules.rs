@@ -1,0 +1,1720 @@
+//! Query control for database targets: what SQL a connection may send.
+//!
+//! This is a guardrail in front of the database, not a replacement for its grants: the text is
+//! read by a small lexer, not by the server's own grammar. What it does not recognise is
+//! refused, and the database account's permissions remain the boundary. Views, functions and
+//! synonyms reach tables without naming them.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use poem_openapi::{Enum, Object};
+use serde::{Deserialize, Serialize};
+
+/// The only rule format there is.
+pub const DATABASE_RULES_VERSION: u32 = 1;
+/// The longest query looked at. A longer one is refused, never cut.
+pub const MAX_SQL_LENGTH: usize = 1 << 20;
+/// The deepest nesting of brackets looked at.
+const MAX_SQL_DEPTH: usize = 64;
+const MAX_LIST: usize = 100;
+const MAX_LIST_ENTRY: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    Postgres,
+    MySql,
+}
+
+/// A kind of statement a rule can allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+#[oai(rename = "SqlStatementKind")]
+pub enum SqlStatementKind {
+    #[oai(rename = "select")]
+    Select,
+    #[oai(rename = "insert")]
+    Insert,
+    #[oai(rename = "update")]
+    Update,
+    #[oai(rename = "delete")]
+    Delete,
+    /// Creating, changing and dropping objects.
+    #[oai(rename = "ddl")]
+    Ddl,
+    /// `GRANT` and `REVOKE`.
+    #[oai(rename = "grant")]
+    Grant,
+    #[oai(rename = "transaction")]
+    Transaction,
+    /// `SET`, `RESET`, `USE` and the like.
+    #[oai(rename = "session")]
+    Session,
+    #[oai(rename = "show")]
+    Show,
+    #[oai(rename = "explain")]
+    Explain,
+    /// `CALL` and `DO`, which run code this cannot read.
+    #[oai(rename = "call")]
+    Call,
+    /// `VACUUM`, `ANALYZE`, `LOCK` and the like.
+    #[oai(rename = "maintenance")]
+    Maintenance,
+}
+
+impl SqlStatementKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Ddl => "ddl",
+            Self::Grant => "grant",
+            Self::Transaction => "transaction",
+            Self::Session => "session",
+            Self::Show => "show",
+            Self::Explain => "explain",
+            Self::Call => "call",
+            Self::Maintenance => "maintenance",
+        }
+    }
+
+    const fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Insert
+                | Self::Update
+                | Self::Delete
+                | Self::Ddl
+                | Self::Grant
+                | Self::Call
+                | Self::Maintenance
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+#[oai(rename = "SqlFunctionMode")]
+pub enum SqlFunctionMode {
+    /// Only functions known to do nothing but compute, and the extra ones named.
+    #[default]
+    #[oai(rename = "safe_list")]
+    SafeList,
+    #[oai(rename = "any")]
+    Any,
+}
+
+/// Which way PostgreSQL's `COPY` may move rows, to or from the client only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+#[oai(rename = "SqlCopyMode")]
+pub enum SqlCopyMode {
+    #[default]
+    #[oai(rename = "deny")]
+    Deny,
+    #[oai(rename = "out")]
+    Out,
+    #[oai(rename = "in")]
+    In,
+    #[oai(rename = "both")]
+    Both,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Object)]
+#[serde(default, deny_unknown_fields)]
+#[oai(rename = "SqlFunctionControl", deny_unknown_fields)]
+pub struct SqlFunctionControl {
+    #[oai(default)]
+    pub mode: SqlFunctionMode,
+    /// More functions for the safe list, as `name` or `schema.name`.
+    #[oai(default)]
+    pub extra: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Object)]
+#[serde(default, deny_unknown_fields)]
+#[oai(rename = "SqlTableControl", deny_unknown_fields)]
+pub struct SqlTableControl {
+    /// Tables that may not be named: `table`, `schema.table` or `schema.*`. A guardrail only.
+    #[oai(default)]
+    pub deny: Vec<String>,
+}
+
+/// What a database connection may send. Everything left out is refused.
+// `functions` and `tables` have no `oai(default)`, to keep generated clients to one type each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Object)]
+#[serde(default, deny_unknown_fields)]
+#[oai(rename = "DatabaseControlRules", deny_unknown_fields)]
+pub struct DatabaseControlRules {
+    #[oai(default = "current_version")]
+    pub version: u32,
+    /// Nothing may change data or objects.
+    #[oai(default)]
+    pub read_only: bool,
+    /// The databases that may be used; any if empty.
+    #[oai(default)]
+    pub databases: Vec<String>,
+    #[oai(default)]
+    pub statements: Vec<SqlStatementKind>,
+    pub functions: SqlFunctionControl,
+    pub tables: SqlTableControl,
+    #[oai(default)]
+    pub copy: SqlCopyMode,
+}
+
+const fn current_version() -> u32 {
+    DATABASE_RULES_VERSION
+}
+
+impl Default for DatabaseControlRules {
+    fn default() -> Self {
+        Self {
+            version: DATABASE_RULES_VERSION,
+            read_only: false,
+            databases: Vec::new(),
+            statements: Vec::new(),
+            functions: SqlFunctionControl::default(),
+            tables: SqlTableControl::default(),
+            copy: SqlCopyMode::Deny,
+        }
+    }
+}
+
+/// Why SQL is refused. Carries names at most, never the text of a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlRefusal {
+    Unreadable(&'static str),
+    Statement(String),
+    Kind(SqlStatementKind),
+    ReadOnly,
+    Function(String),
+    Table(String),
+    Database(String),
+    Setting(String),
+    Copy,
+}
+
+impl fmt::Display for SqlRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(why) => write!(f, "query control cannot read it safely: {why}"),
+            Self::Statement(word) => write!(f, "{word} statements are not understood"),
+            Self::Kind(kind) => write!(f, "{} statements are not allowed", kind.as_str()),
+            Self::ReadOnly => f.write_str("this connection may only read"),
+            Self::Function(name) => write!(f, "the function {name} is not allowed"),
+            Self::Table(name) => write!(f, "the table {name} is denied"),
+            Self::Database(name) => write!(f, "the database {name} is not allowed"),
+            Self::Setting(name) => write!(f, "the setting {name} may not be changed"),
+            Self::Copy => f.write_str("this COPY is not allowed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// A bare word, in lower case.
+    Word(String),
+    /// A quoted identifier, as written.
+    Name(String),
+    Text(String),
+    Number,
+    Symbol(char),
+}
+
+impl Token {
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Word(name) | Self::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    at: usize,
+    dialect: SqlDialect,
+}
+
+const UNCLOSED: SqlRefusal = SqlRefusal::Unreadable("a quote or comment is not closed");
+
+/// PostgreSQL keeps the first 63 bytes of an identifier.
+fn identifier(mut name: String, dialect: SqlDialect) -> String {
+    if dialect == SqlDialect::Postgres && name.len() > 63 {
+        let mut end = 63;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
+impl Lexer {
+    fn peek(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.at + ahead).copied()
+    }
+
+    fn skip_while(&mut self, matches: impl Fn(char) -> bool) {
+        while self.peek(0).is_some_and(&matches) {
+            self.at += 1;
+        }
+    }
+
+    /// The text up to the closing quote; a doubled quote stands for itself.
+    fn quoted(&mut self, quote: char, backslash: bool) -> Result<String, SqlRefusal> {
+        self.at += 1;
+        let mut text = String::new();
+        loop {
+            let c = self.peek(0).ok_or(UNCLOSED)?;
+            self.at += 1;
+            if backslash && c == '\\' {
+                text.push(self.peek(0).ok_or(UNCLOSED)?);
+                self.at += 1;
+            } else if c != quote {
+                text.push(c);
+            } else if self.peek(0) == Some(quote) {
+                text.push(quote);
+                self.at += 1;
+            } else {
+                return Ok(text);
+            }
+        }
+    }
+
+    fn block_comment(&mut self) -> Result<(), SqlRefusal> {
+        let mysql = self.dialect == SqlDialect::MySql;
+        if mysql
+            && (matches!(self.peek(2), Some('!' | '+'))
+                || (self.peek(2) == Some('M') && self.peek(3) == Some('!')))
+        {
+            // MySQL and MariaDB run what is in these.
+            return Err(SqlRefusal::Unreadable(
+                "executable comments are not allowed",
+            ));
+        }
+        self.at += 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match (self.peek(0), self.peek(1)) {
+                (Some('*'), Some('/')) => {
+                    depth -= 1;
+                    self.at += 2;
+                }
+                // Only PostgreSQL nests comments.
+                (Some('/'), Some('*')) if !mysql => {
+                    depth += 1;
+                    self.at += 2;
+                }
+                (Some(_), _) => self.at += 1,
+                (None, _) => return Err(UNCLOSED),
+            }
+        }
+        Ok(())
+    }
+
+    /// `$tag$ ... $tag$`, if one starts here.
+    fn dollar_quoted(&mut self) -> Result<Option<String>, SqlRefusal> {
+        if self.peek(1).is_some_and(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let mut length = 1;
+        while length <= 64
+            && self
+                .peek(length)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii())
+        {
+            length += 1;
+        }
+        if self.peek(length) != Some('$') {
+            return Ok(None);
+        }
+        let body = self.at + length + 1;
+        let tag = self.chars.get(self.at..body).ok_or(UNCLOSED)?.to_vec();
+        let end = self
+            .chars
+            .get(body..)
+            .and_then(|rest| rest.windows(tag.len()).position(|part| part == tag))
+            .ok_or(UNCLOSED)?;
+        let text = self.chars.iter().skip(body).take(end).collect();
+        self.at = body + end + tag.len();
+        Ok(Some(text))
+    }
+
+    fn number(&mut self) {
+        if self.peek(0) == Some('0') && matches!(self.peek(1), Some('x' | 'X')) {
+            self.at += 2;
+            self.skip_while(|c| c.is_ascii_hexdigit());
+            return;
+        }
+        // Letters that follow are read as a word of their own: `1into` hides nothing.
+        self.skip_while(|c| c.is_ascii_digit() || c == '.');
+        if matches!(self.peek(0), Some('e' | 'E')) {
+            let sign = usize::from(matches!(self.peek(1), Some('+' | '-')));
+            if self.peek(1 + sign).is_some_and(|c| c.is_ascii_digit()) {
+                self.at += 1 + sign;
+                self.skip_while(|c| c.is_ascii_digit());
+            }
+        }
+    }
+
+    fn word(&mut self) -> Result<Token, SqlRefusal> {
+        let pg = self.dialect == SqlDialect::Postgres;
+        let start = self.at;
+        self.skip_while(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii());
+        let word = self
+            .chars
+            .iter()
+            .skip(start)
+            .take(self.at - start)
+            .collect::<String>()
+            .to_lowercase();
+        Ok(match (word.as_str(), self.peek(0)) {
+            ("e", Some('\'')) if pg => Token::Text(self.quoted('\'', true)?),
+            ("u", Some('&')) if pg && matches!(self.peek(1), Some('\'' | '"')) => {
+                return Err(SqlRefusal::Unreadable("U& escapes are not allowed"));
+            }
+            ("b" | "x" | "n", Some('\'')) => Token::Text(self.quoted('\'', !pg)?),
+            _ => Token::Word(identifier(word, self.dialect)),
+        })
+    }
+
+    fn tokens(mut self) -> Result<Vec<Token>, SqlRefusal> {
+        let pg = self.dialect == SqlDialect::Postgres;
+        let mut tokens = Vec::new();
+        while let Some(c) = self.peek(0) {
+            match c {
+                '\0' => return Err(SqlRefusal::Unreadable("it contains a NUL byte")),
+                ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => self.at += 1,
+                // MySQL wants a space after the dashes: `1 --1` is arithmetic there.
+                '-' if self.peek(1) == Some('-')
+                    && (pg
+                        || self
+                            .peek(2)
+                            .is_none_or(|c| c.is_whitespace() || c.is_control())) =>
+                {
+                    self.skip_while(|c| c != '\n' && c != '\r');
+                }
+                '#' if !pg => self.skip_while(|c| c != '\n'),
+                '/' if self.peek(1) == Some('*') => self.block_comment()?,
+                '\'' => tokens.push(Token::Text(self.quoted('\'', !pg)?)),
+                '"' if pg => {
+                    let name = self.quoted('"', false)?;
+                    tokens.push(Token::Name(identifier(name, self.dialect)));
+                }
+                '"' => tokens.push(Token::Text(self.quoted('"', true)?)),
+                '`' if !pg => tokens.push(Token::Name(self.quoted('`', false)?)),
+                '$' if pg => {
+                    if let Some(text) = self.dollar_quoted()? {
+                        tokens.push(Token::Text(text));
+                    } else {
+                        self.at += 1;
+                        tokens.push(Token::Symbol('$'));
+                    }
+                }
+                '{' | '}' if !pg => {
+                    return Err(SqlRefusal::Unreadable("ODBC escapes are not allowed"));
+                }
+                c if c.is_ascii_digit() => {
+                    self.number();
+                    tokens.push(Token::Number);
+                }
+                c if c.is_ascii_alphabetic() || c == '_' || c == '$' || !c.is_ascii() => {
+                    tokens.push(self.word()?);
+                }
+                c => {
+                    self.at += 1;
+                    tokens.push(Token::Symbol(c));
+                }
+            }
+        }
+        Ok(tokens)
+    }
+}
+
+fn word(tokens: &[Token], at: usize) -> Option<&str> {
+    match tokens.get(at) {
+        Some(Token::Word(word)) => Some(word),
+        _ => None,
+    }
+}
+
+fn symbol(tokens: &[Token], at: usize, symbol: char) -> bool {
+    tokens.get(at) == Some(&Token::Symbol(symbol))
+}
+
+fn has_word(tokens: &[Token], wanted: &[&str]) -> bool {
+    (0..tokens.len()).any(|at| word(tokens, at).is_some_and(|word| wanted.contains(&word)))
+}
+
+/// Cuts a query into statements at the semicolons outside brackets.
+fn statements(tokens: &[Token]) -> Result<Vec<&[Token]>, SqlRefusal> {
+    let unbalanced = SqlRefusal::Unreadable("its brackets do not match");
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut found = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Symbol('(' | '[') => {
+                depth += 1;
+                if depth > MAX_SQL_DEPTH {
+                    return Err(SqlRefusal::Unreadable("it is nested too deeply"));
+                }
+            }
+            Token::Symbol(')' | ']') => depth = depth.checked_sub(1).ok_or(unbalanced.clone())?,
+            Token::Symbol(';') if depth == 0 => {
+                found.extend(tokens.get(start..at).filter(|part| !part.is_empty()));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(unbalanced);
+    }
+    found.extend(tokens.get(start..).filter(|part| !part.is_empty()));
+    Ok(found)
+}
+
+/// Where the bracketed group opening at `open` ends.
+fn past_group(tokens: &[Token], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate().skip(open) {
+        match token {
+            Token::Symbol('(') => depth += 1,
+            Token::Symbol(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return at + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+/// A dotted name starting at `at`, and where it ends.
+fn chain_at(tokens: &[Token], mut at: usize) -> (Vec<&str>, usize) {
+    let mut chain = Vec::new();
+    while let Some(name) = tokens.get(at).and_then(Token::name) {
+        chain.push(name);
+        at += 1;
+        if !symbol(tokens, at, '.') {
+            break;
+        }
+        at += 1;
+    }
+    (chain, at)
+}
+
+/// The names that stand where a table is named.
+fn table_references(tokens: &[Token]) -> Vec<Vec<&str>> {
+    let mut found = Vec::new();
+    for at in 0..tokens.len() {
+        if !matches!(
+            word(tokens, at),
+            Some(
+                "from" | "join" | "update" | "into" | "table" | "describe" | "desc" | "references"
+            )
+        ) {
+            continue;
+        }
+        let mut next = at + 1;
+        while matches!(
+            word(tokens, next),
+            Some("if" | "not" | "exists" | "only" | "low_priority" | "ignore" | "table")
+        ) {
+            next += 1;
+        }
+        loop {
+            let mut after = if symbol(tokens, next, '(') {
+                past_group(tokens, next)
+            } else {
+                let (chain, after) = chain_at(tokens, next);
+                if chain.is_empty() {
+                    break;
+                }
+                found.push(chain);
+                after
+            };
+            // Past an alias, to a comma and the next table.
+            if word(tokens, after) == Some("as") {
+                after += 1;
+            }
+            if tokens.get(after).and_then(Token::name).is_some() {
+                after += 1;
+            }
+            if !symbol(tokens, after, ',') {
+                break;
+            }
+            next = after + 1;
+        }
+    }
+    found
+}
+
+/// Where the names of `WITH` queries stand, which read like calls when they list columns.
+fn cte_names(tokens: &[Token]) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    for at in 0..tokens.len() {
+        if word(tokens, at) != Some("with") {
+            continue;
+        }
+        let mut next = at + 1;
+        if word(tokens, next) == Some("recursive") {
+            next += 1;
+        }
+        while tokens.get(next).and_then(Token::name).is_some() {
+            let name = next;
+            next += 1;
+            if symbol(tokens, next, '(') {
+                next = past_group(tokens, next);
+            }
+            if word(tokens, next) != Some("as") {
+                break;
+            }
+            next += 1;
+            while matches!(word(tokens, next), Some("not" | "materialized")) {
+                next += 1;
+            }
+            if !symbol(tokens, next, '(') {
+                break;
+            }
+            found.insert(name);
+            next = past_group(tokens, next);
+            if !symbol(tokens, next, ',') {
+                break;
+            }
+            next += 1;
+        }
+    }
+    found
+}
+
+/// What a statement that reads rows also does, from the words in it.
+fn hidden_writes(
+    tokens: &[Token],
+    dialect: SqlDialect,
+) -> Result<Vec<SqlStatementKind>, SqlRefusal> {
+    use SqlStatementKind::{Ddl, Delete, Insert, Update};
+    let mut kinds = Vec::new();
+    for at in 0..tokens.len() {
+        let Some(found) = word(tokens, at) else {
+            continue;
+        };
+        // A column named after its table.
+        if at > 0 && symbol(tokens, at - 1, '.') {
+            continue;
+        }
+        // MySQL has functions of these names.
+        let call = dialect == SqlDialect::MySql && symbol(tokens, at + 1, '(');
+        match found {
+            "insert" if !call => kinds.push(Insert),
+            "update" => kinds.push(Update),
+            "delete" => kinds.push(Delete),
+            "truncate" if !call => kinds.push(Delete),
+            "merge" => kinds.extend([Insert, Update, Delete]),
+            "into" => {
+                if matches!(word(tokens, at + 1), Some("outfile" | "dumpfile")) {
+                    return Err(SqlRefusal::Unreadable(
+                        "writing to a file on the server is not allowed",
+                    ));
+                }
+                let before = at.checked_sub(1).and_then(|before| word(tokens, before));
+                // `SELECT INTO` makes a table.
+                if !matches!(before, Some("insert" | "merge" | "replace" | "ignore")) {
+                    kinds.push(Ddl);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(kinds)
+}
+
+/// What follows `EXPLAIN` and its options.
+fn explained(mut tokens: &[Token]) -> &[Token] {
+    const OPTIONS: &[&str] = &[
+        "analyze",
+        "analyse",
+        "verbose",
+        "costs",
+        "settings",
+        "buffers",
+        "wal",
+        "timing",
+        "summary",
+        "memory",
+        "format",
+        "generic_plan",
+        "serialize",
+        "extended",
+        "partitions",
+    ];
+    if symbol(tokens, 0, '(') && word(tokens, 1).is_some_and(|word| OPTIONS.contains(&word)) {
+        let end = past_group(tokens, 0);
+        tokens = tokens.get(end..).unwrap_or_default();
+    }
+    while word(tokens, 0).is_some_and(|word| OPTIONS.contains(&word)) || symbol(tokens, 0, '=') {
+        let skip = if symbol(tokens, 0, '=') { 2 } else { 1 };
+        tokens = tokens.get(skip..).unwrap_or_default();
+    }
+    tokens
+}
+
+/// `SET NAMES utf8mb4` and the like, which clients send unasked and which change nothing.
+fn keeps_encoding(tokens: &[Token]) -> bool {
+    let words = tokens
+        .iter()
+        .filter(|token| **token != Token::Symbol('='))
+        .map(|token| match token {
+            Token::Word(word) | Token::Name(word) | Token::Text(word) => Some(word.to_lowercase()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    let words = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| !matches!(*word, "session" | "local" | "to"))
+        .collect::<Vec<_>>();
+    match words.as_slice() {
+        [
+            "set",
+            "names" | "client_encoding",
+            "utf8" | "utf-8" | "utf8mb4" | "unicode",
+        ] => true,
+        ["set", "names", "utf8mb4", "collate", collation] => collation.starts_with("utf8mb4_"),
+        _ => false,
+    }
+}
+
+/// Settings that decide how the server reads a query or who runs it.
+const PINNED_SETTINGS: &[&str] = &[
+    "role",
+    "authorization",
+    "session_authorization",
+    "client_encoding",
+    "names",
+    "character",
+    "charset",
+    "character_set_client",
+    "character_set_connection",
+    "collation_connection",
+    "standard_conforming_strings",
+    "backslash_quote",
+    "sql_mode",
+    "global",
+    "persist",
+    "persist_only",
+    "password",
+    "default_role",
+];
+const READ_ONLY_SETTINGS: &[&str] = &[
+    "write",
+    "transaction_read_only",
+    "default_transaction_read_only",
+    "tx_read_only",
+    "read_only",
+    "super_read_only",
+];
+
+/// Functions that act beyond the transaction, so a read-only one does not hold them.
+const ACTS_OUTSIDE: &[&str] = &[
+    "dblink",
+    "dblink_exec",
+    "dblink_connect",
+    "dblink_connect_u",
+    "dblink_send_query",
+    "lo_import",
+    "lo_export",
+    "lo_create",
+    "lo_creat",
+    "lo_unlink",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
+    "pg_promote",
+    "pg_create_restore_point",
+    "pg_logical_emit_message",
+    "pg_notify",
+    "nextval",
+    "setval",
+    "load_file",
+    "sys_exec",
+    "sys_eval",
+    "get_lock",
+];
+
+/// Words that are followed by a bracket without being a function.
+const KEYWORDS: &[&str] = &[
+    "all",
+    "analyze",
+    "against",
+    "and",
+    "any",
+    "array",
+    "as",
+    "between",
+    "bigint",
+    "binary",
+    "bit",
+    "by",
+    "case",
+    "cast",
+    "char",
+    "character",
+    "check",
+    "conflict",
+    "constraint",
+    "copy",
+    "cross",
+    "cube",
+    "datetime",
+    "decimal",
+    "default",
+    "distinct",
+    "double",
+    "else",
+    "enum",
+    "except",
+    "exists",
+    "explain",
+    "filter",
+    "float",
+    "for",
+    "force_not_null",
+    "force_null",
+    "force_quote",
+    "foreign",
+    "from",
+    "full",
+    "group",
+    "grouping",
+    "having",
+    "identity",
+    "if",
+    "ilike",
+    "in",
+    "include",
+    "inner",
+    "int",
+    "integer",
+    "intersect",
+    "interval",
+    "into",
+    "is",
+    "join",
+    "key",
+    "language",
+    "lateral",
+    "left",
+    "like",
+    "limit",
+    "match",
+    "materialized",
+    "mediumint",
+    "natural",
+    "not",
+    "numeric",
+    "of",
+    "offset",
+    "on",
+    "only",
+    "operator",
+    "options",
+    "or",
+    "order",
+    "outer",
+    "over",
+    "partition",
+    "precision",
+    "primary",
+    "range",
+    "recursive",
+    "references",
+    "returning",
+    "returns",
+    "right",
+    "rollup",
+    "row",
+    "rows",
+    "select",
+    "set",
+    "sets",
+    "smallint",
+    "some",
+    "table",
+    "tablesample",
+    "then",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "tinyint",
+    "to",
+    "union",
+    "unique",
+    "using",
+    "vacuum",
+    "values",
+    "varbinary",
+    "varchar",
+    "varying",
+    "vector",
+    "when",
+    "where",
+    "window",
+    "with",
+    "within",
+];
+
+/// Functions that compute and do nothing else.
+const SAFE_FUNCTIONS: &[&str] = &[
+    "abs",
+    "acos",
+    "adddate",
+    "age",
+    "array_agg",
+    "array_append",
+    "array_cat",
+    "array_length",
+    "array_position",
+    "array_prepend",
+    "array_remove",
+    "array_to_string",
+    "ascii",
+    "asin",
+    "atan",
+    "atan2",
+    "avg",
+    "bernoulli",
+    "bit_length",
+    "bool_and",
+    "bool_or",
+    "btrim",
+    "cardinality",
+    "cast",
+    "cbrt",
+    "ceil",
+    "ceiling",
+    "char",
+    "char_length",
+    "character_length",
+    "chr",
+    "clock_timestamp",
+    "coalesce",
+    "col_description",
+    "concat",
+    "concat_ws",
+    "connection_id",
+    "convert",
+    "corr",
+    "cos",
+    "count",
+    "covar_pop",
+    "covar_samp",
+    "cume_dist",
+    "curdate",
+    "current_database",
+    "current_date",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "curtime",
+    "database",
+    "date",
+    "date_add",
+    "date_format",
+    "date_part",
+    "date_sub",
+    "date_trunc",
+    "datediff",
+    "day",
+    "dayofmonth",
+    "dayofweek",
+    "dayofyear",
+    "decode",
+    "degrees",
+    "dense_rank",
+    "div",
+    "encode",
+    "every",
+    "exp",
+    "extract",
+    "field",
+    "find_in_set",
+    "first_value",
+    "floor",
+    "format",
+    "format_type",
+    "found_rows",
+    "from_unixtime",
+    "generate_series",
+    "generate_subscripts",
+    "greatest",
+    "group_concat",
+    "has_schema_privilege",
+    "has_table_privilege",
+    "hex",
+    "hour",
+    "if",
+    "ifnull",
+    "initcap",
+    "insert",
+    "instr",
+    "isnull",
+    "json_agg",
+    "json_array",
+    "json_array_elements",
+    "json_array_elements_text",
+    "json_array_length",
+    "json_build_array",
+    "json_build_object",
+    "json_contains",
+    "json_each",
+    "json_each_text",
+    "json_extract",
+    "json_extract_path",
+    "json_extract_path_text",
+    "json_keys",
+    "json_length",
+    "json_object",
+    "json_object_agg",
+    "json_object_keys",
+    "json_to_record",
+    "json_typeof",
+    "json_unquote",
+    "jsonb_agg",
+    "jsonb_array_elements",
+    "jsonb_array_elements_text",
+    "jsonb_array_length",
+    "jsonb_build_array",
+    "jsonb_build_object",
+    "jsonb_each",
+    "jsonb_each_text",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "jsonb_object_agg",
+    "jsonb_object_keys",
+    "jsonb_pretty",
+    "jsonb_set",
+    "jsonb_strip_nulls",
+    "jsonb_to_record",
+    "jsonb_typeof",
+    "justify_days",
+    "justify_hours",
+    "lag",
+    "last_day",
+    "last_insert_id",
+    "last_value",
+    "lcase",
+    "lead",
+    "least",
+    "left",
+    "length",
+    "ln",
+    "localtime",
+    "localtimestamp",
+    "locate",
+    "log",
+    "log10",
+    "log2",
+    "lower",
+    "lpad",
+    "ltrim",
+    "make_date",
+    "make_interval",
+    "make_timestamp",
+    "make_timestamptz",
+    "max",
+    "md5",
+    "mid",
+    "min",
+    "minute",
+    "mod",
+    "mode",
+    "month",
+    "now",
+    "nth_value",
+    "ntile",
+    "nullif",
+    "obj_description",
+    "octet_length",
+    "percent_rank",
+    "percentile_cont",
+    "percentile_disc",
+    "pg_database_size",
+    "pg_get_constraintdef",
+    "pg_get_expr",
+    "pg_get_indexdef",
+    "pg_get_userbyid",
+    "pg_get_viewdef",
+    "pg_relation_size",
+    "pg_size_pretty",
+    "pg_table_is_visible",
+    "pg_total_relation_size",
+    "pg_typeof",
+    "pi",
+    "position",
+    "pow",
+    "power",
+    "quarter",
+    "quote_ident",
+    "quote_literal",
+    "radians",
+    "rand",
+    "random",
+    "rank",
+    "regexp_like",
+    "regexp_match",
+    "regexp_matches",
+    "regexp_replace",
+    "regexp_split_to_array",
+    "regexp_split_to_table",
+    "repeat",
+    "replace",
+    "reverse",
+    "right",
+    "round",
+    "row_count",
+    "row_number",
+    "row_to_json",
+    "rpad",
+    "rtrim",
+    "schema",
+    "second",
+    "session_user",
+    "sha1",
+    "sha2",
+    "sign",
+    "sin",
+    "space",
+    "split_part",
+    "sqrt",
+    "starts_with",
+    "statement_timestamp",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "str_to_date",
+    "strcmp",
+    "string_agg",
+    "string_to_array",
+    "strpos",
+    "subdate",
+    "substr",
+    "substring",
+    "sum",
+    "system",
+    "tan",
+    "time",
+    "timestampdiff",
+    "to_char",
+    "to_date",
+    "to_hex",
+    "to_json",
+    "to_jsonb",
+    "to_number",
+    "to_timestamp",
+    "transaction_timestamp",
+    "translate",
+    "trim",
+    "trunc",
+    "truncate",
+    "ucase",
+    "unhex",
+    "unix_timestamp",
+    "unnest",
+    "upper",
+    "user",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "version",
+    "week",
+    "width_bucket",
+    "year",
+];
+
+impl DatabaseControlRules {
+    /// Whether `sql`, one query of one or more statements, may be sent to the server.
+    pub fn check(&self, sql: &str, dialect: SqlDialect) -> Result<(), SqlRefusal> {
+        if sql.len() > MAX_SQL_LENGTH {
+            return Err(SqlRefusal::Unreadable("it is too long"));
+        }
+        let tokens = Lexer {
+            chars: sql.chars().collect(),
+            at: 0,
+            dialect,
+        }
+        .tokens()?;
+        statements(&tokens)?
+            .into_iter()
+            .try_for_each(|statement| self.check_statement(statement, dialect, false))
+    }
+
+    pub fn allows_database(&self, name: &str) -> bool {
+        self.databases.is_empty() || self.databases.iter().any(|allowed| allowed == name)
+    }
+
+    fn require(&self, kinds: &[SqlStatementKind]) -> Result<(), SqlRefusal> {
+        for &kind in kinds {
+            if self.read_only && kind.writes() {
+                return Err(SqlRefusal::ReadOnly);
+            }
+            if !self.statements.contains(&kind) {
+                return Err(SqlRefusal::Kind(kind));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_statement(
+        &self,
+        tokens: &[Token],
+        dialect: SqlDialect,
+        nested: bool,
+    ) -> Result<(), SqlRefusal> {
+        use SqlStatementKind as Kind;
+
+        let pg = dialect == SqlDialect::Postgres;
+        let start = tokens
+            .iter()
+            .position(|token| *token != Token::Symbol('('))
+            .unwrap_or(tokens.len());
+        let Some(first) = word(tokens, start) else {
+            return Err(SqlRefusal::Unreadable("it does not start with a statement"));
+        };
+        let rest = tokens.get(start + 1..).unwrap_or_default();
+        let nothing_within = SqlRefusal::Unreadable("a statement is wrapped too often");
+        let kinds: &[Kind] = match first {
+            "select" | "values" | "table" | "with" | "declare" | "fetch" | "move" | "close" => {
+                &[Kind::Select]
+            }
+            "insert" => &[Kind::Insert],
+            "replace" if !pg => &[Kind::Insert, Kind::Delete],
+            "update" => &[Kind::Update],
+            "delete" => &[Kind::Delete],
+            "merge" => &[Kind::Insert, Kind::Update, Kind::Delete],
+            "truncate" => &[Kind::Delete, Kind::Ddl],
+            "create" | "alter" | "drop" | "rename" | "comment" => &[Kind::Ddl],
+            "grant" | "revoke" => &[Kind::Grant],
+            "begin" | "start" | "commit" | "rollback" | "end" | "abort" | "savepoint"
+            | "release" => &[Kind::Transaction],
+            "prepare" if pg && word(rest, 0) == Some("transaction") => &[Kind::Transaction],
+            "prepare" if pg => {
+                let body = (0..rest.len())
+                    .find(|&at| word(rest, at) == Some("as"))
+                    .ok_or(SqlRefusal::Unreadable("PREPARE has no statement"))?;
+                if nested {
+                    return Err(nothing_within);
+                }
+                let body = rest.get(body + 1..).unwrap_or_default();
+                return self.check_statement(body, dialect, true);
+            }
+            // Only runs what was checked when it was prepared.
+            "execute" | "deallocate" if pg => &[],
+            "set" | "reset" | "discard" | "listen" | "unlisten" | "notify" => &[Kind::Session],
+            "use" if !pg => &[Kind::Session],
+            "show" => &[Kind::Show],
+            "describe" | "desc" if !pg => &[Kind::Show],
+            "explain" => {
+                self.require(&[Kind::Explain])?;
+                if nested {
+                    return Err(nothing_within);
+                }
+                return self.check_statement(explained(rest), dialect, true);
+            }
+            "call" | "do" => &[Kind::Call],
+            "vacuum" | "analyze" | "reindex" | "cluster" | "refresh" | "optimize" | "repair"
+            | "lock" | "unlock" | "checkpoint" => &[Kind::Maintenance],
+            "copy" if pg => self.copy_kinds(rest)?,
+            other => return Err(SqlRefusal::Statement(other.chars().take(32).collect())),
+        };
+        self.require(kinds)?;
+        if matches!(
+            first,
+            "select" | "values" | "table" | "with" | "declare" | "copy"
+        ) {
+            self.require(&hidden_writes(tokens, dialect)?)?;
+        }
+        if matches!(first, "set" | "reset") {
+            self.check_setting(tokens)?;
+        }
+        if self.read_only && matches!(first, "begin" | "start") && has_word(tokens, &["write"]) {
+            return Err(SqlRefusal::ReadOnly);
+        }
+        if !pg {
+            self.check_databases(tokens, first)?;
+        }
+        self.check_functions(tokens, first)?;
+        self.check_tables(tokens)
+    }
+
+    /// PostgreSQL `COPY`, only ever to or from the client.
+    fn copy_kinds(&self, tokens: &[Token]) -> Result<&'static [SqlStatementKind], SqlRefusal> {
+        let mut depth = 0usize;
+        for at in 0..tokens.len() {
+            if symbol(tokens, at, '(') {
+                depth += 1;
+            } else if symbol(tokens, at, ')') {
+                depth = depth.saturating_sub(1);
+            }
+            let out = match word(tokens, at) {
+                Some("to") if depth == 0 => true,
+                Some("from") if depth == 0 => false,
+                _ => continue,
+            };
+            // Anything else is a file or a program on the server.
+            if word(tokens, at + 1) != Some(if out { "stdout" } else { "stdin" }) {
+                return Err(SqlRefusal::Copy);
+            }
+            let permitted = match self.copy {
+                SqlCopyMode::Both => true,
+                SqlCopyMode::Out => out,
+                SqlCopyMode::In => !out,
+                SqlCopyMode::Deny => false,
+            };
+            if !permitted {
+                return Err(SqlRefusal::Copy);
+            }
+            return Ok(if out {
+                &[SqlStatementKind::Select]
+            } else {
+                &[SqlStatementKind::Insert]
+            });
+        }
+        Err(SqlRefusal::Unreadable("COPY has no direction"))
+    }
+
+    fn check_setting(&self, tokens: &[Token]) -> Result<(), SqlRefusal> {
+        if keeps_encoding(tokens) {
+            return Ok(());
+        }
+        for name in tokens.iter().filter_map(Token::name) {
+            let name = name.to_lowercase();
+            let name = name.as_str();
+            if PINNED_SETTINGS.contains(&name)
+                || (self.read_only && READ_ONLY_SETTINGS.contains(&name))
+                || (!self.tables.deny.is_empty() && matches!(name, "search_path" | "schema"))
+            {
+                return Err(SqlRefusal::Setting(name.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
+    /// MySQL reaches other databases by naming them.
+    fn check_databases(&self, tokens: &[Token], first: &str) -> Result<(), SqlRefusal> {
+        if self.databases.is_empty() {
+            return Ok(());
+        }
+        let named = |name: &str| {
+            if name.eq_ignore_ascii_case("information_schema") || self.allows_database(name) {
+                Ok(())
+            } else {
+                Err(SqlRefusal::Database(name.to_owned()))
+            }
+        };
+        // Quoted names keep their case; bare ones are compared as lowered by the lexer.
+        let name_at = |at: usize| tokens.get(at).and_then(Token::name);
+        if first == "use"
+            && let Some(name) = name_at(1)
+        {
+            named(name)?;
+        }
+        for at in 0..tokens.len() {
+            if matches!(word(tokens, at), Some("database" | "schema"))
+                && let Some(name) = name_at(at + 1)
+            {
+                named(name)?;
+            }
+        }
+        if first == "show" {
+            let lists = has_word(tokens, &["tables", "triggers", "events", "status", "open"]);
+            let mut seen = 0;
+            for at in 0..tokens.len() {
+                if !matches!(word(tokens, at), Some("from" | "in")) {
+                    continue;
+                }
+                let (chain, _) = chain_at(tokens, at + 1);
+                match chain.as_slice() {
+                    // `SHOW COLUMNS FROM table FROM database`
+                    [name] if lists || seen > 0 => named(name)?,
+                    [database, _, ..] => named(database)?,
+                    _ => {}
+                }
+                seen += 1;
+            }
+            return Ok(());
+        }
+        for chain in table_references(tokens) {
+            if let [database, _, ..] = chain.as_slice() {
+                named(database)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_functions(&self, tokens: &[Token], first: &str) -> Result<(), SqlRefusal> {
+        let ddl = matches!(
+            first,
+            "create" | "alter" | "drop" | "grant" | "revoke" | "comment"
+        );
+        let index = first == "create" && (1..4).any(|at| word(tokens, at) == Some("index"));
+        let ctes = cte_names(tokens);
+        for (at, token) in tokens.iter().enumerate() {
+            let Some(name) = token.name() else {
+                continue;
+            };
+            if !symbol(tokens, at + 1, '(') {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            if lower == "set_config" || (self.read_only && ACTS_OUTSIDE.contains(&lower.as_str())) {
+                return Err(SqlRefusal::Function(lower));
+            }
+            if self.functions.mode == SqlFunctionMode::Any {
+                continue;
+            }
+            // The whole name, and what stands before it.
+            let mut start = at;
+            let mut chain = vec![name];
+            while start >= 2
+                && symbol(tokens, start - 1, '.')
+                && let Some(part) = tokens.get(start - 2).and_then(Token::name)
+            {
+                chain.insert(0, part);
+                start -= 2;
+            }
+            let keyword =
+                chain.len() == 1 && matches!(token, Token::Word(_)) && KEYWORDS.contains(&name);
+            if keyword || ctes.contains(&at) {
+                continue;
+            }
+            let before = start.checked_sub(1).and_then(|before| word(tokens, before));
+            let names_something_else = matches!(
+                before,
+                Some("into" | "table" | "references" | "copy" | "as" | "call")
+            ) || (start >= 2
+                && symbol(tokens, start - 1, ':')
+                && symbol(tokens, start - 2, ':'))
+                || (ddl
+                    && matches!(
+                        before,
+                        Some("exists" | "view" | "function" | "procedure" | "key" | "index")
+                    ))
+                || (index && matches!(before, Some("on" | "using")));
+            if names_something_else {
+                continue;
+            }
+            if let ["pg_catalog", function] = chain.as_slice() {
+                chain = vec![*function];
+            }
+            let full = chain.join(".");
+            let safe = chain.len() == 1 && SAFE_FUNCTIONS.contains(&full.as_str());
+            if !safe
+                && !self
+                    .functions
+                    .extra
+                    .iter()
+                    .any(|extra| extra.to_lowercase() == full)
+            {
+                return Err(SqlRefusal::Function(full));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_tables(&self, tokens: &[Token]) -> Result<(), SqlRefusal> {
+        if self.tables.deny.is_empty() {
+            return Ok(());
+        }
+        let mut at = 0;
+        while at < tokens.len() {
+            let (chain, next) = chain_at(tokens, at);
+            if chain.is_empty() {
+                at += 1;
+                continue;
+            }
+            at = next;
+            let chain = chain.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>();
+            for entry in &self.tables.deny {
+                let denied = entry.to_lowercase();
+                let hit = match denied.split_once('.') {
+                    Some((schema, "*")) => {
+                        chain.len() > 1 && chain.iter().any(|part| part.as_str() == schema)
+                    }
+                    // Unqualified, the server may resolve it to the denied one.
+                    Some((schema, table)) => {
+                        chain.first().is_some_and(|part| part.as_str() == table)
+                            || chain.windows(2).any(|pair| {
+                                matches!(pair, [s, t] if s.as_str() == schema && t.as_str() == table)
+                            })
+                    }
+                    None => chain.iter().any(|part| *part == denied),
+                };
+                if hit {
+                    return Err(SqlRefusal::Table(entry.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rules as stored; `None` if this server cannot read them, and then nothing is allowed.
+    pub fn from_stored(value: serde_json::Value) -> Option<Self> {
+        serde_json::from_value::<Self>(value)
+            .ok()
+            .filter(|rules| rules.version == DATABASE_RULES_VERSION)
+    }
+
+    /// Whether the rules can be saved; the error says what to change.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != DATABASE_RULES_VERSION {
+            return Err(format!(
+                "Rules version {} is not supported. Use version {DATABASE_RULES_VERSION}.",
+                self.version
+            ));
+        }
+        for list in [&self.databases, &self.functions.extra, &self.tables.deny] {
+            if list.len() > MAX_LIST
+                || list.iter().any(|entry| {
+                    entry.is_empty()
+                        || entry.len() > MAX_LIST_ENTRY
+                        || entry.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+            {
+                return Err(format!(
+                    "Give at most {MAX_LIST} names, each without spaces and up to \
+                     {MAX_LIST_ENTRY} characters."
+                ));
+            }
+        }
+        if self.read_only {
+            if let Some(kind) = self.statements.iter().find(|kind| kind.writes()) {
+                return Err(format!(
+                    "Read-only leaves no room for {} statements: remove one of the two.",
+                    kind.as_str()
+                ));
+            }
+            if matches!(self.copy, SqlCopyMode::In | SqlCopyMode::Both) {
+                return Err("Read-only cannot copy rows into the database.".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules in words.
+    pub fn describe(&self) -> String {
+        let statements = if self.statements.is_empty() {
+            "none".to_owned()
+        } else {
+            self.statements
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "{}statements: {statements}; databases: {}; functions: {}; denied tables: {}; \
+             COPY: {}",
+            if self.read_only { "read-only; " } else { "" },
+            if self.databases.is_empty() {
+                "any".to_owned()
+            } else {
+                self.databases.len().to_string()
+            },
+            match self.functions.mode {
+                SqlFunctionMode::Any => "any",
+                SqlFunctionMode::SafeList => "safe list",
+            },
+            self.tables.deny.len(),
+            match self.copy {
+                SqlCopyMode::Deny => "refused",
+                SqlCopyMode::Out => "out",
+                SqlCopyMode::In => "in",
+                SqlCopyMode::Both => "in and out",
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use SqlDialect::{MySql, Postgres};
+    use SqlStatementKind::{Explain, Insert, Select, Session, Show, Transaction};
+
+    use super::*;
+
+    fn reading() -> DatabaseControlRules {
+        DatabaseControlRules {
+            read_only: true,
+            statements: vec![Select, Show, Explain, Transaction, Session],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reading_is_allowed() {
+        for sql in [
+            "",
+            "select * from t where a = 'x; delete from t'",
+            "SELECT count(*), max(length(name)) FROM app.users -- drop table x",
+            "with x(a) as (select 1) select a from x",
+            "begin; select 1; commit",
+            "explain (analyze, buffers) select 1",
+            "select id::varchar(10), cast(a as numeric(4, 2)) from t",
+            "set statement_timeout = 5000",
+            "set client_encoding to 'UTF8'",
+            "select * from t where id in (select id from u) and exists (select 1)",
+            "select $$ delete from t $$",
+        ] {
+            assert_eq!(reading().check(sql, Postgres), Ok(()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn writing_is_refused_however_it_is_wrapped() {
+        for sql in [
+            "delete from t",
+            "with d as (delete from t returning *) select * from d",
+            "select * into new_table from t",
+            "select * from t for update",
+            "explain analyze delete from t",
+            "prepare p as delete from t",
+            "select 1; drop table t",
+            "select pg_terminate_backend(1)",
+            "select set_config('default_transaction_read_only', 'off', false)",
+            "set default_transaction_read_only = off",
+            "set session characteristics as transaction read write",
+            "set role admin",
+            "begin read write",
+            "do $$ begin delete from t; end $$",
+            "select * from dblink('x', 'y') as (a int)",
+            "select myschema.count(1)",
+            "select \"Count\"(1)",
+            "copy t to program 'id'",
+            "copy t from stdin",
+            "select $tag$ ' $tag$; drop table t",
+            "select E'\\''; drop table t; --'",
+            "select '\\'; drop table t; --'",
+            "/* /* */ */ drop table t",
+            "select U&'x'",
+            "select 'unclosed",
+            "frobnicate",
+        ] {
+            assert!(reading().check(sql, Postgres).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_is_read_its_own_way() {
+        for sql in [
+            "select '\\'; drop table t; --'",
+            "set names utf8mb4",
+            "show tables",
+            "select `update` from t",
+            "select 1 # ; drop table t",
+        ] {
+            assert_eq!(reading().check(sql, MySql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "select 1 /*! ; drop table t */",
+            "select /*+ x */ 1",
+            "select { fn now() }",
+            "select * from t into outfile '/tmp/x'",
+            "select 1 --1; drop table t",
+            "select load_file('/etc/passwd')",
+            "set sql_mode = ''",
+            "set names latin1",
+            "set global read_only = 0",
+            "prepare p from 'delete from t'",
+        ] {
+            assert!(reading().check(sql, MySql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn only_named_statement_kinds_run() {
+        let rules = DatabaseControlRules {
+            statements: vec![Select, Insert],
+            ..Default::default()
+        };
+        assert_eq!(
+            rules.check("insert into t (a) values (1)", Postgres),
+            Ok(())
+        );
+        assert_eq!(
+            rules.check("update t set a = 1", Postgres),
+            Err(SqlRefusal::Kind(SqlStatementKind::Update))
+        );
+        assert!(
+            DatabaseControlRules::default()
+                .check("select 1", Postgres)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn denied_tables_are_not_named() {
+        let mut rules = reading();
+        rules.tables.deny = vec!["hr.salaries".into()];
+        for sql in [
+            "select * from hr.salaries",
+            "select * from salaries",
+            "select * from \"HR\".\"Salaries\"",
+            "set search_path = hr",
+        ] {
+            assert!(rules.check(sql, Postgres).is_err(), "{sql}");
+        }
+        assert_eq!(
+            rules.check("select * from public.salaries_old", Postgres),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn mysql_stays_in_the_named_databases() {
+        let mut rules = reading();
+        rules.databases = vec!["app".into()];
+        for sql in [
+            "select * from app.t",
+            "select a.x from app.t a",
+            "use app",
+            "show columns from t from app",
+        ] {
+            assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "select * from other.t",
+            "select * from (select 1) x, other.t",
+            "use other",
+            "show tables from other",
+        ] {
+            assert!(rules.check(sql, MySql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn copy_goes_only_the_allowed_way() {
+        let mut rules = reading();
+        rules.copy = SqlCopyMode::Out;
+        assert_eq!(rules.check("copy (select 1) to stdout", Postgres), Ok(()));
+        assert!(rules.check("copy t from stdin", Postgres).is_err());
+    }
+
+    #[test]
+    fn rules_that_contradict_themselves_are_not_saved() {
+        let mut rules = reading();
+        assert_eq!(rules.validate(), Ok(()));
+        rules.statements.push(Insert);
+        assert!(rules.validate().is_err());
+    }
+}

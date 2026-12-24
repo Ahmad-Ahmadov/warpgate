@@ -16,7 +16,7 @@
 
     interface Props {
         /** The target shown: policies for its users are listed. */
-        target?: { id: string; groupId?: string }
+        target?: { id: string; groupId?: string; database: boolean }
         /** The user shown, with the access groups they are in. */
         user?: { id: string; roleIds: string[] }
     }

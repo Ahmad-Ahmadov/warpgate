@@ -15,7 +15,7 @@
 //! applies to connections made after it.
 //!
 //! The rules themselves are `warpgate_common::SshControlRules`; the SSH side that asks before
-//! it does anything is `warpgate_protocol_ssh`.
+//! it does anything is `warpgate_protocol_ssh`. Database policies are in [`database`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,8 +27,8 @@ use time::OffsetDateTime;
 use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::{
-    ControlPolicyKind, ControlPolicyMode, RoleId, RuleRefusal, SftpAccess, SshControlRules,
-    SshRequest, TargetGroupId, TargetId, UserId, UserSessionId,
+    ControlPolicyKind, ControlPolicyMode, DatabaseControlRules, RoleId, RuleRefusal, SftpAccess,
+    SshControlRules, SshRequest, TargetGroupId, TargetId, UserId, UserSessionId,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_db_entities::{
@@ -38,6 +38,9 @@ use warpgate_db_entities::{
 
 use crate::access_policy::{self, PolicyScope};
 use crate::logging::AuditEvent;
+
+mod database;
+pub use database::*;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ControlPolicyError {
@@ -73,6 +76,18 @@ pub struct ControlPolicyData {
     pub scope: ControlScope,
     /// The rules, for the SSH kind.
     pub ssh: Option<SshControlRules>,
+    /// The rules, for the database kind.
+    pub database: Option<DatabaseControlRules>,
+}
+
+/// The target kinds a policy of `kind` can cover.
+pub const fn covers_target_kind(kind: ControlPolicyKind, target: &TargetKind) -> bool {
+    match kind {
+        ControlPolicyKind::Ssh => matches!(target, TargetKind::Ssh),
+        ControlPolicyKind::Database => {
+            matches!(target, TargetKind::MySql | TargetKind::Postgres)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -583,6 +598,7 @@ pub async fn describe_scope(db: &DatabaseConnection, scope: ControlScope) -> Str
 
 async fn validate_scope(
     db: &DatabaseConnection,
+    kind: ControlPolicyKind,
     scope: ControlScope,
 ) -> Result<(), ControlPolicyError> {
     let invalid = |message: &str| Err(ControlPolicyError::Invalid(message.into()));
@@ -611,8 +627,15 @@ async fn validate_scope(
     if let Some(id) = scope.target_id {
         match Target::Entity::find_by_id(TargetId(id)).one(db).await? {
             None => return invalid("The target does not exist."),
-            Some(target) if target.kind != TargetKind::Ssh => {
-                return invalid("SSH rules only apply to SSH targets. Choose an SSH target.");
+            Some(target) if !covers_target_kind(kind, &target.kind) => {
+                return invalid(match kind {
+                    ControlPolicyKind::Ssh => {
+                        "SSH rules only apply to SSH targets. Choose an SSH target."
+                    }
+                    ControlPolicyKind::Database => {
+                        "Database rules only apply to PostgreSQL and MySQL targets."
+                    }
+                });
             }
             Some(_) => {}
         }
@@ -651,18 +674,27 @@ async fn validate_policy(
             "Give the policy a name of up to 256 characters.".into(),
         ));
     }
-    if data.kind != ControlPolicyKind::Ssh {
-        return Err(ControlPolicyError::Invalid(
-            "Database policies are not enforced yet. Choose the kind \"ssh\".".into(),
-        ));
-    }
-    let Some(rules) = &data.ssh else {
-        return Err(ControlPolicyError::Invalid(
-            "Give the policy its SSH rules.".into(),
-        ));
+    let rules = match data.kind {
+        ControlPolicyKind::Ssh => {
+            let Some(rules) = &data.ssh else {
+                return Err(ControlPolicyError::Invalid(
+                    "Give the policy its SSH rules.".into(),
+                ));
+            };
+            rules.validate().map_err(ControlPolicyError::Invalid)?;
+            serde_json::to_value(rules)
+        }
+        ControlPolicyKind::Database => {
+            let Some(rules) = &data.database else {
+                return Err(ControlPolicyError::Invalid(
+                    "Give the policy its database rules.".into(),
+                ));
+            };
+            rules.validate().map_err(ControlPolicyError::Invalid)?;
+            serde_json::to_value(rules)
+        }
     };
-    rules.validate().map_err(ControlPolicyError::Invalid)?;
-    validate_scope(db, data.scope).await?;
+    validate_scope(db, data.kind, data.scope).await?;
     let clash = ControlPolicy::Entity::find()
         .all(db)
         .await?
@@ -673,7 +705,7 @@ async fn validate_policy(
             "Another policy has this name.".into(),
         ));
     }
-    serde_json::to_value(rules)
+    rules
         .map_err(|error| ControlPolicyError::Invalid(format!("The rules cannot be saved: {error}")))
 }
 
@@ -755,18 +787,19 @@ pub async fn delete_policy(
     Ok(existing)
 }
 
-/// The open SSH sessions a scope covers and whose they are, for ending them so that they
+/// The open sessions a scope of `kind` covers and whose they are, for ending them so that they
 /// come back under the policies as they are now. A target session does not record its
 /// account, so a scope naming one covers every session of its user on the target.
 pub async fn sessions_covered_by(
     db: &DatabaseConnection,
+    kind: ControlPolicyKind,
     scope: ControlScope,
 ) -> Result<Vec<(UserSessionId, String)>, DbErr> {
     let targets: HashMap<TargetId, Option<TargetGroupId>> = Target::Entity::find()
-        .filter(Target::Column::Kind.eq(TargetKind::Ssh))
         .all(db)
         .await?
         .into_iter()
+        .filter(|target| covers_target_kind(kind, &target.kind))
         .map(|target| (target.id, target.group_id))
         .collect();
     let members: Option<HashSet<Uuid>> = match scope.role_id {

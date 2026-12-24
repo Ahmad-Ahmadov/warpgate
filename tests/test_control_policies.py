@@ -7,6 +7,7 @@ What one rule set allows and how several policies combine are unit-tested in
 
 import base64
 import json
+import os
 import socket
 import subprocess
 import time
@@ -74,6 +75,55 @@ def _policy(api, rules, name=None, mode=sdk.ControlPolicyMode.ENFORCE, **scope):
     )
 
 
+def _database_rules(**kwargs):
+    """Reading only, unless told otherwise."""
+    kwargs.setdefault("read_only", True)
+    kwargs.setdefault(
+        "statements", [sdk.SqlStatementKind.SELECT, sdk.SqlStatementKind.SHOW]
+    )
+    kwargs.setdefault("functions", sdk.SqlFunctionControl())
+    kwargs.setdefault("tables", sdk.SqlTableControl())
+    return sdk.DatabaseControlRules(**kwargs)
+
+
+def _database_policy(api, rules, **scope):
+    return api.create_control_policy(
+        sdk.ControlPolicyDataRequest(
+            name=f"control-{uuid4()}",
+            kind=sdk.ControlPolicyKind.DATABASE,
+            mode=sdk.ControlPolicyMode.ENFORCE,
+            database=rules,
+            **scope,
+        )
+    )
+
+
+def _database_user_and_target(api, options):
+    role = api.create_role(sdk.RoleDataRequest(name=f"role-{uuid4()}"))
+    user = api.create_user(sdk.CreateUserRequest(username=f"user-{uuid4()}"))
+    api.create_password_credential(user.id, sdk.NewPasswordCredential(password="123"))
+    api.add_user_role(user.id, role.id)
+    target = api.create_target(
+        sdk.TargetDataRequest(
+            name=f"database-{uuid4()}",
+            require_approval=False,
+            ticket_requests_disabled=False,
+            ticket_require_approval=False,
+            options=sdk.TargetOptions(options),
+        )
+    )
+    api.add_target_role(target.id, role.id)
+    return user, target
+
+
+def _database_auth():
+    return sdk.DatabaseTargetAuth(
+        sdk.DatabaseTargetAuthDatabaseTargetPasswordAuth(
+            kind="Password", password="123"
+        )
+    )
+
+
 def _setup(processes, wg, key, ssh_port, posix_shell=True):
     # Without a known shell, a command or shell needs unrestricted file transfer.
     return setup_user_and_target(
@@ -117,7 +167,7 @@ class Test:
             # It has to cover something.
             refused(400, ssh=_rules())
             refused(400, ssh=_rules(), user_id=str(uuid4()))
-            # Database policies are not enforced yet, so they cannot be saved.
+            # A database policy takes database rules, not SSH ones.
             refused(
                 400,
                 ssh=_rules(),
@@ -986,3 +1036,76 @@ class Test:
         # The same rules on a target whose shell is not known.
         status, stdout, _ = run(connections[False], "echo a")
         assert status != 0 and not stdout
+
+    def test_postgres_queries_are_held_to_the_rules(
+        self,
+        processes: ProcessManager,
+        timeout,
+        shared_postgres_port,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        with admin_client(url) as api:
+            user, target = _database_user_and_target(
+                api,
+                sdk.TargetOptionsTargetPostgresOptions(
+                    kind="Postgres",
+                    protocol_version=sdk.PostgresProtocolVersion.ENUM_3_DOT_2,
+                    host="localhost",
+                    port=shared_postgres_port,
+                    username="user",
+                    auth=_database_auth(),
+                    tls=sdk.Tls(mode=sdk.TlsMode.PREFERRED, verify=False),
+                ),
+            )
+        wait_port(shared_wg.postgres_port, recv=False)
+
+        def psql(*queries):
+            client = processes.start(
+                [
+                    "psql",
+                    "--user",
+                    f"{user.username}#{target.name}",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(shared_wg.postgres_port),
+                    *[arg for query in queries for arg in ("-c", query)],
+                    "db",
+                ],
+                env={"PGPASSWORD": "123", **os.environ},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            stdout, stderr = client.communicate(timeout=timeout)
+            return client.returncode, stdout, stderr
+
+        # Without a policy, nothing changes.
+        status, _, stderr = psql("create temporary table t (i int)")
+        assert status == 0, stderr
+
+        with admin_client(url) as api:
+            _database_policy(api, _database_rules(), user_id=user.id)
+            asked = api.evaluate_sql_control_policies(
+                sdk.SqlEvaluationRequest(
+                    user_id=user.id, target_id=target.id, sql="drop table tbl"
+                )
+            )
+            assert not asked.allowed
+
+        status, stdout, stderr = psql("select 'marker'")
+        assert status == 0 and b"marker" in stdout, stderr
+
+        for query in (
+            "drop table tbl",
+            "insert into tbl values (1, 'a')",
+            "select 1; delete from tbl",
+            "select set_config('default_transaction_read_only', 'off', false)",
+            "copy tbl to stdout",
+        ):
+            status, _, stderr = psql(query)
+            assert status != 0 and b"does not allow" in stderr, (query, stderr)
+
+        # A refusal leaves the connection usable.
+        status, stdout, stderr = psql("drop table tbl", "select 'after'")
+        assert b"does not allow" in stderr and b"after" in stdout, stderr

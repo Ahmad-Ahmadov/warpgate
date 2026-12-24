@@ -20,6 +20,7 @@
     import Input from 'ui/Input.svelte'
     import Modal from 'ui/Modal.svelte'
     import Select from 'ui/Select.svelte'
+    import Textarea from 'ui/Textarea.svelte'
     import { modeLabel } from './commandControl'
 
     interface Props {
@@ -89,6 +90,9 @@
     let accountId = $state('')
     let request = $state<SshRequestKind>(SshRequestKind.Exec)
     let value = $state('')
+    /** Asking about a database query, not an SSH request. */
+    let databases = $state<'ssh' | 'database'>('ssh')
+    let sql = $state('')
     let accounts = $state<TargetAccount[]>([])
     let result = $state<ControlEvaluation | null>(null)
     let failure = $state<string | null>(null)
@@ -102,7 +106,12 @@
     )
     const targetOptions = $derived<ComboboxOption[]>(
         targets
-            .filter(target => target.options.kind === TargetKind.Ssh)
+            .filter(target =>
+                databases === 'database'
+                    ? target.options.kind === TargetKind.Postgres ||
+                      target.options.kind === TargetKind.MySql
+                    : target.options.kind === TargetKind.Ssh,
+            )
             .sort((a, b) => a.name.localeCompare(b.name))
             .map(target => ({ value: target.id, label: target.name })),
     )
@@ -113,7 +122,12 @@
         })),
     )
     const canTest = $derived(
-        !!userId && !!targetId && (!kind?.needs || !!value.trim()) && !testing,
+        !!userId &&
+            !!targetId &&
+            (databases === 'database'
+                ? !!sql.trim()
+                : !kind?.needs || !!value.trim()) &&
+            !testing,
     )
 
     $effect(() => {
@@ -138,7 +152,7 @@
 
     // An answer is about the question as it was asked.
     $effect(() => {
-        void [userId, targetId, accountId, request, value]
+        void [userId, targetId, accountId, request, value, databases, sql]
         result = null
         failure = null
     })
@@ -148,15 +162,23 @@
         result = null
         failure = null
         try {
-            result = await api.evaluateControlPolicies({
-                controlEvaluationRequest: {
-                    userId,
-                    targetId,
-                    targetAccountId: accountId || undefined,
-                    request,
-                    value: kind?.needs ? value : undefined,
-                },
-            })
+            const connection = {
+                userId,
+                targetId,
+                targetAccountId: accountId || undefined,
+            }
+            result =
+                databases === 'database'
+                    ? await api.evaluateSqlControlPolicies({
+                          sqlEvaluationRequest: { ...connection, sql },
+                      })
+                    : await api.evaluateControlPolicies({
+                          controlEvaluationRequest: {
+                              ...connection,
+                              request,
+                              value: kind?.needs ? value : undefined,
+                          },
+                      })
         } catch (e) {
             failure = await stringifyError(e)
         } finally {
@@ -180,6 +202,15 @@
             Asks what the saved policies would answer. Nothing is connected to
             or run. It does not check whether the user has access to the target.
         </p>
+        <Select
+            label="Connection"
+            options={[
+                { value: 'ssh', label: 'SSH' },
+                { value: 'database', label: 'Database' },
+            ]}
+            bind:value={databases}
+            onchange={() => (targetId = '')}
+        />
         <div class="pair">
             <Combobox
                 label="User"
@@ -188,7 +219,7 @@
                 placeholder="Choose a user"
             />
             <Combobox
-                label="SSH target"
+                label="Target"
                 options={targetOptions}
                 bind:value={targetId}
                 placeholder="Choose a target"
@@ -201,16 +232,20 @@
                     placeholder="Choose an account"
                 />
             {/if}
-            <Select
-                label="Request"
-                options={KINDS.map(item => ({
-                    value: item.value,
-                    label: item.label,
-                }))}
-                bind:value={request}
-            />
+            {#if databases === 'ssh'}
+                <Select
+                    label="Request"
+                    options={KINDS.map(item => ({
+                        value: item.value,
+                        label: item.label,
+                    }))}
+                    bind:value={request}
+                />
+            {/if}
         </div>
-        {#if kind?.needs}
+        {#if databases === 'database'}
+            <Textarea label="Query" rows={4} bind:value={sql} />
+        {:else if kind?.needs}
             <Input
                 label={kind.needs}
                 mono
@@ -218,7 +253,7 @@
                 placeholder={kind.placeholder}
             />
         {/if}
-        {#if kind?.needs === 'Path'}
+        {#if databases === 'ssh' && kind?.needs === 'Path'}
             <p class="hint">
                 Give the path links lead to: on a connection they are followed
                 before the path is judged.

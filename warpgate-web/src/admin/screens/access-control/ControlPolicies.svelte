@@ -12,8 +12,10 @@
     import {
         api,
         type ControlPolicy,
+        ControlPolicyKind,
         ControlPolicyMode,
         type ControlPolicySessions,
+        type DatabaseControlRules,
         type Role,
         type SshControlRules,
         type Target,
@@ -38,12 +40,15 @@
     import { toast } from 'ui/toasts.svelte'
     import { adminPermissions } from '../../lib/store'
     import {
+        cloneDatabaseRules,
         cloneSshRules,
+        defaultDatabaseRules,
         defaultSshRules,
         modeLabel,
         policyScope,
     } from './commandControl'
     import ControlTester from './ControlTester.svelte'
+    import DatabaseRulesEditor from './DatabaseRulesEditor.svelte'
     import SshRulesEditor from './SshRulesEditor.svelte'
 
     let policies = $state<ControlPolicy[]>([])
@@ -102,6 +107,8 @@
     let accountId = $state('')
     let targetGroupId = $state('')
     let ssh = $state<SshControlRules>(defaultSshRules())
+    let kind = $state<ControlPolicyKind>(ControlPolicyKind.Ssh)
+    let database = $state<DatabaseControlRules>(defaultDatabaseRules())
     let accounts = $state<TargetAccount[]>([])
     let saving = $state(false)
     let saveError = $state<string | null>(null)
@@ -121,10 +128,16 @@
             .sort((a, b) => a.name.localeCompare(b.name))
             .map(role => ({ value: role.id, label: role.name })),
     )
-    // Command control covers SSH targets only.
+    const isDatabase = $derived(kind === ControlPolicyKind.Database)
+    // A policy covers targets of its kind only.
     const targetOptions = $derived<ComboboxOption[]>(
         targets
-            .filter(target => target.options.kind === TargetKind.Ssh)
+            .filter(target =>
+                isDatabase
+                    ? target.options.kind === TargetKind.Postgres ||
+                      target.options.kind === TargetKind.MySql
+                    : target.options.kind === TargetKind.Ssh,
+            )
             .sort((a, b) => a.name.localeCompare(b.name))
             .map(target => ({ value: target.id, label: target.name })),
     )
@@ -172,6 +185,10 @@
         accountId = policy?.targetAccountId ?? ''
         targetGroupId = policy?.targetGroupId ?? ''
         ssh = policy?.ssh ? cloneSshRules(policy.ssh) : defaultSshRules()
+        kind = policy?.kind ?? ControlPolicyKind.Ssh
+        database = policy?.database
+            ? cloneDatabaseRules(policy.database)
+            : defaultDatabaseRules()
         editorVersion += 1
         saveError = null
         editorOpen = true
@@ -183,7 +200,8 @@
             : undefined,
     )
     const rulesProblem = $derived(
-        ssh.exec.mode === 'list' &&
+        !isDatabase &&
+            ssh.exec.mode === 'list' &&
             !ssh.exec.commands?.length &&
             !ssh.exec.patterns?.length
             ? 'List at least one command or pattern, or set commands to “None”.'
@@ -206,7 +224,9 @@
             targetId: targetId || undefined,
             targetAccountId: targetId ? accountId || undefined : undefined,
             targetGroupId: targetGroupId || undefined,
-            ssh: cloneSshRules(ssh),
+            kind,
+            ssh: isDatabase ? undefined : cloneSshRules(ssh),
+            database: isDatabase ? cloneDatabaseRules(database) : undefined,
         }
         try {
             let saved: ControlPolicy
@@ -330,8 +350,8 @@
 </div>
 
 <Callout title="How command control works">
-    A policy limits what an SSH connection may do; it never grants access. When
-    several cover one connection, a request has to be allowed by
+    A policy limits what an SSH or database connection may do; it never grants
+    access. When several cover one connection, a request has to be allowed by
     <strong>every</strong>
     one of them. Anything a policy does not allow is refused. Changes apply to
     new connections.
@@ -347,7 +367,7 @@
     <EmptyState
         icon="access"
         title={policies.length ? 'Nothing matches' : 'No command control yet'}
-        hint="Without a policy, a connection may do whatever the account on the target can. Add one to limit shells, commands, file transfer and forwarding."
+        hint="Without a policy, a connection may do whatever the account on the target can. Add one to limit shells, commands, file transfer, forwarding or database queries."
     >
         {#snippet action()}
             {#if !policies.length}
@@ -513,6 +533,22 @@
 
         <section class="section">
             <h3>Covers</h3>
+            <Select
+                label="Connections to"
+                options={[
+                    { value: ControlPolicyKind.Ssh, label: 'SSH servers' },
+                    {
+                        value: ControlPolicyKind.Database,
+                        label: 'PostgreSQL and MySQL databases',
+                    },
+                ]}
+                bind:value={kind}
+                disabled={!!editing}
+                onchange={() => {
+                    targetId = ''
+                    accountId = ''
+                }}
+            />
             <p class="hint">
                 The policy applies when every item you choose matches the
                 connection. Choose at least one.
@@ -531,7 +567,7 @@
                     placeholder="Any group"
                 />
                 <Combobox
-                    label="SSH target"
+                    label="Target"
                     options={targetOptions}
                     bind:value={targetId}
                     placeholder="Any target"
@@ -560,7 +596,11 @@
         <section class="section">
             <h3>Allows</h3>
             {#key editorVersion}
-                <SshRulesEditor bind:rules={ssh} />
+                {#if isDatabase}
+                    <DatabaseRulesEditor bind:rules={database} />
+                {:else}
+                    <SshRulesEditor bind:rules={ssh} />
+                {/if}
             {/key}
             {#if rulesProblem}
                 <p class="problem" role="alert">{rulesProblem}</p>

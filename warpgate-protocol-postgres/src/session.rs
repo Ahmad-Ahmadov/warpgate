@@ -15,10 +15,14 @@ use tracing::{debug, error, info, info_span, warn};
 use url::Url;
 use warpgate_common::auth::{AuthSelector, redacted_selector};
 use warpgate_common::{
-    PostQuantumService, PostgresProtocolVersion, Protocol, Secret, TargetPostgresOptions,
-    UserSessionId, WarpgateError,
+    PostQuantumService, PostgresProtocolVersion, Protocol, Secret, SqlDialect,
+    TargetPostgresOptions, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::ext::construct_external_url;
+use warpgate_core::access_control::ConnectionAccess;
+use warpgate_core::control_policy::{
+    ControlSubject, DatabaseControls, database_controls_for_connection,
+};
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthOkPermit, DbAuthTransport, Services, WarpgateServerHandle,
     run_db_authorization,
@@ -26,6 +30,7 @@ use warpgate_core::{
 use warpgate_tls::{PostQuantumPreferringServerConfig, ServerTlsStream};
 
 use crate::client::{ConnectionOptions, PostgresClient};
+use crate::control::{self, Refusals};
 use crate::error::PostgresError;
 use crate::stream::{
     PgWireGenericBackendMessage, PgWireGenericFrontendMessage, PgWireStartupOrSslRequest,
@@ -329,9 +334,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
 
         // The database account is the one Access Control authorized for the user (the only
         // one, or the one named after the target: `user#target#account`), decided now.
-        let admitted =
+        let (admitted, access) =
             match warpgate_core::access_control::admit_account(&self.services.db, admitted).await {
-                Ok((admitted, _)) => admitted,
+                Ok(found) => found,
                 Err(error) => {
                     warn!(%error, "No account to sign in to the target with");
                     let message = match &error {
@@ -343,7 +348,33 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                 }
             };
 
-        self.run_authorized_inner(startup, admitted).await
+        let subject = ControlSubject {
+            user_id: admitted.user_info().id.0,
+            username: admitted.user_info().username.clone(),
+            target_id: admitted.target().id.0,
+            target_name: admitted.target().name.clone(),
+            account_id: match &access {
+                ConnectionAccess::Account(authorized) => Some(authorized.account.id),
+                _ => None,
+            },
+            account: Some(admitted.options().username.clone()),
+            posix_shell: false,
+        };
+        let controls = match database_controls_for_connection(
+            &self.services.db,
+            subject,
+            SqlDialect::Postgres,
+        )
+        .await
+        {
+            Ok(controls) => controls,
+            Err(refusal) => {
+                self.send_error_response("28000".into(), refusal.0).await?;
+                return Ok(());
+            }
+        };
+
+        self.run_authorized_inner(startup, admitted, controls).await
     }
 
     async fn send_error_response(
@@ -362,8 +393,23 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
         mut self,
         startup: pgwire::messages::startup::Startup,
         admitted: AdmittedTarget<TargetPostgresOptions>,
+        controls: DatabaseControls,
     ) -> Result<(), PostgresError> {
         let options = admitted.options().clone();
+        let mut parameters = startup.parameters;
+        if controls.is_covered() {
+            // Without a database named, the server takes the one of the account.
+            let database = parameters
+                .get("database")
+                .unwrap_or(&options.username)
+                .clone();
+            if let Err(refusal) = controls.admit_database(self.id.0, &database) {
+                self.send_error_response("42501".into(), refusal.0).await?;
+                return Ok(());
+            }
+            control::restrict_parameters(&mut parameters, &controls);
+        }
+        let mut refusals = Refusals::default();
         let target_protocol_version = match options.protocol_version {
             PostgresProtocolVersion::V3_0 => ProtocolVersion::PROTOCOL3_0,
             PostgresProtocolVersion::V3_2 => ProtocolVersion::PROTOCOL3_2,
@@ -373,7 +419,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
             admitted,
             ConnectionOptions {
                 protocol_version: target_protocol_version,
-                parameters: startup.parameters,
+                parameters,
             },
             &*self.services.secret_backends,
             self.services
@@ -448,6 +494,9 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                             }
                             Self::maybe_log_client_msg(&msg.0);
                             msg = self.maybe_transform_client_msg(msg);
+                            if controls.is_covered() {
+                                refusals.filter(&mut msg.0, &controls, self.id);
+                            }
                             client.send(msg).await?;
                         }
                         Ok(Ok(None)) => {
@@ -471,6 +520,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> PostgresSession<S> {
                             }
                             Self::maybe_log_server_msg(&msg.0);
                             msg = self.maybe_transform_server_msg(msg);
+                            refusals.rewrite(&mut msg.0);
                             self.stream.push(msg)?;
                             self.stream.flush().await?;
                         }

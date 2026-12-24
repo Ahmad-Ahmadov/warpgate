@@ -420,10 +420,14 @@
                             />
                         </Section>
 
-                        {#if target.options.kind === 'Ssh' && $adminPermissions.accessRolesAssign}
+                        {#if (target.options.kind === 'Ssh' || target.options.kind === 'Postgres' || target.options.kind === 'MySql') && $adminPermissions.accessRolesAssign}
                             <Section id="command-control" title="Command control">
                                 <CommandRestrictions
-                                    target={{ id: target.id, groupId: target.groupId }}
+                                    target={{
+                                        id: target.id,
+                                        groupId: target.groupId,
+                                        database: target.options.kind !== 'Ssh',
+                                    }}
                                 />
                             </Section>
                         {/if}

@@ -40,7 +40,7 @@ pub const MAX_CONTROL_PATHS: usize = 100;
 pub enum ControlPolicyKind {
     #[oai(rename = "ssh")]
     Ssh,
-    /// Database targets. Not enforced yet, so a policy of this kind cannot be saved.
+    /// PostgreSQL and MySQL targets.
     #[oai(rename = "database")]
     Database,
 }
