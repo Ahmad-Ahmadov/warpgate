@@ -145,17 +145,18 @@ fn same_command(denied: &[String], words: &[String]) -> bool {
     denied == words && (under_sudo || !denied_under_sudo)
 }
 
-/// Whether what runs as another user cannot be told from `words`: `su`, which is a shell, or
-/// options and variables of `sudo`'s own, as in `sudo -u root <command>`.
+/// Whether what runs as another user cannot be told from `words`: `su`, which is a shell,
+/// options and variables of `sudo`'s own, as in `sudo -u root <command>`, or one such program
+/// run under another.
 fn hides_what_it_runs(words: &[String]) -> bool {
     let (privileged, inner) = without_privilege(words);
     privileged
         && (words
             .first()
             .is_some_and(|program| basename(program) == "su")
-            || inner
-                .first()
-                .is_some_and(|first| first.starts_with('-') || first.contains('=')))
+            || inner.first().is_some_and(|first| {
+                first.starts_with('-') || first.contains('=') || is_privileged(first)
+            }))
 }
 
 /// Why rules do not allow a request.
@@ -1113,6 +1114,9 @@ mod tests {
             "sudo X=1 reboot",
             "su -c reboot",
             "su root",
+            "sudo sudo reboot",
+            "sudo -n doas reboot",
+            "sudo su -c reboot",
         ] {
             assert_eq!(
                 exec.decide(command, true),
