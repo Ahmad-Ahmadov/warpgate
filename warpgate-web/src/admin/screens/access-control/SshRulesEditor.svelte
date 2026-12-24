@@ -162,6 +162,12 @@
         onchange={value => (rules.sftp = value)}
         hint="Reads and writes whatever the account can, unless limited below. scp from recent clients uses it too."
     />
+    {#if !rules.sftp && (rules.shell || rules.exec.mode !== SshExecMode.None)}
+        <p class="hint">
+            With file transfer off, a shell and commands work only on targets
+            with “POSIX shell” switched on.
+        </p>
+    {/if}
     {#if rules.sftp}
         <Toggle
             label="Read-only file transfer"

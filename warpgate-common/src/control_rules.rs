@@ -219,8 +219,8 @@ impl fmt::Display for RuleRefusal {
                 f.write_str("this file operation cannot be checked against the limits")
             }
             Self::UnprovenShell => f.write_str(
-                "with file transfer limited, this needs the target to be marked as having a \
-                 POSIX shell",
+                "with file transfer off or limited, this needs the target to be marked as \
+                 having a POSIX shell",
             ),
         }
     }
@@ -591,9 +591,9 @@ pub struct SshControlRules {
     #[oai(default)]
     pub shell: bool,
     pub exec: SshExecControl,
-    /// File transfer over the SFTP subsystem. Other subsystems are always refused. While it
-    /// is limited, a shell or command also needs the target to be marked as having a POSIX
-    /// shell.
+    /// File transfer over the SFTP subsystem. Other subsystems are always refused. Unless it
+    /// is allowed without limits, a shell or command also needs the target to be marked as
+    /// having a POSIX shell.
     #[oai(default)]
     pub sftp: bool,
     /// SFTP may only read: nothing is uploaded, changed, moved or removed.
@@ -880,13 +880,14 @@ impl SshControlRules {
         }
     }
 
-    /// With file transfer limited, a shell or command needs an account known to run a shell:
-    /// one forced to serve files would take SFTP on either, unfiltered.
+    /// Unless file transfer is unrestricted, a shell or command needs an account known to run
+    /// a shell: one forced to serve files would take SFTP on either, unfiltered.
     fn proven_shell(&self, posix_shell: bool) -> Result<(), RuleRefusal> {
-        if self.limits_sftp() && !posix_shell {
-            Err(RuleRefusal::UnprovenShell)
-        } else {
+        let files_free = self.sftp && !self.limits_sftp();
+        if files_free || posix_shell {
             Ok(())
+        } else {
+            Err(RuleRefusal::UnprovenShell)
         }
     }
 
@@ -1240,7 +1241,8 @@ mod tests {
 
     #[test]
     fn commands_are_compared_exactly() {
-        let rules = listed(&["systemctl status nginx"], &[]);
+        let mut rules = listed(&["systemctl status nginx"], &[]);
+        rules.sftp = true;
         assert!(rules.allows(&SshRequest::Exec("systemctl status nginx")));
         for other in [
             "systemctl status nginx ",
@@ -1265,6 +1267,7 @@ mod tests {
                 denied: vec!["reboot".into()],
                 ..Default::default()
             },
+            sftp: true,
             ..Default::default()
         };
         assert!(!any.allows(&SshRequest::Exec("reboot")));
@@ -1637,6 +1640,25 @@ mod tests {
         let open = files(false, &[], &[]);
         assert!(!open.limits_sftp());
         assert_eq!(open.decide_file(SftpAccess::Other, None), Ok(()));
+    }
+
+    #[test]
+    fn with_file_transfer_off_a_shell_or_command_needs_a_proven_shell() {
+        let rules = SshControlRules {
+            shell: true,
+            exec: SshExecControl {
+                mode: SshExecMode::Any,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for request in [SshRequest::Shell, SshRequest::Exec("id")] {
+            assert_eq!(
+                rules.decide(&request, false),
+                Err(RuleRefusal::UnprovenShell)
+            );
+            assert!(rules.decide(&request, true).is_ok());
+        }
     }
 
     #[test]

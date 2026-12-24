@@ -11671,7 +11671,7 @@
           },
           "sftp": {
             "type": "boolean",
-            "description": "File transfer over the SFTP subsystem. Other subsystems are always refused. While it\nis limited, a shell or command also needs the target to be marked as having a POSIX\nshell.",
+            "description": "File transfer over the SFTP subsystem. Other subsystems are always refused. Unless it\nis allowed without limits, a shell or command also needs the target to be marked as\nhaving a POSIX shell.",
             "default": false
           },
           "sftp_read_only": {

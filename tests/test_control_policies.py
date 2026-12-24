@@ -74,8 +74,11 @@ def _policy(api, rules, name=None, mode=sdk.ControlPolicyMode.ENFORCE, **scope):
     )
 
 
-def _setup(processes, wg, key, ssh_port):
-    return setup_user_and_target(processes, wg, key, ssh_port=ssh_port)
+def _setup(processes, wg, key, ssh_port, posix_shell=True):
+    # Without a known shell, a command or shell needs unrestricted file transfer.
+    return setup_user_and_target(
+        processes, wg, key, ssh_port=ssh_port, posix_shell=posix_shell
+    )
 
 
 def _run(processes, wg, user, target, timeout, *command):
@@ -396,7 +399,9 @@ class Test:
         shared_wg: WarpgateProcess,
     ):
         url = f"https://localhost:{shared_wg.http_port}"
-        user, target = _setup(processes, shared_wg, wg_c_ed25519_pubkey, ssh_server)
+        user, target = _setup(
+            processes, shared_wg, wg_c_ed25519_pubkey, ssh_server, posix_shell=False
+        )
         work = f"/tmp/wg-{uuid4().hex}"
 
         @contextmanager

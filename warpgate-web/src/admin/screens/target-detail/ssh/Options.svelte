@@ -168,7 +168,7 @@
         label="POSIX shell"
         checked={options.posixShell ?? false}
         onchange={value => (options.posixShell = value)}
-        hint="The account’s shell is sh, bash, dash, zsh or ksh. Command control needs it to allow commands by pattern, in pipes, with sudo or past a denied program list. Leave off for cmd.exe, PowerShell, fish, csh and network devices."
+        hint="The account’s shell is sh, bash, dash, zsh or ksh. Command control needs it to allow commands by pattern, in pipes, with sudo or past a denied program list, and to allow any shell or command while file transfer is off or limited. Leave off for cmd.exe, PowerShell, fish, csh and network devices."
     />
 </div>
 
