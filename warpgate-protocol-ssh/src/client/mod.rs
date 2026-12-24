@@ -1,6 +1,7 @@
 mod certificate;
 mod channel_direct_tcpip;
 mod channel_session;
+mod console;
 mod error;
 mod handler;
 mod sftp_gate;
@@ -12,7 +13,7 @@ use std::{fmt, io};
 use anyhow::Result;
 use bytes::Bytes;
 use channel_direct_tcpip::DirectTCPIPChannel;
-use channel_session::SessionChannel;
+use channel_session::{ConsoleHost, SessionChannel};
 pub use error::SshClientError;
 use futures::future::BoxFuture;
 use futures::{FutureExt, pin_mut};
@@ -613,8 +614,24 @@ impl RemoteClient {
         reply: &mut Option<RCCommandReply>,
     ) -> Result<(), SshClientError> {
         let sending = self.state == RCState::Connected;
-        let decision =
-            request_of(&op).map(|request| self.admit(sending, Some(channel_id), &request));
+        // A shell that is refused, where a restricted console is offered in its place.
+        let console = matches!(op, ChannelOperation::RequestShell)
+            && self
+                .controls
+                .as_ref()
+                .is_some_and(ConnectionControls::console_instead_of_shell);
+        let op = match &self.controls {
+            Some(controls) if console && sending => {
+                // For the record: a shell was asked for and not given.
+                let _ = controls.admit(self.id.0, Some(channel_id), &SshRequest::Shell);
+                ChannelOperation::RequestConsole
+            }
+            _ => op,
+        };
+        let decision = request_of(&op)
+            // Still waiting for the connection: kept as it is, not refused.
+            .filter(|_| !console)
+            .map(|request| self.admit(sending, Some(channel_id), &request));
         let forward = match decision {
             Some(Err(refusal)) => {
                 self.refuse_channel_op(channel_id, &op, refusal, reply)
@@ -901,7 +918,8 @@ impl RemoteClient {
         self.channel_pipes.lock().await.insert(id, tx);
 
         // Opened by the target, so nothing is asked to run on it.
-        let session_channel = SessionChannel::new(channel, id, rx, self.tx.clone(), self.id, None);
+        let session_channel =
+            SessionChannel::new(channel, id, rx, self.tx.clone(), self.id, None, None);
 
         self.child_tasks.push(
             tokio::task::Builder::new()
@@ -1602,6 +1620,14 @@ impl RemoteClient {
             .controls
             .as_ref()
             .and_then(|controls| FileChannel::new(controls, session_id.0, channel_id));
+        let console = self
+            .controls
+            .as_ref()
+            .filter(|controls| controls.console_instead_of_shell())
+            .map(|controls| ConsoleHost {
+                session: session.clone(),
+                controls: controls.clone(),
+            });
 
         let task = async move {
             let is_session = matches!(op, ChannelOpen::Session);
@@ -1641,9 +1667,11 @@ impl RemoteClient {
             }
 
             if is_session {
-                SessionChannel::new(channel, channel_id, ops_rx, events_tx, session_id, files)
-                    .run()
-                    .await
+                SessionChannel::new(
+                    channel, channel_id, ops_rx, events_tx, session_id, files, console,
+                )
+                .run()
+                .await
             } else {
                 DirectTCPIPChannel::new(channel, channel_id, ops_rx, events_tx, session_id)
                     .run()

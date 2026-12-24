@@ -210,6 +210,31 @@ impl ConnectionControls {
         })
     }
 
+    /// Whether a request for a shell gets the restricted console instead: an enforced policy
+    /// refuses a shell, and every enforced one allows a shell or offers the console. A
+    /// monitored policy never changes what runs.
+    pub fn console_instead_of_shell(&self) -> bool {
+        let mut refused = false;
+        let covered = self
+            .policies
+            .iter()
+            .filter(|policy| policy.mode == ControlPolicyMode::Enforce)
+            .all(|policy| {
+                let shell = self.allows(policy, &SshRequest::Shell);
+                refused |= !shell;
+                shell || policy.rules.as_ref().is_some_and(|rules| rules.console)
+            });
+        refused && covered
+    }
+
+    /// Where the connection goes, for a prompt: the target, and the account on it if named.
+    pub fn connected_to(&self) -> String {
+        match &self.subject.account {
+            Some(account) => format!("{account}@{}", self.subject.target_name),
+            None => self.subject.target_name.clone(),
+        }
+    }
+
     /// Whether the enforced policies allow `request`, with the reason if not. Records nothing.
     ///
     /// `Ok(Some(..))` is the command to send in place of the one asked for: a policy allowed
@@ -1029,6 +1054,45 @@ mod combination_tests {
         ] {
             assert!(admits(&controls, request), "{request:?}");
         }
+    }
+
+    #[test]
+    fn a_console_takes_the_place_of_a_shell_only_when_every_policy_leaves_room() {
+        let console = || SshControlRules {
+            console: true,
+            ..listed(&["id"])
+        };
+        let shell = || SshControlRules {
+            shell: true,
+            ..Default::default()
+        };
+        let offered = |policies: Vec<AppliedControlPolicy>| {
+            ConnectionControls::new(subject(), policies).console_instead_of_shell()
+        };
+        let enforced = |name, rules| policy(name, ControlPolicyMode::Enforce, Some(rules));
+
+        assert!(offered(vec![enforced("a", console())]));
+        assert!(offered(vec![
+            enforced("a", console()),
+            enforced("b", shell())
+        ]));
+        // Nothing refuses a shell, or something refuses both.
+        assert!(!offered(vec![]));
+        assert!(!offered(vec![enforced("a", shell())]));
+        assert!(!offered(vec![
+            enforced("a", console()),
+            enforced("b", listed(&["id"]))
+        ]));
+        // Monitoring changes nothing that runs, either way.
+        assert!(!offered(vec![policy(
+            "a",
+            ControlPolicyMode::Monitor,
+            Some(console())
+        )]));
+        assert!(offered(vec![
+            enforced("a", console()),
+            policy("b", ControlPolicyMode::Monitor, Some(listed(&["id"])))
+        ]));
     }
 
     #[test]

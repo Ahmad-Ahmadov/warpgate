@@ -289,6 +289,36 @@ class Test:
             assert "busybox" not in json.dumps(entries)
             assert len(_audited(api, 1, request="shell", **refused)) == 1
 
+    def test_a_restricted_console_runs_only_allowed_commands(
+        self,
+        processes: ProcessManager,
+        timeout,
+        ssh_server,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        user, target = _setup(processes, shared_wg, wg_c_ed25519_pubkey, ssh_server)
+        with admin_client(url) as api:
+            rules = _rules(console=True, exec=_commands("ls /bin/sh"))
+            policy = _policy(api, rules, user_id=user.id)
+
+            # No terminal: the lines piped in run one by one.
+            client = processes.start_ssh_client(
+                f"{user.username}:{target.name}@localhost",
+                "-p",
+                str(shared_wg.ssh_port),
+                "-T",
+                *common_args,
+                password="123",
+                stderr=subprocess.PIPE,
+            )
+            stdout, stderr = client.communicate(
+                b"ls /bin/sh\nid\nexit\n", timeout=timeout
+            )
+            assert (client.returncode, stdout) == (126, b"/bin/sh\n"), stderr
+            assert policy.name.encode() in stderr, stderr
+
     def test_a_command_has_to_be_allowed_by_every_policy(
         self,
         processes: ProcessManager,

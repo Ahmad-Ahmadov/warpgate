@@ -11666,6 +11666,11 @@
             "description": "An interactive shell.",
             "default": false
           },
+          "console": {
+            "type": "boolean",
+            "description": "A restricted console for people without a shell: they type commands one at a time, and\neach is checked and run on its own, like a command sent without a shell.",
+            "default": false
+          },
           "exec": {
             "$ref": "#/components/schemas/SshExecControl"
           },

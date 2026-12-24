@@ -563,10 +563,16 @@ impl ControlPoliciesApi {
             }
         };
         let controls = control_policy::connection_controls(db, subject).await?;
-        let message = controls.check(&request).err().map(|refusal| refusal.0);
+        // A shell that is refused may still be answered, with the restricted console.
+        let console = matches!(request, SshRequest::Shell) && controls.console_instead_of_shell();
+        let message = if console {
+            Some("No shell: the restricted console is offered instead.".into())
+        } else {
+            controls.check(&request).err().map(|refusal| refusal.0)
+        };
         Ok(EvaluateControlPoliciesResponse::Ok(Json(
             ControlEvaluation {
-                allowed: message.is_none(),
+                allowed: console || message.is_none(),
                 message,
                 policies: controls
                     .policies()

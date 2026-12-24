@@ -29,6 +29,8 @@ pub(crate) fn request_of(operation: &ChannelOperation) -> Option<SshRequest<'_>>
         // Harmless on their own: a session channel runs nothing until one of the requests
         // above, and data only reaches something already started.
         ChannelOperation::OpenShell
+        // Runs nothing itself: every line typed into it is decided on as a command.
+        | ChannelOperation::RequestConsole
         | ChannelOperation::RequestPty(_)
         | ChannelOperation::ResizePty(_)
         | ChannelOperation::Data(_)

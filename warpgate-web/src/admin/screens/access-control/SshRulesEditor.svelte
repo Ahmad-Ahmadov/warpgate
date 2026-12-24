@@ -142,7 +142,12 @@
     <Toggle
         label="Interactive shell"
         checked={rules.shell ?? false}
-        onchange={value => (rules.shell = value)}
+        onchange={value => {
+            rules.shell = value
+            if (value) {
+                rules.console = false
+            }
+        }}
         hint="Including the web terminal."
     />
     {#if rules.shell}
@@ -152,9 +157,18 @@
             <code>ssh host command</code>.
         </Callout>
     {:else}
-        <p class="hint">
-            Without a shell, the people covered cannot use the web terminal.
-        </p>
+        <Toggle
+            label="Restricted console"
+            checked={rules.console ?? false}
+            onchange={value => (rules.console = value)}
+            hint="Offered in place of a shell, also in the web terminal: a prompt that runs the commands allowed below, one at a time."
+        />
+        {#if !rules.console}
+            <p class="hint">
+                Without a shell or a console, the people covered cannot use the
+                web terminal.
+            </p>
+        {/if}
     {/if}
     <Toggle
         label="File transfer (SFTP)"

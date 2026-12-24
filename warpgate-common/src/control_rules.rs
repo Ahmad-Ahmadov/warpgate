@@ -590,6 +590,11 @@ pub struct SshControlRules {
     /// An interactive shell.
     #[oai(default)]
     pub shell: bool,
+    /// A restricted console for people without a shell: they type commands one at a time, and
+    /// each is checked and run on its own, like a command sent without a shell.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "is_false")]
+    pub console: bool,
     pub exec: SshExecControl,
     /// File transfer over the SFTP subsystem. Other subsystems are always refused. Unless it
     /// is allowed without limits, a shell or command also needs the target to be marked as
@@ -627,6 +632,7 @@ impl Default for SshControlRules {
         Self {
             version: CONTROL_RULES_VERSION,
             shell: false,
+            console: false,
             exec: SshExecControl::default(),
             sftp: false,
             sftp_read_only: false,
@@ -1001,6 +1007,12 @@ impl SshControlRules {
         if self.exec.mode == SshExecMode::None && self.exec.sudo {
             return Err("sudo needs commands to run: change the command mode.".into());
         }
+        if self.console && self.shell {
+            return Err("A console is for people without a shell: turn one of the two off.".into());
+        }
+        if self.console && self.exec.mode == SshExecMode::None {
+            return Err("A console runs commands, so commands have to be allowed.".into());
+        }
         self.validate_patterns()?;
         self.validate_paths()?;
         // A denied command is held against the words of what is read, so where commands are
@@ -1152,10 +1164,14 @@ impl SshControlRules {
                 sftp.push_str(&format!(", {count} {what}"));
             }
         }
+        let shell = if self.console {
+            "refused, restricted console instead"
+        } else {
+            allowed(self.shell)
+        };
         format!(
-            "shell {}; commands: {commands}; SFTP {sftp}; forwarding: {forwarding}; environment \
-             variables: {}",
-            allowed(self.shell),
+            "shell {shell}; commands: {commands}; SFTP {sftp}; forwarding: {forwarding}; \
+             environment variables: {}",
             self.env.len()
         )
     }
@@ -1677,6 +1693,21 @@ mod tests {
         // Without limits nothing changes.
         rules.sftp_read_only = false;
         assert!(rules.allows(&SshRequest::Shell));
+    }
+
+    #[test]
+    fn a_console_takes_the_place_of_a_shell_and_needs_commands() {
+        let mut rules = listed(&["id"], &[]);
+        rules.console = true;
+        assert_eq!(rules.validate(), Ok(()));
+        assert!(rules.describe().contains("restricted console"));
+        // It is not a shell: a request for one is answered elsewhere.
+        assert!(!rules.allows(&SshRequest::Shell));
+        rules.shell = true;
+        assert!(rules.validate().is_err());
+        rules.shell = false;
+        rules.exec = SshExecControl::default();
+        assert!(rules.validate().is_err());
     }
 
     #[test]

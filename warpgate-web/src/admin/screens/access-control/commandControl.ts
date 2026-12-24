@@ -10,6 +10,7 @@ export function defaultSshRules(): SshControlRules {
     return {
         version: 1,
         shell: false,
+        console: false,
         exec: {
             mode: SshExecMode.None,
             commands: [],
