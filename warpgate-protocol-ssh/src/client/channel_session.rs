@@ -9,7 +9,7 @@ use warpgate_common::UserSessionId;
 
 use super::error::SshClientError;
 use super::sftp_gate::{FileChannel, Relay, SftpViolation};
-use crate::{ChannelOperation, RCEvent};
+use crate::{ChannelOperation, PtyRequest, RCEvent};
 
 pub struct SessionChannel {
     client_channel: Channel<Msg>,
@@ -63,43 +63,41 @@ impl SessionChannel {
                             }
                         }
                         Some(ChannelOperation::RequestPty(request)) => {
-                            self.client_channel.request_pty(
-                                false,
-                                &request.term,
-                                request.col_width,
-                                request.row_height,
-                                request.pix_width,
-                                request.pix_height,
-                                &request.modes,
-                            ).await?;
+                            let request = match &mut self.files {
+                                Some(files) => files.request_pty(request),
+                                None => Some(request),
+                            };
+                            if let Some(request) = request {
+                                self.request_pty(&request).await?;
+                            }
                         }
                         Some(ChannelOperation::ResizePty(request)) => {
-                            self.client_channel.window_change(
-                                request.col_width,
-                                request.row_height,
-                                request.pix_width,
-                                request.pix_height,
-                            ).await?;
+                            let request = match &mut self.files {
+                                Some(files) => files.resize_pty(request),
+                                None => Some(request),
+                            };
+                            if let Some(request) = request {
+                                self.client_channel.window_change(
+                                    request.col_width,
+                                    request.row_height,
+                                    request.pix_width,
+                                    request.pix_height,
+                                ).await?;
+                            }
                         },
                         Some(ChannelOperation::RequestShell) => {
-                            if let Some(files) = &mut self.files {
-                                files.start(None);
-                            }
+                            self.start_program(None).await?;
                             self.client_channel.request_shell(true).await?;
                         },
                         Some(ChannelOperation::RequestEnv(name, value)) => {
                             self.client_channel.set_env(false, name, value).await?;
                         },
                         Some(ChannelOperation::RequestExec(command)) => {
-                            if let Some(files) = &mut self.files {
-                                files.start(None);
-                            }
+                            self.start_program(None).await?;
                             self.client_channel.exec(true, command).await?;
                         },
                         Some(ChannelOperation::RequestSubsystem(name)) => {
-                            if let Some(files) = &mut self.files {
-                                files.start(Some(&name));
-                            }
+                            self.start_program(Some(&name)).await?;
                             self.client_channel.request_subsystem(true, &name).await?;
                         },
                         Some(ChannelOperation::Eof) => {
@@ -191,6 +189,30 @@ impl SessionChannel {
             }
         }
         self.close_and_wait().await;
+        Ok(())
+    }
+
+    async fn request_pty(&mut self, request: &PtyRequest) -> Result<(), SshClientError> {
+        self.client_channel
+            .request_pty(
+                false,
+                &request.term,
+                request.col_width,
+                request.row_height,
+                request.pix_width,
+                request.pix_height,
+                &request.modes,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Tells the file gate what is about to run, and asks for the terminal it was holding.
+    async fn start_program(&mut self, subsystem: Option<&str>) -> Result<(), SshClientError> {
+        let held = self.files.as_mut().and_then(|files| files.start(subsystem));
+        if let Some(request) = held {
+            self.request_pty(&request).await?;
+        }
         Ok(())
     }
 

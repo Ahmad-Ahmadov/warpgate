@@ -361,3 +361,38 @@ fn nothing_reaches_a_file_server_ahead_of_it() {
     let unlimited = controls(files(false, &[], &[]), ControlPolicyMode::Enforce);
     assert!(FileChannel::new(&unlimited, Uuid::new_v4(), Uuid::new_v4()).is_none());
 }
+
+fn terminal(columns: u32) -> PtyRequest {
+    PtyRequest {
+        term: "xterm".into(),
+        col_width: columns,
+        row_height: 24,
+        pix_width: 0,
+        pix_height: 0,
+        modes: vec![],
+    }
+}
+
+#[test]
+fn a_file_server_gets_no_terminal() {
+    let limited = controls(files(true, &[], &[]), ControlPolicyMode::Enforce);
+    let channel = || FileChannel::new(&limited, Uuid::new_v4(), Uuid::new_v4()).expect("limited");
+
+    let mut sftp = channel();
+    assert!(sftp.request_pty(terminal(80)).is_none());
+    assert!(sftp.start(Some("sftp")).is_none());
+    assert!(sftp.request_pty(terminal(80)).is_none());
+    assert!(sftp.resize_pty(terminal(100)).is_none());
+
+    // Anything else gets it, at the size it has by then.
+    let mut shell = channel();
+    assert!(shell.request_pty(terminal(80)).is_none());
+    assert!(shell.resize_pty(terminal(100)).is_none());
+    assert_eq!(shell.start(None).map(|pty| pty.col_width), Some(100));
+    assert!(shell.resize_pty(terminal(90)).is_some());
+
+    let monitored = controls(files(true, &[], &[]), ControlPolicyMode::Monitor);
+    let mut watched =
+        FileChannel::new(&monitored, Uuid::new_v4(), Uuid::new_v4()).expect("limited");
+    assert!(watched.request_pty(terminal(80)).is_some());
+}

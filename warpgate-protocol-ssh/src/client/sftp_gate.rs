@@ -7,9 +7,12 @@
 //!
 //! Path limits are judged on where a path leads, not on how it is written. Before a request
 //! goes on, the gate asks the target to resolve its paths (`REALPATH`, under ids of its own)
-//! and then sends the request with the resolved paths, so what was judged is what runs. A
-//! link that someone else changes between the two is not caught; through the gate itself
-//! nobody can make one.
+//! and then sends the request with the resolved paths, so what was judged is what runs. This
+//! trusts the target's `REALPATH` to follow links, as OpenSSH's does. A link that changes
+//! between the two is not caught: the gate lets none be made, but renaming can move one.
+//!
+//! A file server started on a terminal would read other bytes than the gate saw, so a
+//! channel that asks for one keeps it from the target until it is known what runs.
 //!
 //! A stream the gate cannot follow ends the channel. When the policies are only monitored,
 //! it stops looking instead and passes everything on.
@@ -20,6 +23,8 @@ use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::{ControlPolicyMode, RuleRefusal, SftpAccess};
 use warpgate_core::control_policy::ConnectionControls;
+
+use crate::PtyRequest;
 
 const INIT: u8 = 1;
 const VERSION: u8 = 2;
@@ -787,6 +792,8 @@ pub(crate) struct FileChannel {
     session_id: Uuid,
     channel_id: Uuid,
     program: Program,
+    /// The terminal the client asked for, until it is known what runs.
+    pty: Option<PtyRequest>,
     /// The client's end of file, waiting behind requests that are held.
     eof_held: bool,
 }
@@ -799,24 +806,59 @@ impl FileChannel {
             session_id,
             channel_id,
             program: Program::Nothing,
+            pty: None,
             eof_held: false,
         })
     }
 
     /// The channel is asked to run something: a subsystem, or (`None`) a shell or command.
-    /// A channel runs one thing, so only the first request says what.
-    pub fn start(&mut self, subsystem: Option<&str>) {
-        if matches!(self.program, Program::Nothing) {
-            self.program = if subsystem == Some("sftp") {
-                Program::Sftp(Box::new(SftpGate::new(
-                    self.controls.clone(),
-                    self.session_id,
-                    self.channel_id,
-                )))
-            } else {
-                Program::Other
-            };
+    /// A channel runs one thing, so only the first request says what. Returns the held
+    /// terminal if it has to be asked for before this request goes to the target.
+    pub fn start(&mut self, subsystem: Option<&str>) -> Option<PtyRequest> {
+        if !matches!(self.program, Program::Nothing) {
+            return None;
         }
+        if subsystem == Some("sftp") {
+            self.program = Program::Sftp(Box::new(SftpGate::new(
+                self.controls.clone(),
+                self.session_id,
+                self.channel_id,
+            )));
+            self.pty = None;
+            return None;
+        }
+        self.program = Program::Other;
+        self.pty.take()
+    }
+
+    /// The terminal to ask the target for now, if any. It is held while nothing runs, and a
+    /// file server gets none.
+    pub fn request_pty(&mut self, request: PtyRequest) -> Option<PtyRequest> {
+        if !self.controls.enforces_sftp_limits() {
+            return Some(request);
+        }
+        match self.program {
+            Program::Nothing => {
+                self.pty = Some(request);
+                None
+            }
+            Program::Sftp(_) => None,
+            Program::Other => Some(request),
+        }
+    }
+
+    /// As [`Self::request_pty`], for a new size of the terminal.
+    pub fn resize_pty(&mut self, size: PtyRequest) -> Option<PtyRequest> {
+        if !self.controls.enforces_sftp_limits() || matches!(self.program, Program::Other) {
+            return Some(size);
+        }
+        if let Some(held) = &mut self.pty {
+            held.col_width = size.col_width;
+            held.row_height = size.row_height;
+            held.pix_width = size.pix_width;
+            held.pix_height = size.pix_height;
+        }
+        None
     }
 
     pub fn client_sent(&mut self, data: &[u8]) -> Result<Relay, SftpViolation> {

@@ -183,7 +183,7 @@
             placeholder={'/srv/app/secrets'}
             hint="One absolute path per line, also inside allowed ones. The case has to match."
         />
-        {#if filesLimited && (rules.shell || rules.exec.mode === SshExecMode.Any || rules.exec.scpDownload || rules.exec.scpUpload)}
+        {#if filesLimited && (rules.shell || rules.exec.mode !== SshExecMode.None || rules.exec.scpDownload || rules.exec.scpUpload)}
             <Callout tone="warning">
                 These limits hold SFTP only. A shell, commands and legacy scp
                 reach the same files without them.
