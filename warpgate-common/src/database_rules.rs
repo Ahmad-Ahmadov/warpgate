@@ -1096,8 +1096,9 @@ const CATALOGUE_TABLES: &[&str] = &[
     "views",
 ];
 
-/// PostgreSQL's catalogue relations that describe objects and settings, or this session.
-/// These stay open under a limit; no other `pg_` relation does.
+/// PostgreSQL's catalogue relations that describe objects and settings, or this session,
+/// and the schema names a search path takes. These stay open under a limit; no other `pg_`
+/// relation does.
 const CATALOGUE_RELATIONS: &[&str] = &[
     "pg_aggregate",
     "pg_am",
@@ -1109,6 +1110,7 @@ const CATALOGUE_RELATIONS: &[&str] = &[
     "pg_available_extension_versions",
     "pg_available_extensions",
     "pg_cast",
+    "pg_catalog",
     "pg_class",
     "pg_collation",
     "pg_constraint",
@@ -1161,6 +1163,7 @@ const CATALOGUE_RELATIONS: &[&str] = &[
     "pg_statistic_ext",
     "pg_tables",
     "pg_tablespace",
+    "pg_temp",
     "pg_timezone_abbrevs",
     "pg_timezone_names",
     "pg_transform",
@@ -2192,8 +2195,10 @@ impl DatabaseControlRules {
     }
 
     /// The PostgreSQL side of the same. Every client reads its catalogue, so the relations
-    /// that describe objects stay open. A name that is followed by a bracket is a function,
-    /// which the function rules decide on as well.
+    /// that describe objects stay open. Where a name stands is not asked: any that could be
+    /// one of the server's counts, unless a bracket follows it, which makes it a function
+    /// for the function rules to decide on. A column or alias that starts with `pg_` is
+    /// refused too, unless its table is written before it.
     fn check_server_views(&self, tokens: &[Token]) -> Result<(), SqlRefusal> {
         if !self.limited() {
             return Ok(());
@@ -2201,13 +2206,16 @@ impl DatabaseControlRules {
         if tokens.iter().filter_map(Token::name).any(shows_server_data) {
             return Err(SqlRefusal::ServerWide);
         }
-        let tables = table_positions(tokens);
         let mut at = 0;
         while at < tokens.len() {
             let (chain, next) = chain_at(tokens, at);
+            // The table of a `COPY` is followed by its columns.
+            let copied = matches!(
+                at.checked_sub(1).and_then(|before| word(tokens, before)),
+                Some("copy" | "binary")
+            );
             if let Some((relation, qualifiers)) = chain.split_last()
-                && tables.get(at).copied().unwrap_or(true)
-                && !symbol(tokens, next, '(')
+                && (copied || !symbol(tokens, next, '('))
                 && closed_relation(qualifiers.last().copied(), relation)
             {
                 return Err(SqlRefusal::ServerWide);
@@ -2925,6 +2933,21 @@ mod tests {
         ] {
             assert!(denied.check(sql, MySql).is_err(), "{sql}");
         }
+        assert_eq!(
+            reading().check(
+                "select substring_index('a.b', '.', 1), monthname(now()), to_base64('x')",
+                MySql,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn postgres_limits_cover_what_the_server_shows() {
+        let mut named = reading();
+        named.databases = vec!["app".into()];
+        let mut denied = reading();
+        denied.tables.deny = vec!["hr.*".into()];
         for sql in [
             "select query from pg_stat_activity",
             "select most_common_vals from pg_catalog.pg_stats",
@@ -2934,6 +2957,9 @@ mod tests {
             "select * from information_schema._pg_user_mappings",
             "select * from pg_toast.pg_toast_16385",
             "select c.relname from pg_class c, pg_file_settings",
+            // Words that end a list of tables in MySQL name one in PostgreSQL.
+            "select * from pg_class lock, pg_file_settings",
+            "select * from pg_class set, pg_toast.pg_toast_1",
         ] {
             assert_eq!(reading().check(sql, Postgres), Ok(()), "{sql}");
             assert!(named.check(sql, Postgres).is_err(), "{sql}");
@@ -2948,21 +2974,24 @@ mod tests {
         ] {
             assert!(any.check(sql, Postgres).is_err(), "{sql}");
         }
+        let mut copying = denied.clone();
+        copying.copy = SqlCopyMode::Out;
+        assert_eq!(
+            copying.check("copy pg_file_settings (name) to stdout", Postgres),
+            Err(SqlRefusal::ServerWide)
+        );
+        assert_eq!(
+            named.check("set search_path to public, pg_catalog", Postgres),
+            Ok(())
+        );
         for sql in [
             "select relname from pg_catalog.pg_class",
             "select * from information_schema.tables",
             "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace",
-            "select pg_id from public.pg_orders",
+            "select o.pg_id from public.pg_orders o",
         ] {
             assert_eq!(denied.check(sql, Postgres), Ok(()), "{sql}");
         }
-        assert_eq!(
-            reading().check(
-                "select substring_index('a.b', '.', 1), monthname(now()), to_base64('x')",
-                MySql,
-            ),
-            Ok(())
-        );
     }
 
     #[test]
