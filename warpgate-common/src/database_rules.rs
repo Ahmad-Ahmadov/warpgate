@@ -993,14 +993,60 @@ fn changes_permissions(first: &str, rest: &[Token]) -> bool {
     }
 }
 
-/// Whether what follows `SHOW` is the server's change log, the state of its engines or
-/// the queries of every connection.
-fn shows_server_wide(rest: &[Token]) -> bool {
-    let at = usize::from(word(rest, 0) == Some("full"));
-    matches!(
+/// Whether what follows `SHOW` asks about objects, settings or this connection. Only
+/// forms known to are let through: others show the change log, replication, the engines
+/// or what other connections run.
+fn shows_objects_or_settings(rest: &[Token]) -> bool {
+    let mut at = 0;
+    while matches!(
         word(rest, at),
-        Some("binlog" | "relaylog" | "engine" | "processlist")
-    )
+        Some("full" | "global" | "session" | "local" | "extended")
+    ) {
+        at += 1;
+    }
+    match word(rest, at) {
+        // A user's definition holds its password hash.
+        Some("create") => word(rest, at + 1) != Some("user"),
+        found => matches!(
+            found,
+            Some(
+                "character"
+                    | "charset"
+                    | "collation"
+                    | "columns"
+                    | "count"
+                    | "databases"
+                    | "engines"
+                    | "errors"
+                    | "events"
+                    | "fields"
+                    | "function"
+                    | "grants"
+                    | "index"
+                    | "indexes"
+                    | "keys"
+                    | "open"
+                    | "plugins"
+                    | "privileges"
+                    | "procedure"
+                    | "schemas"
+                    | "status"
+                    | "storage"
+                    | "table"
+                    | "tables"
+                    | "triggers"
+                    | "variables"
+                    | "warnings"
+            )
+        ),
+    }
+}
+
+/// The catalogue's tables of what is running now.
+fn holds_others_queries(table: &str) -> bool {
+    ["processlist", "innodb_trx", "innodb_locks"]
+        .iter()
+        .any(|listed| table.eq_ignore_ascii_case(listed))
 }
 
 /// What follows `EXPLAIN` and its options.
@@ -1579,7 +1625,10 @@ impl DatabaseControlRules {
                     table == "*" && database.to_lowercase() == name.to_lowercase()
                 })
             });
-        (catalogue || self.allows_database(name)) && !wholly_denied
+        (catalogue || self.allows_database(name))
+            && !wholly_denied
+            // Or names written without it would reach the server's own tables.
+            && !(mysql && self.closes_schema(name))
     }
 
     fn require(&self, kinds: &[SqlStatementKind]) -> Result<(), SqlRefusal> {
@@ -1761,12 +1810,7 @@ impl DatabaseControlRules {
                 return Err(SqlRefusal::Database(name.to_owned()));
             }
             self.check_databases(tokens, first)?;
-            if (!self.databases.is_empty() || !self.tables.deny.is_empty())
-                && first == "show"
-                && shows_server_wide(rest)
-            {
-                return Err(SqlRefusal::ServerWide);
-            }
+            self.check_server_wide(tokens, first, rest)?;
         }
         self.check_functions(tokens, first)?;
         self.check_tables(tokens)
@@ -1888,23 +1932,6 @@ impl DatabaseControlRules {
             if let Some(database) = database.filter(|_| !variable) {
                 named(database)?;
             }
-            // The catalogue is open to every connection, but these of its tables hold
-            // what other connections are running.
-            let of_others = |name: &str| {
-                ["processlist", "innodb_trx"]
-                    .iter()
-                    .any(|listed| name.eq_ignore_ascii_case(listed))
-            };
-            let others_queries = match chain.as_slice() {
-                [database, name, ..] => {
-                    database.eq_ignore_ascii_case("information_schema") && of_others(name)
-                }
-                [name] => table && of_others(name),
-                [] => false,
-            };
-            if others_queries {
-                return Err(SqlRefusal::ServerWide);
-            }
             at = next;
         }
         if first == "show" {
@@ -1925,6 +1952,59 @@ impl DatabaseControlRules {
             }
         }
         Ok(())
+    }
+
+    /// Under a list of databases or denied tables, neither of which can narrow them:
+    /// statements and tables that show what the server and other connections are doing.
+    fn check_server_wide(
+        &self,
+        tokens: &[Token],
+        first: &str,
+        rest: &[Token],
+    ) -> Result<(), SqlRefusal> {
+        if self.databases.is_empty() && self.tables.deny.is_empty() {
+            return Ok(());
+        }
+        if first == "show" && !shows_objects_or_settings(rest) {
+            return Err(SqlRefusal::ServerWide);
+        }
+        let tables = table_positions(tokens);
+        let mut at = 0;
+        while at < tokens.len() {
+            let (chain, next) = chain_at(tokens, at);
+            if chain.is_empty() {
+                at += 1;
+                continue;
+            }
+            let table = tables.get(at).copied().unwrap_or(true) || symbol(tokens, next, '(');
+            let watches = match chain.as_slice() {
+                // The catalogue is open to every connection, these of its tables not.
+                [database, name, ..] if database.eq_ignore_ascii_case("information_schema") => {
+                    holds_others_queries(name)
+                }
+                [database, _, ..] => table && self.closes_schema(database),
+                [name] => table && holds_others_queries(name),
+                [] => false,
+            };
+            if watches {
+                return Err(SqlRefusal::ServerWide);
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Under a limit, the schemas about the server itself are closed unless the list of
+    /// databases names them: their tables hold what every connection is running.
+    fn closes_schema(&self, name: &str) -> bool {
+        (!self.databases.is_empty() || !self.tables.deny.is_empty())
+            && ["performance_schema", "sys"]
+                .iter()
+                .any(|schema| name.eq_ignore_ascii_case(schema))
+            && !self
+                .databases
+                .iter()
+                .any(|listed| listed.eq_ignore_ascii_case(name))
     }
 
     fn check_functions(&self, tokens: &[Token], first: &str) -> Result<(), SqlRefusal> {
@@ -2562,24 +2642,40 @@ mod tests {
             "show engine innodb status",
             "show processlist",
             "show full processlist",
+            "show explain for 5",
+            "show analyze for 5",
+            "show replica status",
+            "show create user current_user",
+            "select * from information_schema.processlist",
+            "select * from information_schema.innodb_trx",
+            "select * from performance_schema.threads",
+            "describe sys.session",
+            "use performance_schema",
         ] {
             assert_eq!(reading().check(sql, MySql), Ok(()), "{sql}");
             assert!(named.check(sql, MySql).is_err(), "{sql}");
             assert!(denied.check(sql, MySql).is_err(), "{sql}");
         }
         for sql in [
-            "select * from information_schema.processlist",
-            "select * from information_schema.innodb_trx",
-        ] {
-            assert!(named.check(sql, MySql).is_err(), "{sql}");
-        }
-        for sql in [
             "show table status where engine = 'InnoDB'",
             "show engines",
+            "show full columns from t from app",
+            "show global variables",
+            "show count(*) warnings",
+            "show grants",
             "select * from app.processlist",
+            "select sys.name from app.systems sys",
         ] {
             assert_eq!(named.check(sql, MySql), Ok(()), "{sql}");
+            assert_eq!(denied.check(sql, MySql), Ok(()), "{sql}");
         }
+        // Listed by name, the server's own schema is the administrator's choice.
+        let mut listed = named.clone();
+        listed.databases.push("performance_schema".into());
+        assert_eq!(
+            listed.check("select * from performance_schema.threads", MySql),
+            Ok(())
+        );
         for sql in [
             "show tables from hr",
             "show columns from salaries from hr",
