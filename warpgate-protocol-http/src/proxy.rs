@@ -203,34 +203,57 @@ fn rewrite_request<B: SomeRequestBuilder>(mut req: B, options: &TargetHTTPOption
     Ok(req)
 }
 
+/// The host and port alone decide. `port` is `None` for the scheme's own
+/// default, so a redirect from HTTP to HTTPS on default ports still matches.
+fn same_server(a: &Url, b: &Url) -> bool {
+    a.host_str() == b.host_str() && a.port() == b.port()
+}
+
+/// A redirect that points back at the target is made relative, so that the
+/// browser stays on Warpgate. `None` leaves the header as the target sent it,
+/// which is also what happens to one that can't be understood.
+fn relative_redirect(
+    location: &HeaderValue,
+    options: &TargetHTTPOptions,
+    source_uri: &Uri,
+) -> Option<HeaderValue> {
+    let requested = Url::parse(&source_uri.to_string()).ok()?;
+    let location = requested
+        .join(std::str::from_utf8(location.as_bytes()).ok()?)
+        .ok()?;
+    // Parsed, so that a default port written out or a password in the configured
+    // URL doesn't hide that it is the same server
+    let configured = Url::parse(&options.url).ok();
+    if !same_server(&location, &requested)
+        && !configured.is_some_and(|configured| same_server(&location, &configured))
+    {
+        return None;
+    }
+
+    // With the fragment: a redirect to `/#/login` must keep it
+    let mut relative = location[url::Position::BeforePath..].to_owned();
+    // `//host/...` would be read as another server's address
+    if relative.starts_with("//") {
+        relative.insert_str(0, "/.");
+    }
+    debug!(
+        path = %location.path(),
+        "Rewrote a redirect to the target into a relative one"
+    );
+    HeaderValue::try_from(relative).ok()
+}
+
 fn rewrite_response(
     resp: &mut Response,
     options: &TargetHTTPOptions,
     source_uri: &Uri,
 ) -> Result<()> {
-    let target_uri = Uri::try_from(options.url.clone())?;
     let headers = resp.headers_mut();
 
-    if let Some(value) = headers.get_mut(http::header::LOCATION) {
-        let location = Url::parse(&source_uri.to_string())?.join(value.to_str()?)?;
-        let redirect_uri = Uri::try_from(location.to_string())?;
-
-        if redirect_uri.authority() == target_uri.authority() {
-            *value = Uri::builder()
-                .path_and_query(
-                    redirect_uri
-                        .path_and_query()
-                        .context("No path in URL")?
-                        .clone(),
-                )
-                .build()?
-                .to_string()
-                .parse()?;
-            debug!(
-                path = %redirect_uri.path(),
-                "Rewrote a redirect to the target into a relative one"
-            );
-        }
+    if let Some(value) = headers.get_mut(http::header::LOCATION)
+        && let Some(relative) = relative_redirect(value, options, source_uri)
+    {
+        *value = relative;
     }
 
     // Targets must not set the session cookie. An unparseable header could be
@@ -293,10 +316,21 @@ fn cookie_header_for_target(req: &Request) -> Result<Option<String>> {
     let mut cookies = Vec::new();
 
     for value in req.headers().get_all(http::header::COOKIE) {
-        for cookie in Cookie::split_parse(value.to_str()?) {
-            let cookie = cookie?;
-            if cookie.name() != SESSION_COOKIE_NAME {
-                cookies.push(cookie.stripped().to_string());
+        // Split before decoding: a cookie that can't be read is left out on its
+        // own, and the request and the other cookies still go through
+        for segment in value.as_bytes().split(|byte| *byte == b';') {
+            let Ok(segment) = std::str::from_utf8(segment) else {
+                debug!("Left out a request cookie that is not valid UTF-8");
+                continue;
+            };
+            for cookie in Cookie::split_parse(segment) {
+                match cookie {
+                    Ok(cookie) if cookie.name() != SESSION_COOKIE_NAME => {
+                        cookies.push(cookie.stripped().to_string());
+                    }
+                    Ok(_) => {}
+                    Err(_) => debug!("Left out a request cookie that could not be parsed"),
+                }
             }
         }
     }
@@ -391,6 +425,15 @@ async fn inject_own_headers<B: SomeRequestBuilder>(req: &Request, mut target: B)
     Ok(target)
 }
 
+/// Whether to send the target a body. HTTP/2 has no `Transfer-Encoding` and may
+/// carry one with no `Content-Length`, so the body is asked too. A request that
+/// has none is passed on without one, as some targets require (#2322).
+fn has_body(req: &Request, body: &Body) -> bool {
+    req.headers().contains_key(http::header::CONTENT_LENGTH)
+        || req.headers().contains_key(http::header::TRANSFER_ENCODING)
+        || !body.is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_normal_request(
     req: &Request,
@@ -429,9 +472,7 @@ pub async fn proxy_normal_request(
                 client_request.header(http::header::AUTHORIZATION, authorization_header);
         }
 
-        if req.headers().contains_key(http::header::CONTENT_LENGTH)
-            || req.headers().contains_key(http::header::TRANSFER_ENCODING)
-        {
+        if has_body(req, &body) {
             client_request =
                 client_request.body(reqwest::Body::wrap_stream(body.into_bytes_stream()));
         }
@@ -1030,6 +1071,100 @@ mod tests {
             forwarded_cookie_header(&["warpgate-http-session=secret"]),
             None
         );
+    }
+
+    /// Cookies a browser may hold, but that are no name and value pair
+    #[test]
+    fn a_cookie_that_cannot_be_read_does_not_fail_the_request() {
+        assert_eq!(
+            forwarded_cookie_header(&["first=1; nameless; =empty; second=2"]),
+            Some("first=1; second=2".to_string())
+        );
+
+        let req = Request::builder()
+            .header(
+                http::header::COOKIE,
+                HeaderValue::from_bytes(b"first=1; bad=\xff; second=2").unwrap(),
+            )
+            .finish();
+        assert_eq!(
+            cookie_header_for_target(&req).unwrap(),
+            Some("first=1; second=2".to_string())
+        );
+    }
+
+    fn redirected(target: &str, requested: &'static str, location: &str) -> String {
+        let mut resp = poem::Response::builder()
+            .header(http::header::LOCATION, location)
+            .body(());
+        let options = make_options(target);
+        rewrite_response(&mut resp, &options, &Uri::from_static(requested)).unwrap();
+        String::from_utf8(
+            resp.headers()
+                .get(http::header::LOCATION)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_redirect_to_the_target_stays_on_warpgate_however_it_is_written() {
+        for (target, requested, location) in [
+            (
+                "http://App.internal",
+                "http://App.internal/a",
+                "http://app.internal/x",
+            ),
+            ("https://app:443", "https://app:443/a", "https://app/x"),
+            ("http://user:s3cret@app", "http://app/a", "http://app/x"),
+            ("http://app", "http://app/a", "https://app/x"),
+            ("http://app:8080", "http://app:8080/a", "http://app:8080/x"),
+            ("http://app:8080", "http://app:8080/a", "x"),
+        ] {
+            assert_eq!(
+                redirected(target, requested, location),
+                "/x",
+                "{target} {location}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_redirect_elsewhere_is_left_as_it_is() {
+        for location in [
+            "http://other/x",
+            "http://app:9000/x",
+            // Not a URL at all
+            "http://[oops",
+        ] {
+            assert_eq!(redirected("http://app", "http://app/a", location), location);
+        }
+    }
+
+    #[test]
+    fn a_rewritten_redirect_keeps_its_fragment_and_its_server() {
+        assert_eq!(
+            redirected("http://app", "http://app/a", "/#/login?x=1"),
+            "/#/login?x=1"
+        );
+        // A path starting `//` must not turn into another server's address
+        assert_eq!(
+            redirected("http://app", "http://app/a", "http://app//evil.example/x"),
+            "/.//evil.example/x"
+        );
+    }
+
+    #[test]
+    fn a_body_without_a_content_length_is_still_sent() {
+        let bare = Request::builder().finish();
+        assert!(has_body(&bare, &Body::from_string("data".into())));
+        assert!(!has_body(&bare, &Body::empty()));
+        let announced = Request::builder()
+            .header(http::header::CONTENT_LENGTH, "0")
+            .finish();
+        assert!(has_body(&announced, &Body::empty()));
     }
 
     #[tokio::test]
