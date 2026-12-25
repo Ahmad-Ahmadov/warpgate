@@ -194,8 +194,8 @@ pub enum SqlRefusal {
     Database(String),
     Setting(String),
     Copy,
-    /// Shows what other connections and databases are doing, which a list of databases
-    /// or tables cannot narrow.
+    /// Shows the server's own data: other connections' queries, statistics or passwords.
+    /// A list of databases or tables cannot narrow it.
     ServerWide,
 }
 
@@ -211,9 +211,10 @@ impl fmt::Display for SqlRefusal {
             Self::Database(name) => write!(f, "the database {name} is not allowed"),
             Self::Setting(name) => write!(f, "the setting {name} may not be changed"),
             Self::Copy => f.write_str("this COPY is not allowed"),
-            Self::ServerWide => {
-                f.write_str("it shows what other connections and databases are doing")
-            }
+            Self::ServerWide => f.write_str(
+                "it shows the server's own data, which a limit on databases or tables \
+                     does not open",
+            ),
         }
     }
 }
@@ -1005,7 +1006,7 @@ fn shows_objects_or_settings(rest: &[Token]) -> bool {
         at += 1;
     }
     match word(rest, at) {
-        // A user's definition holds its password hash.
+        // A user's definition holds its password hash, and so do their grants on MariaDB.
         Some("create") => word(rest, at + 1) != Some("user"),
         found => matches!(
             found,
@@ -1021,7 +1022,6 @@ fn shows_objects_or_settings(rest: &[Token]) -> bool {
                     | "events"
                     | "fields"
                     | "function"
-                    | "grants"
                     | "index"
                     | "indexes"
                     | "keys"
@@ -1042,11 +1042,101 @@ fn shows_objects_or_settings(rest: &[Token]) -> bool {
     }
 }
 
-/// The catalogue's tables of what is running now.
-fn holds_others_queries(table: &str) -> bool {
-    ["processlist", "innodb_trx", "innodb_locks"]
+/// MySQL's own schemas. What they hold is about the whole server.
+const SERVER_SCHEMAS: &[&str] = &["information_schema", "mysql", "performance_schema", "sys"];
+
+/// The tables of `information_schema` that describe objects and settings, which stay open
+/// under a limit. Others, those of plugins among them, can hold queries that are running or
+/// cached, and values taken from tables.
+const CATALOGUE_TABLES: &[&str] = &[
+    "applicable_roles",
+    "character_sets",
+    "check_constraints",
+    "collation_character_set_applicability",
+    "collations",
+    "column_privileges",
+    "columns",
+    "columns_extensions",
+    "enabled_roles",
+    "engines",
+    "events",
+    "files",
+    "geometry_columns",
+    "global_status",
+    "global_variables",
+    "key_caches",
+    "key_column_usage",
+    "keywords",
+    "parameters",
+    "partitions",
+    "plugins",
+    "referential_constraints",
+    "routines",
+    "schema_privileges",
+    "schemata",
+    "schemata_extensions",
+    "session_status",
+    "session_variables",
+    "spatial_ref_sys",
+    "sql_functions",
+    "st_geometry_columns",
+    "st_spatial_reference_systems",
+    "st_units_of_measure",
+    "statistics",
+    "system_variables",
+    "table_constraints",
+    "table_constraints_extensions",
+    "table_privileges",
+    "tables",
+    "tables_extensions",
+    "triggers",
+    "user_privileges",
+    "view_routine_usage",
+    "view_table_usage",
+    "views",
+];
+
+/// PostgreSQL relations and functions that show what other sessions run, values from tables
+/// kept as statistics, or stored passwords.
+const SERVER_VIEWS: &[&str] = &[
+    "pg_authid",
+    "pg_largeobject",
+    "pg_locks",
+    "pg_prepared_xacts",
+    "pg_shadow",
+    "pg_stat_activity",
+    "pg_stat_get_activity",
+    "pg_stat_get_backend_activity",
+    "pg_stat_replication",
+    "pg_stat_statements",
+    "pg_statistic",
+    "pg_statistic_ext_data",
+    "pg_stats",
+    "pg_stats_ext",
+    "pg_stats_ext_exprs",
+    "pg_subscription",
+    "pg_user_mapping",
+    "pg_user_mappings",
+    "user_mapping_options",
+];
+
+/// Which of MySQL's own schemas a name stands for. Letters the server might read as ASCII
+/// ones count as those, the dot that lower-casing `İ` leaves behind included.
+fn server_schema(name: &str) -> Option<&'static str> {
+    let folded = name
+        .chars()
+        .filter(|&c| c != '\u{307}')
+        .map(|c| match c {
+            '\u{130}' | '\u{131}' => 'i',
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect::<String>();
+    SERVER_SCHEMAS
         .iter()
-        .any(|listed| table.eq_ignore_ascii_case(listed))
+        .copied()
+        .find(|schema| *schema == folded)
 }
 
 /// What follows `EXPLAIN` and its options.
@@ -1802,7 +1892,9 @@ impl DatabaseControlRules {
         if self.read_only && matches!(first, "begin" | "start") && has_word(tokens, &["write"]) {
             return Err(SqlRefusal::ReadOnly);
         }
-        if !pg {
+        if pg {
+            self.check_server_views(tokens)?;
+        } else {
             if first == "use"
                 && let Some(name) = rest.first().and_then(Token::written)
                 && !self.allows_selecting(name, dialect)
@@ -1954,15 +2046,20 @@ impl DatabaseControlRules {
         Ok(())
     }
 
+    /// Whether only some databases or tables are open.
+    fn limited(&self) -> bool {
+        !self.databases.is_empty() || !self.tables.deny.is_empty()
+    }
+
     /// Under a list of databases or denied tables, neither of which can narrow them:
-    /// statements and tables that show what the server and other connections are doing.
+    /// statements and tables that show the server's own data.
     fn check_server_wide(
         &self,
         tokens: &[Token],
         first: &str,
         rest: &[Token],
     ) -> Result<(), SqlRefusal> {
-        if self.databases.is_empty() && self.tables.deny.is_empty() {
+        if !self.limited() {
             return Ok(());
         }
         if first == "show" && !shows_objects_or_settings(rest) {
@@ -1972,35 +2069,46 @@ impl DatabaseControlRules {
         let mut at = 0;
         while at < tokens.len() {
             let (chain, next) = chain_at(tokens, at);
-            if chain.is_empty() {
-                at += 1;
-                continue;
-            }
-            let table = tables.get(at).copied().unwrap_or(true) || symbol(tokens, next, '(');
-            let watches = match chain.as_slice() {
-                // The catalogue is open to every connection, these of its tables not.
-                [database, name, ..] if database.eq_ignore_ascii_case("information_schema") => {
-                    holds_others_queries(name)
+            if let [schema, name, ..] = chain.as_slice() {
+                let closed = if server_schema(schema) == Some("information_schema") {
+                    // Wherever it stands, and only the tables that describe objects.
+                    self.closes_schema(schema)
+                        && !CATALOGUE_TABLES
+                            .iter()
+                            .any(|open| name.eq_ignore_ascii_case(open))
+                } else {
+                    (tables.get(at).copied().unwrap_or(true) || symbol(tokens, next, '('))
+                        && self.closes_schema(schema)
+                };
+                if closed {
+                    return Err(SqlRefusal::ServerWide);
                 }
-                [database, _, ..] => table && self.closes_schema(database),
-                [name] => table && holds_others_queries(name),
-                [] => false,
-            };
-            if watches {
-                return Err(SqlRefusal::ServerWide);
             }
-            at = next;
+            at = next.max(at + 1);
         }
         Ok(())
     }
 
-    /// Under a limit, the schemas about the server itself are closed unless the list of
-    /// databases names them: their tables hold what every connection is running.
-    fn closes_schema(&self, name: &str) -> bool {
-        (!self.databases.is_empty() || !self.tables.deny.is_empty())
-            && ["performance_schema", "sys"]
+    /// The PostgreSQL side of the same. Its catalogue is one schema that every client
+    /// reads, so what is refused is named.
+    fn check_server_views(&self, tokens: &[Token]) -> Result<(), SqlRefusal> {
+        let shows = tokens.iter().filter_map(Token::name).any(|name| {
+            SERVER_VIEWS
                 .iter()
-                .any(|schema| name.eq_ignore_ascii_case(schema))
+                .any(|view| name.eq_ignore_ascii_case(view))
+        });
+        if self.limited() && shows {
+            return Err(SqlRefusal::ServerWide);
+        }
+        Ok(())
+    }
+
+    /// Under a limit, MySQL's own schemas are closed unless the list of databases names
+    /// them: without that they are not selected, so that no name written without its schema
+    /// reaches them.
+    fn closes_schema(&self, name: &str) -> bool {
+        self.limited()
+            && server_schema(name).is_some()
             && !self
                 .databases
                 .iter()
@@ -2450,8 +2558,10 @@ mod tests {
         // A PostgreSQL database is not the schema of the same name.
         assert!(rules.allows_selecting("hr", Postgres));
 
-        // The catalogue need not be listed, but denying it counts.
+        // Under a limit the catalogue is selected only when listed, and denying it counts.
         rules.databases = vec!["app".into()];
+        assert!(!rules.allows_selecting("information_schema", MySql));
+        rules.databases.push("information_schema".into());
         assert!(rules.allows_selecting("information_schema", MySql));
         rules.tables.deny = vec!["information_schema.*".into()];
         assert!(!rules.allows_selecting("information_schema", MySql));
@@ -2646,6 +2756,15 @@ mod tests {
             "show analyze for 5",
             "show replica status",
             "show create user current_user",
+            "show grants",
+            "select * from mysql.general_log",
+            "select * from mysql.user",
+            "use mysql",
+            "use information_schema",
+            "select * from information_schema.query_cache_info",
+            "select * from information_schema.column_statistics",
+            "select * from \u{130}nformation_schema.processlist",
+            "use \u{130}nformation_schema",
             "select * from information_schema.processlist",
             "select * from information_schema.innodb_trx",
             "select * from performance_schema.threads",
@@ -2662,7 +2781,8 @@ mod tests {
             "show full columns from t from app",
             "show global variables",
             "show count(*) warnings",
-            "show grants",
+            "select column_name from information_schema.columns where table_name = 't'",
+            "select information_schema.tables.table_name from information_schema.tables",
             "select * from app.processlist",
             "select sys.name from app.systems sys",
         ] {
@@ -2682,6 +2802,22 @@ mod tests {
             "show index from salaries in hr",
         ] {
             assert!(denied.check(sql, MySql).is_err(), "{sql}");
+        }
+        for sql in [
+            "select query from pg_stat_activity",
+            "select most_common_vals from pg_catalog.pg_stats",
+            "select * from \"pg_shadow\"",
+            "table pg_stat_statements",
+        ] {
+            assert_eq!(reading().check(sql, Postgres), Ok(()), "{sql}");
+            assert!(named.check(sql, Postgres).is_err(), "{sql}");
+            assert!(denied.check(sql, Postgres).is_err(), "{sql}");
+        }
+        for sql in [
+            "select relname from pg_catalog.pg_class",
+            "select * from information_schema.tables",
+        ] {
+            assert_eq!(denied.check(sql, Postgres), Ok(()), "{sql}");
         }
         assert_eq!(
             reading().check(
