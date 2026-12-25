@@ -277,6 +277,8 @@ fn is_hang_up(error: &anyhow::Error) -> bool {
         io || message.contains("without closing handshake")
             || message.contains("closed connection")
             || message.contains("Connection closed normally")
+            // Both sides closed at once, and one close reply came too late
+            || message.contains("Sending after closing is not allowed")
     })
 }
 
@@ -435,6 +437,10 @@ mod tests {
         for (error, warns) in [
             (
                 "WebSocket protocol error: Connection reset without closing handshake",
+                false,
+            ),
+            (
+                "WebSocket protocol error: Sending after closing is not allowed",
                 false,
             ),
             (
