@@ -211,7 +211,6 @@ fn rewrite_response(
         let redirect_uri = Uri::try_from(location.to_string())?;
 
         if redirect_uri.authority() == target_uri.authority() {
-            let old_value = value.clone();
             *value = Uri::builder()
                 .path_and_query(
                     redirect_uri
@@ -222,7 +221,10 @@ fn rewrite_response(
                 .build()?
                 .to_string()
                 .parse()?;
-            debug!("Rewrote a redirect from {:?} to {:?}", old_value, value);
+            debug!(
+                path = %redirect_uri.path(),
+                "Rewrote a redirect to the target into a relative one"
+            );
         }
     }
 
@@ -232,15 +234,23 @@ fn rewrite_response(
         .get_all(http::header::SET_COOKIE)
         .iter()
         .filter(|value| {
-            let keep = value
+            let parsed = value
                 .to_str()
                 .ok()
-                .and_then(|value| Cookie::parse(value).ok())
-                .is_some_and(|cookie| cookie.name() != SESSION_COOKIE_NAME);
-            if !keep {
-                warn!(header=?value, "Dropped a response cookie");
+                .and_then(|value| Cookie::parse(value).ok());
+            // The header is a credential: what was wrong with it is logged,
+            // never what was in it
+            match parsed {
+                Some(cookie) if cookie.name() != SESSION_COOKIE_NAME => true,
+                Some(_) => {
+                    warn!("Dropped a response cookie that used the Warpgate session cookie's name");
+                    false
+                }
+                None => {
+                    warn!("Dropped a response cookie that could not be parsed");
+                    false
+                }
             }
-            keep
         })
         .cloned()
         .collect();
@@ -266,7 +276,7 @@ fn rewrite_response(
                 cookie.unset_domain();
                 *value = cookie.to_string().parse()?;
             } catch (error: anyhow::Error) {
-                warn!(?error, header=?value, "Failed to parse response cookie");
+                warn!(%error, "Failed to rewrite a response cookie");
             });
         }
     }
@@ -389,8 +399,6 @@ pub async fn proxy_normal_request(
     let options = admitted.specific_target().options().clone();
     let uri = construct_uri(req, &options, false)?;
 
-    tracing::debug!("URI: {:?}", uri);
-
     let client = client_cache
         .get_or_build(&admitted.target().name, &options, || async {
             build_client(&options)
@@ -398,6 +406,9 @@ pub async fn proxy_normal_request(
         .await?;
 
     let (authorization_header, uri) = extract_basic_auth(uri)?;
+
+    // After `extract_basic_auth`, so the target URL's password isn't in it
+    tracing::debug!(upstream = ?uri.authority(), path = %uri.path(), "Proxying a request");
 
     let mut client_request = client.request(req.method().into(), uri.to_string());
 
@@ -418,7 +429,8 @@ pub async fn proxy_normal_request(
     let client_request = client_request.build().context("Could not build request")?;
     let client_response = tokio::select! {
         result = client.execute(client_request) => {
-            result.map_err(poem::error::BadGateway)?
+            // The error names the URL it was for, query string included
+            result.map_err(|error| poem::error::BadGateway(error.without_url()))?
         }
         _ = close_rx.recv() => {
             return Err(poem::Error::from_status(StatusCode::GONE));
@@ -472,13 +484,17 @@ async fn copy_client_body(
     keepalive_guard: Option<SessionKeepaliveGuard>,
 ) -> Result<()> {
     let body = if embed_ui {
-        buffer_response(client_response, MAX_EMBED_PAGE_BYTES).await?
+        buffer_response(client_response, MAX_EMBED_PAGE_BYTES)
+            .await
+            .map_err(reqwest::Error::without_url)?
     } else {
         UpstreamBody::Streamed(client_response.bytes_stream().boxed())
     };
     let body = match body {
         UpstreamBody::Buffered(page) => return embed_ui_into_page(&page, response),
-        UpstreamBody::Streamed(body) => body.map_err(std::io::Error::other),
+        UpstreamBody::Streamed(body) => {
+            body.map_err(|error| std::io::Error::other(error.without_url()))
+        }
     };
     let guarded = futures::stream::unfold(
         (body, close_rx, keepalive_guard),
@@ -542,7 +558,9 @@ pub async fn proxy_websocket_request(
     proxy_ws_inner(req, ws, uri.clone(), ctx, options, close_rx)
         .await
         .map_err(|error| {
-            tracing::error!(?uri, ?error, "WebSocket proxy failed");
+            // Displayed, not debug-printed: a refused upgrade carries the whole
+            // response, cookies and body included
+            tracing::error!(path = %uri.path(), %error, "WebSocket proxy failed");
             error
         })
 }
@@ -639,7 +657,11 @@ async fn proxy_ws_inner(
         }
     };
 
-    tracing::info!("{:?} {:?} - WebSocket", client_response.status(), uri);
+    tracing::info!(
+        status = %client_response.status(),
+        path = %uri.path(),
+        "WebSocket opened"
+    );
 
     // poem drives the upgraded stream after this handler has returned, so the
     // request span is carried over explicitly; the database log layer keeps
@@ -654,18 +676,12 @@ async fn proxy_ws_inner(
                 if let Err(error) = {
                     let mut server_to_client =
                         tokio::spawn(pump_websocket(server_source, client_sink, |msg| {
-                            Box::pin(async {
-                                tracing::debug!("Server: {:?}", msg);
-                                anyhow::Ok(msg)
-                            })
+                            Box::pin(async { anyhow::Ok(msg) })
                         }));
 
                     let mut client_to_server =
                         tokio::spawn(pump_websocket(client_source, server_sink, |msg| {
-                            Box::pin(async {
-                                tracing::debug!("Client: {:?}", msg);
-                                anyhow::Ok(msg)
-                            })
+                            Box::pin(async { anyhow::Ok(msg) })
                         }));
 
                     let (server_finished, pump_result): (
@@ -729,6 +745,7 @@ mod tests {
     use warpgate_common::{PostQuantumPolicy, Protocol, TargetOptions};
 
     use super::*;
+    use crate::test_log::Log;
 
     #[test]
     fn a_post_quantum_only_target_is_never_reached_over_plain_ws() {
@@ -996,6 +1013,62 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(cookies, ["app=1; Path=/"]);
+    }
+
+    #[test]
+    fn a_dropped_response_cookie_is_never_logged() {
+        let (log, _guard) = Log::capture();
+        let mut resp = poem::Response::builder()
+            .header(
+                http::header::SET_COOKIE,
+                format!("{SESSION_COOKIE_NAME}=s3cret-planted; Path=/"),
+            )
+            .header(http::header::SET_COOKIE, "s3cret-without-equals-sign")
+            .body(());
+        let options = make_options("https://app");
+        rewrite_response(&mut resp, &options, &Uri::from_static("https://app/")).unwrap();
+
+        let logged = log.text();
+        assert!(logged.contains("Dropped a response cookie"), "{logged}");
+        assert!(!logged.contains("s3cret"), "{logged}");
+    }
+
+    #[test]
+    fn a_rewritten_redirect_logs_no_query_string() {
+        let (log, _guard) = Log::capture();
+        let mut resp = poem::Response::builder()
+            .header(http::header::LOCATION, "http://app/callback?code=s3cret")
+            .body(());
+        let options = make_options("http://app");
+        rewrite_response(
+            &mut resp,
+            &options,
+            &Uri::from_static("http://app/login?state=s3cret"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resp.headers().get(http::header::LOCATION).unwrap(),
+            "/callback?code=s3cret"
+        );
+        let logged = log.text();
+        assert!(logged.contains("/callback"), "{logged}");
+        assert!(!logged.contains("s3cret"), "{logged}");
+    }
+
+    #[test]
+    fn a_logged_request_carries_no_query_string() {
+        let (log, _guard) = Log::capture();
+        warpgate_common_http::logging::log_request_result(
+            &http::Method::GET,
+            &Uri::from_static("/@warpgate/api/sso/return?code=s3cret&state=s3cret"),
+            None,
+            StatusCode::OK,
+        );
+
+        let logged = log.text();
+        assert!(logged.contains("/@warpgate/api/sso/return"), "{logged}");
+        assert!(!logged.contains("s3cret"), "{logged}");
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub mod proxy;
 mod session;
 mod session_handle;
 mod session_storage;
+#[cfg(test)]
+mod test_log;
 
 use std::fmt::Debug;
 use std::sync::Arc;
