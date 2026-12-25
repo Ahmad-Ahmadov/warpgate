@@ -58,8 +58,8 @@ impl SsoLoginRequest {
 /// Shared by the interactive code flow and the bearer-token (kubectl) flow.
 pub async fn map_sso_result(client: &SsoClient, result: SsoResult) -> SsoLoginResponse {
     let config = client.config();
-    debug!("OIDC claims: {:?}", result.claims);
-    debug!("OIDC userinfo claims: {:?}", result.userinfo_claims);
+    // Not the claims themselves: they are the body of the provider's answer
+    debug!("OIDC {}", claim_names(&result));
 
     macro_rules! get_claim {
         ($method:ident) => {
@@ -125,6 +125,8 @@ pub async fn map_sso_result(client: &SsoClient, result: SsoResult) -> SsoLoginRe
             (None, None)
         }
     };
+    // What role mappings are applied to
+    debug!("Groups from the provider: access {access_groups:?}, admin {admin_groups:?}");
 
     SsoLoginResponse {
         preferred_username,
@@ -143,6 +145,22 @@ pub async fn map_sso_result(client: &SsoClient, result: SsoResult) -> SsoLoginRe
             .and_then(|sid| sid.as_str())
             .map(ToString::to_string),
     }
+}
+
+/// What a log line shows of the claims: the names beyond the standard ones,
+/// which is what `roles_claim` is set from, and none of the values
+fn claim_names(result: &SsoResult) -> String {
+    let id_token = result
+        .claims
+        .additional_claims()
+        .0
+        .keys()
+        .collect::<Vec<_>>();
+    let userinfo = result
+        .userinfo_claims
+        .as_ref()
+        .map(|claims| claims.additional_claims().0.keys().collect::<Vec<_>>());
+    format!("ID token claims: {id_token:?}, userinfo claims: {userinfo:?}")
 }
 
 /// `None` leaves the user's roles as they are.
@@ -193,15 +211,9 @@ fn extract_groups(result: &SsoResult, claim: &str, mapped: bool) -> Option<Vec<S
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    #[tokio::test]
-    async fn empty_preferred_username_falls_back_to_userinfo_email() {
-        let claims = json!({
-            "iss": "https://idp.example.com", "sub": "alice",
-            "aud": "warpgate", "iat": 1, "exp": 2,
-            "preferred_username": "",
-        });
+    fn sso_result(claims: Value, userinfo: Value) -> crate::SsoResult {
         let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let key =
             jsonwebtoken::EncodingKey::from_ec_pem(key_pair.serialize_pem().as_bytes()).unwrap();
@@ -213,20 +225,47 @@ mod tests {
         .unwrap()
         .parse()
         .unwrap();
-        let result = crate::SsoResult {
+        crate::SsoResult {
             token,
             claims: serde_json::from_value(claims).unwrap(),
             userinfo_claims: Some(
                 openidconnect::UserInfoClaims::from_json::<std::io::Error>(
-                    &serde_json::to_vec(&json!({
-                        "sub": "alice", "email": "alice@example.com", "email_verified": true,
-                    }))
-                    .unwrap(),
+                    &serde_json::to_vec(&userinfo).unwrap(),
                     None,
                 )
                 .unwrap(),
             ),
-        };
+        }
+    }
+
+    fn id_token_claims() -> Value {
+        json!({
+            "iss": "https://idp.example.com", "sub": "alice",
+            "aud": "warpgate", "iat": 1, "exp": 2,
+            "preferred_username": "",
+        })
+    }
+
+    #[test]
+    fn claims_are_logged_by_name_only() {
+        let mut claims = id_token_claims();
+        claims["groups"] = json!(["s3cret-group"]);
+        let result = sso_result(claims, json!({"sub": "alice", "roles": ["s3cret-role"]}));
+
+        let logged = super::claim_names(&result);
+
+        assert!(logged.contains("\"groups\""), "{logged}");
+        assert!(logged.contains("\"roles\""), "{logged}");
+        assert!(!logged.contains("s3cret"), "{logged}");
+        assert!(!logged.contains("alice"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn empty_preferred_username_falls_back_to_userinfo_email() {
+        let result = sso_result(
+            id_token_claims(),
+            json!({"sub": "alice", "email": "alice@example.com", "email_verified": true}),
+        );
         let config = serde_json::from_value(json!({
             "type": "custom", "client_id": "warpgate", "client_secret": "secret",
             "issuer_url": "https://idp.example.com", "scopes": [],
