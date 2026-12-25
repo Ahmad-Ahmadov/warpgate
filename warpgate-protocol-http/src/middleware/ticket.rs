@@ -4,7 +4,7 @@ use poem::session::{Session, SessionStatus};
 use poem::web::{Data, FromRequest};
 use poem::{Endpoint, Middleware, Request};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{Instrument, field, info_span, warn};
 use uuid::Uuid;
 use warpgate_common::{Secret, TargetId, UserId};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
@@ -118,6 +118,13 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                 let client_ip: Option<IpAddr> = get_client_ip(&req, ctx.services())
                     .await
                     .and_then(|s| s.parse().ok());
+                // This runs outside the request's span: the client is named on
+                // what the ticket check logs when it refuses
+                let span = info_span!(
+                    "HTTP",
+                    client_ip = client_ip.map(field::display),
+                    path = %req.original_uri().path(),
+                );
                 if let Some(authorization) = authorize_and_spend_ticket(
                     &ctx.services().db,
                     &ctx.services().login_protection,
@@ -126,6 +133,7 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
                     crate::common::PROTOCOL_NAME,
                     &ctx.services().post_quantum_policy().await?,
                 )
+                .instrument(span)
                 .await?
                 {
                     session.set_auth(SessionAuthorization::Ticket {

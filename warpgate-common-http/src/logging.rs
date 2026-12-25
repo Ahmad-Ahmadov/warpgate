@@ -135,8 +135,11 @@ mod tests {
 pub fn log_request_result(method: &Method, url: &Uri, client_ip: Option<&str>, status: StatusCode) {
     let path = log_path(url);
     let client_ip = client_ip.unwrap_or("<unknown>");
-    if status.is_server_error() || status.is_client_error() {
+    if status.is_server_error() {
         warn!(%method, %path, %status, %client_ip, "Request failed");
+    } else if status.is_client_error() {
+        // Refused or not found is an answer, not a fault of the gateway's
+        info!(%method, %path, %status, %client_ip, "Request failed");
     } else {
         info!(%method, %path, %status, %client_ip, "Request");
     }
@@ -150,5 +153,9 @@ pub fn log_request_error(method: &Method, url: &Uri, client_ip: Option<&str>, er
     }
     let path = log_path(url);
     let client_ip = client_ip.unwrap_or("<unknown>");
-    error!(%method, %path, ?error, %client_ip, "Request failed");
+    if status.is_client_error() {
+        info!(%method, %path, ?error, %client_ip, "Request failed");
+    } else {
+        error!(%method, %path, ?error, %client_ip, "Request failed");
+    }
 }

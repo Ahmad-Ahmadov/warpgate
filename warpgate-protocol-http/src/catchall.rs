@@ -6,12 +6,15 @@ use poem::web::{Data, FromRequest, Redirect};
 use poem::{Body, IntoResponse, Request, Response, handler};
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::{Instrument, debug, info_span, warn};
+use tracing::{Instrument, debug, field, info, info_span};
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::{Target, TargetHTTPOptions, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
+use warpgate_common_http::errors::render_error;
+use warpgate_common_http::ext::is_navigation_request;
 use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization, SessionKeepalive,
+    insert_security_headers,
 };
 use warpgate_core::{
     ConfigProvider, TargetAuthorization, TargetSessionStart, authorize_for_target,
@@ -31,6 +34,43 @@ struct QueryParams {
 
 pub fn target_select_redirect() -> Response {
     Redirect::temporary("/@warpgate").into_response()
+}
+
+/// The one line for a request that was not let through to a target. The client
+/// and the user session are named by the request span.
+fn log_refusal(req: &Request, target: Option<&str>, stage: &str, reason: &str) {
+    info!(
+        method = %req.method(),
+        path = %req.original_uri().path(),
+        target = target.map(field::display),
+        stage,
+        reason,
+        "HTTP access refused"
+    );
+}
+
+/// The response for a target the user is authorized for that was not opened.
+/// Dealt with here because only here is the target still known.
+fn not_opened(req: &Request, target: &str, error: poem::Error) -> Response {
+    if error.status().is_client_error() {
+        let stage = match error.downcast_ref::<WarpgateError>() {
+            Some(WarpgateError::AccessPolicyDenied(_)) => "access_policy",
+            Some(WarpgateError::TargetSessionTerminated) => "session",
+            Some(WarpgateError::SessionNotApproved) => "approval",
+            _ => "authorization",
+        };
+        log_refusal(req, Some(target), stage, &error.to_string());
+    }
+    // A server error is logged by `render_error`, which lacks only the target
+    let _span = info_span!("", target = %target).entered();
+    let mut response = render_error(
+        error,
+        req.method(),
+        req.original_uri(),
+        is_navigation_request(req),
+    );
+    insert_security_headers(response.headers_mut());
+    response
 }
 
 #[handler]
@@ -63,14 +103,20 @@ pub async fn catchall_endpoint(
         ));
     };
 
-    let (handle, close_rx) = {
+    // Needed once the authorization has been handed over
+    let target_name = authorization.target().name.clone();
+    // A header-borne ticket has no cookie, so the request span names no session,
+    // and the database log keeps only lines that do
+    let session_is_unnamed = session.get_session_id().is_none();
+
+    let (handle, close_rx, session_id) = {
         let mut store = session_store.lock().await;
         let handle = store.handle_for_request(req, &unauthenticated_ctx).await?;
         let id = handle.lock().await.user_session_id();
         let close_rx = store.close_receiver_by_id(id).ok_or_else(|| {
             poem::Error::from_status(poem::http::StatusCode::INTERNAL_SERVER_ERROR)
         })?;
-        (handle, close_rx)
+        (handle, close_rx, id)
     };
 
     // start_target_session already sets/checks session user info
@@ -82,18 +128,20 @@ pub async fn catchall_endpoint(
     let admitted = match started {
         Err(WarpgateError::UserSessionEnded) => {
             // got revoked in the meantime
+            log_refusal(req, Some(&target_name), "session", "the session has ended");
             session.purge();
             return Err(poem::Error::from_status(
                 poem::http::StatusCode::UNAUTHORIZED,
             ));
         }
         Ok(TargetSessionStart::Started(started)) => started,
-        Err(error) => return Err(error.into()),
+        Err(error) => return Ok(not_opened(req, &target_name, error.into())),
         Ok(TargetSessionStart::NeedsApproval(authorization)) => {
             // Fail early, before we get to websocket
-            match resolve_admin_approval(req, &ctx, &handle, authorization).await? {
-                Ok(started) => started,
-                Err(response) => return Ok(response),
+            match resolve_admin_approval(req, &ctx, &handle, authorization).await {
+                Ok(Ok(started)) => started,
+                Ok(Err(response)) => return Ok(response),
+                Err(error) => return Ok(not_opened(req, &target_name, error)),
             }
         }
     };
@@ -102,8 +150,13 @@ pub async fn catchall_endpoint(
         .ok()
         .map(|keepalive| keepalive.guard());
 
-    // `session` field is UserSession, not this
-    let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
+    // `session` is the user session, not this access to the target
+    let span = info_span!(
+        "",
+        session = session_is_unnamed.then(|| field::display(session_id)),
+        target_session = %admitted.id(),
+        target = %admitted.target().name,
+    );
 
     Ok(match ws {
         Some(ws) => {
@@ -183,6 +236,12 @@ async fn get_target_for_request(
     }) = &ctx.auth
     {
         let Some(target) = config_provider.get_target_by_id(*target_id).await? else {
+            log_refusal(
+                req,
+                Some(&target_id.to_string()),
+                "authorization",
+                "the ticket's target no longer exists",
+            );
             return Ok(None);
         };
 
@@ -199,11 +258,17 @@ async fn get_target_for_request(
             _ => None,
         };
         if !target_belongs_on_host(&target, request_host.as_deref(), host_owner.as_ref()) {
-            debug!(target=%target.name, host=?request_host, "Ticket target refused on this host");
+            log_refusal(
+                req,
+                Some(&target.name),
+                "authorization",
+                "the target is not served on this host",
+            );
             return Ok(None);
         }
 
-        return Ok(is_http_authorization(TargetAuthorization::new(
+        let target_name = target.name.clone();
+        let authorization = is_http_authorization(TargetAuthorization::new(
             AuthStateUserInfo {
                 id: *user_id,
                 username: username.clone(),
@@ -211,14 +276,28 @@ async fn get_target_for_request(
             target,
             crate::common::PROTOCOL_NAME,
             *ticket_id,
-        ))
-        .map(|authorization| RequestTarget {
+        ));
+        if authorization.is_none() {
+            log_refusal(
+                req,
+                Some(&target_name),
+                "authorization",
+                "this is not an HTTP target",
+            );
+        }
+        return Ok(authorization.map(|authorization| RequestTarget {
             authorization,
             remember: false,
         }));
     }
 
     let RequestAuthorization::Session(SessionAuthorization::User { .. }) = &ctx.auth else {
+        log_refusal(
+            req,
+            None,
+            "authorization",
+            "HTTP targets are opened from a browser session or with a ticket",
+        );
         return Ok(None);
     };
 
@@ -275,25 +354,31 @@ async fn get_target_for_request(
         };
         let identity = full.identity(crate::common::PROTOCOL_NAME);
 
-        let target = target.filter(|target| {
-            let belongs =
-                target_belongs_on_host(target, request_host.as_deref(), host_owner.as_ref());
-            if !belongs {
-                warn!(target=%target.name, host=?request_host, "Target refused on this host");
+        let refused = match target {
+            None => "there is no such target",
+            Some(target)
+                if !target_belongs_on_host(
+                    &target,
+                    request_host.as_deref(),
+                    host_owner.as_ref(),
+                ) =>
+            {
+                "the target is not served on this host"
             }
-            belongs
-        });
-
-        if let Some(target) = target
-            && let Some(authorization) =
-                authorize_for_target(config_provider, &identity, target).await?
-            && let Some(authorization) = is_http_authorization(authorization)
-        {
-            return Ok(Some(RequestTarget {
-                authorization,
-                remember,
-            }));
-        }
+            Some(target) => match authorize_for_target(config_provider, &identity, target).await? {
+                None => "the user has no access to this target",
+                Some(authorization) => match is_http_authorization(authorization) {
+                    None => "this is not an HTTP target",
+                    Some(authorization) => {
+                        return Ok(Some(RequestTarget {
+                            authorization,
+                            remember,
+                        }));
+                    }
+                },
+            },
+        };
+        log_refusal(req, Some(&target_name), "authorization", refused);
     }
 
     if domain_rebinding_configured {
@@ -307,9 +392,38 @@ async fn get_target_for_request(
 
 #[cfg(test)]
 mod tests {
+    use poem::http::{StatusCode, Uri};
     use warpgate_common::{TargetOptions, Tls};
 
     use super::*;
+    use crate::test_log::Log;
+
+    #[test]
+    fn a_target_that_is_not_opened_is_logged_with_its_stage() {
+        let req = Request::builder()
+            .uri(Uri::from_static("/app/report?token=s3cret"))
+            .finish();
+
+        for (error, stage) in [
+            (WarpgateError::TargetSessionTerminated, "session"),
+            (
+                WarpgateError::AccessPolicyDenied("Outside working hours".into()),
+                "access_policy",
+            ),
+        ] {
+            let (log, _guard) = Log::capture();
+            let response = not_opened(&req, "web", error.into());
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let logged = log.text();
+            assert!(logged.starts_with("INFO"), "{logged}");
+            assert!(logged.contains("HTTP access refused"), "{logged}");
+            assert!(logged.contains("target=web"), "{logged}");
+            assert!(logged.contains("path=/app/report"), "{logged}");
+            assert!(logged.contains(&format!("stage=\"{stage}\"")), "{logged}");
+            assert!(!logged.contains("s3cret"), "{logged}");
+        }
+    }
 
     fn target(external_host: Option<&str>) -> Target {
         Target {

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use poem::{IntoResponse, Request, Response};
 use tokio::sync::Mutex;
+use tracing::{debug, info};
 use warpgate_common::TargetHTTPOptions;
 use warpgate_common::auth::RememberApprovalBy;
 use warpgate_common_http::internal_page::internal_page;
@@ -53,6 +54,9 @@ pub async fn resolve_admin_approval(
             .register_approved_target_session(approved)
             .await?),
         PolledGate::Pending => {
+            // The page reloads every few seconds; that approval was asked for is
+            // in the audit log
+            debug!(target = %target_name, stage = "approval", "HTTP request held for approval");
             // An access policy asked for this one: say why, for which account, and for how long.
             let message = services
                 .pending_approval_notice(session_id, &target_name)
@@ -69,12 +73,22 @@ pub async fn resolve_admin_approval(
                 true,
             ))
         }
-        PolledGate::Refused => Err(gate_response(
-            &target_name,
-            "Session not approved",
-            "An administrator did not approve this session.",
-            false,
-        )),
+        PolledGate::Refused => {
+            info!(
+                method = %req.method(),
+                path = %req.original_uri().path(),
+                target = %target_name,
+                stage = "approval",
+                reason = "the session was not approved",
+                "HTTP access refused"
+            );
+            Err(gate_response(
+                &target_name,
+                "Session not approved",
+                "An administrator did not approve this session.",
+                false,
+            ))
+        }
     })
 }
 

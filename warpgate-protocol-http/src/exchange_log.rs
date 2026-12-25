@@ -12,10 +12,50 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use poem::Request;
-use poem::http::{Method, StatusCode};
+use poem::http::{Method, StatusCode, Uri};
 use tokio_tungstenite::tungstenite;
 use tracing::{Span, debug, info, warn};
+use warpgate_common_http::logging::{log_path, log_request_result};
 use warpgate_common_http::upstream::cause_chain;
+
+/// A request to the gateway's own pages and API. Reads and static files are
+/// per-request detail; what changes something, is refused or fails stays
+/// visible.
+pub fn gateway_request(
+    method: &Method,
+    url: &Uri,
+    client_ip: Option<&str>,
+    status: StatusCode,
+    reason: Option<&str>,
+) {
+    let path = log_path(url);
+    // The UI asks for the sign-in state on every visit: there being none is the
+    // normal answer before anyone has started signing in
+    let routine = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && (status.is_success()
+            || status.is_redirection()
+            || (status == StatusCode::NOT_FOUND && path.ends_with("/api/auth/state")));
+    if routine {
+        debug!(
+            %method,
+            %path,
+            %status,
+            client_ip = client_ip.unwrap_or("<unknown>"),
+            "Request"
+        );
+    } else if let Some(reason) = reason {
+        info!(
+            %method,
+            %path,
+            %status,
+            client_ip = client_ip.unwrap_or("<unknown>"),
+            reason,
+            "Request failed"
+        );
+    } else {
+        log_request_result(method, url, client_ip, status);
+    }
+}
 
 /// A request whose target has not answered yet. Dropped unfinished, the client
 /// went away while waiting, which would otherwise leave nothing in the log.
@@ -249,6 +289,69 @@ mod tests {
         Request::builder()
             .uri(poem::http::Uri::from_static(uri))
             .finish()
+    }
+
+    #[test]
+    fn only_what_changes_or_fails_on_the_gateway_is_above_debug() {
+        for (method, path, status, level) in [
+            (
+                Method::GET,
+                "/@warpgate/api/auth/state",
+                StatusCode::NOT_FOUND,
+                "DEBUG",
+            ),
+            (
+                Method::GET,
+                "/@warpgate/assets/app.js",
+                StatusCode::OK,
+                "DEBUG",
+            ),
+            (
+                Method::POST,
+                "/@warpgate/api/auth/login",
+                StatusCode::UNAUTHORIZED,
+                "INFO",
+            ),
+            (
+                Method::DELETE,
+                "/@warpgate/admin/api/roles/1",
+                StatusCode::NO_CONTENT,
+                "INFO",
+            ),
+            (
+                Method::GET,
+                "/@warpgate/admin/api/roles/1",
+                StatusCode::NOT_FOUND,
+                "INFO",
+            ),
+            (
+                Method::GET,
+                "/@warpgate/api/info",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "WARN",
+            ),
+        ] {
+            let (log, _guard) = Log::capture();
+            gateway_request(&method, &Uri::from_static(path), None, status, None);
+
+            let logged = log.text();
+            assert!(logged.starts_with(level), "{method} {path}: {logged}");
+        }
+    }
+
+    /// Its text can quote what the client sent
+    #[test]
+    fn a_rejected_request_is_not_an_error_line() {
+        let (log, _guard) = Log::capture();
+        warpgate_common_http::logging::log_request_error(
+            &Method::GET,
+            &Uri::from_static("/x"),
+            None,
+            &poem::Error::from_status(StatusCode::FORBIDDEN),
+        );
+
+        let logged = log.text();
+        assert!(logged.starts_with("INFO"), "{logged}");
     }
 
     #[test]

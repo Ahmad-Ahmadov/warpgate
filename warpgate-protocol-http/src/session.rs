@@ -6,7 +6,7 @@ use poem::session::Session;
 use poem::{FromRequest, Request};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::{Mutex, broadcast, mpsc};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use warpgate_common::{UserId, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_socket_addr;
@@ -31,6 +31,14 @@ struct SessionEntry {
     /// Set for a [`TemporaryTicketSession`]: the key this entry is indexed
     /// under in `ticket_sessions`, so removing it clears the index too.
     ticket_key: Option<TicketSessionKey>,
+}
+
+fn log_cookie_of_another_user() {
+    warn!(
+        stage = "session",
+        reason = "the session cookie does not match the session's user",
+        "HTTP access refused"
+    );
 }
 
 fn is_session_expired(
@@ -147,6 +155,7 @@ impl SessionStore {
                 .as_ref()
                 .map(|user| user.id);
             if state_user_id.is_some() && state_user_id != request_auth_user_id(session) {
+                log_cookie_of_another_user();
                 return Err(poem::Error::from_status(
                     poem::http::StatusCode::UNAUTHORIZED,
                 ));
@@ -167,6 +176,11 @@ impl SessionStore {
             // and undo the close, so the browser session is dropped instead
             // and the caller has to authenticate again.
             if request_auth_user_id(session).is_some() {
+                info!(
+                    stage = "session",
+                    reason = "the session the cookie was issued for has ended",
+                    "HTTP access refused"
+                );
                 session.purge();
                 return Err(poem::Error::from_status(
                     poem::http::StatusCode::UNAUTHORIZED,
@@ -238,6 +252,7 @@ impl SessionStore {
             return Ok(None);
         };
         if row.user_id != request_auth_user_id(session) {
+            log_cookie_of_another_user();
             return Err(poem::Error::from_status(
                 poem::http::StatusCode::UNAUTHORIZED,
             ));
