@@ -7,6 +7,11 @@ use warpgate_common::TargetHTTPOptions;
 use warpgate_common_cache::Cache;
 use warpgate_tls::{TlsMode, UnencryptedHttp, http_client_builder};
 
+/// How long a target gets to accept a connection, TLS handshake included.
+/// There is no limit on the answer itself: it would cut off long polls, event
+/// streams and large downloads.
+pub const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 const HTTP_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 const HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
@@ -23,6 +28,7 @@ pub fn build_client(options: &TargetHTTPOptions) -> Result<reqwest::Client> {
     )
     .context("Could not set up TLS for the HTTP target client")?
     .gzip(false) // do not decode
+    .connect_timeout(TARGET_CONNECT_TIMEOUT)
     .pool_idle_timeout(HTTP_CLIENT_POOL_IDLE_TIMEOUT)
     .pool_max_idle_per_host(HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST)
     .redirect(Policy::custom(move |attempt| {

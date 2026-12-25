@@ -8,6 +8,7 @@ pub mod logging;
 pub mod mtls_acceptor;
 mod request;
 mod tls_connection_info;
+pub mod upstream;
 
 use std::time::Duration;
 

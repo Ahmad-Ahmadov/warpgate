@@ -106,10 +106,11 @@ pub async fn catchall_endpoint(
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
 
     Ok(match ws {
-        Some(ws) => proxy_websocket_request(req, ws, &ctx, admitted, close_rx)
-            .instrument(span)
-            .await?
-            .into_response(),
+        Some(ws) => {
+            proxy_websocket_request(req, ws, &ctx, admitted, close_rx)
+                .instrument(span)
+                .await?
+        }
         None => proxy_normal_request(
             req,
             *ctx,

@@ -1,6 +1,7 @@
 use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use cookie::Cookie;
@@ -16,24 +17,28 @@ use poem::web::websocket::WebSocket;
 use poem::{Body, FromRequest, IntoResponse, Request, Response};
 use tokio::sync::broadcast;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite};
-use tracing::{Instrument, debug, error, warn};
+use tracing::{Instrument, debug, error, info, warn};
 use url::{Url, form_urlencoded};
+use uuid::Uuid;
 use warpgate_common::helpers::websocket::pump_websocket;
 use warpgate_common::http_headers::{
     X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, may_forward_header,
 };
 use warpgate_common::{TargetHTTPOptions, WarpgateError, try_block};
+use warpgate_common_http::ext::is_navigation_request;
+use warpgate_common_http::internal_page::internal_page;
 use warpgate_common_http::logging::{get_client_ip, log_request_result};
+use warpgate_common_http::upstream::{UpstreamFailure, cause_chain, classify, classify_reqwest};
 use warpgate_common_http::{
     AuthenticatedRequestContext, SessionAuthorization, SessionKeepalive, SessionKeepaliveGuard,
     UpstreamBody, WARPGATE_AUTH_SCHEME, authorization_credential, buffer_response,
-    passthrough_accept_encoding,
+    insert_security_headers, passthrough_accept_encoding,
 };
 use warpgate_core::AdmittedTarget;
 use warpgate_tls::TlsMode;
 use warpgate_web::lookup_built_file;
 
-use crate::client_cache::{HttpClientCache, build_client};
+use crate::client_cache::{HttpClientCache, TARGET_CONNECT_TIMEOUT, build_client};
 use crate::common::{SESSION_COOKIE_NAME, SessionExt};
 
 /// Injecting the embedded UI needs the whole page in memory. A larger page is
@@ -396,44 +401,77 @@ pub async fn proxy_normal_request(
     mut close_rx: broadcast::Receiver<()>,
     keepalive_guard: Option<SessionKeepaliveGuard>,
 ) -> poem::Result<Response> {
+    let started = Instant::now();
     let options = admitted.specific_target().options().clone();
-    let uri = construct_uri(req, &options, false)?;
 
-    let client = client_cache
-        .get_or_build(&admitted.target().name, &options, || async {
-            build_client(&options)
-        })
-        .await?;
+    let prepared: Result<_> = async {
+        let uri = construct_uri(req, &options, false)?;
 
-    let (authorization_header, uri) = extract_basic_auth(uri)?;
+        let client = client_cache
+            .get_or_build(&admitted.target().name, &options, || async {
+                build_client(&options)
+            })
+            .await?;
 
-    // After `extract_basic_auth`, so the target URL's password isn't in it
-    tracing::debug!(upstream = ?uri.authority(), path = %uri.path(), "Proxying a request");
+        let (authorization_header, uri) = extract_basic_auth(uri)?;
 
-    let mut client_request = client.request(req.method().into(), uri.to_string());
+        // After `extract_basic_auth`, so the target URL's password isn't in it
+        tracing::debug!(upstream = ?uri.authority(), path = %uri.path(), "Proxying a request");
 
-    client_request = copy_server_request(req, client_request)?;
-    client_request = inject_forwarding_headers(req, ctx, client_request);
-    client_request = inject_own_headers(req, client_request).await?;
-    client_request = rewrite_request(client_request, &options)?;
-    if let Some(authorization_header) = authorization_header {
-        client_request = client_request.header(http::header::AUTHORIZATION, authorization_header);
-    }
+        let mut client_request = client.request(req.method().into(), uri.to_string());
 
-    if req.headers().contains_key(http::header::CONTENT_LENGTH)
-        || req.headers().contains_key(http::header::TRANSFER_ENCODING)
-    {
-        client_request = client_request.body(reqwest::Body::wrap_stream(body.into_bytes_stream()));
-    }
-
-    let client_request = client_request.build().context("Could not build request")?;
-    let client_response = tokio::select! {
-        result = client.execute(client_request) => {
-            // The error names the URL it was for, query string included
-            result.map_err(|error| poem::error::BadGateway(error.without_url()))?
+        client_request = copy_server_request(req, client_request)?;
+        client_request = inject_forwarding_headers(req, ctx, client_request);
+        client_request = inject_own_headers(req, client_request).await?;
+        client_request = rewrite_request(client_request, &options)?;
+        if let Some(authorization_header) = authorization_header {
+            client_request =
+                client_request.header(http::header::AUTHORIZATION, authorization_header);
         }
+
+        if req.headers().contains_key(http::header::CONTENT_LENGTH)
+            || req.headers().contains_key(http::header::TRANSFER_ENCODING)
+        {
+            client_request =
+                client_request.body(reqwest::Body::wrap_stream(body.into_bytes_stream()));
+        }
+
+        let client_request = client_request
+            .build()
+            .map_err(reqwest::Error::without_url)
+            .context("Could not build request")?;
+        anyhow::Ok((client, client_request, uri))
+    }
+    .await;
+    let (client, client_request, uri) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Ok(target_failure(
+                req,
+                UpstreamFailure::Configuration,
+                &format!("{error:#}"),
+                started,
+            ));
+        }
+    };
+
+    let client_response = tokio::select! {
+        result = client.execute(client_request) => result,
         _ = close_rx.recv() => {
             return Err(poem::Error::from_status(StatusCode::GONE));
+        }
+    };
+    let client_response = match client_response {
+        Ok(response) => response,
+        Err(error) => {
+            // The error names the URL it was for, query string included
+            let error = error.without_url();
+            return Ok(target_failure(
+                req,
+                classify_reqwest(&error),
+                &cause_chain(&error),
+                started,
+            ));
         }
     };
     let status = client_response.status();
@@ -456,14 +494,26 @@ pub async fn proxy_normal_request(
             .parameters()
             .await
             .map_or(true, |p| p.show_session_menu || p.banner_text().is_some());
-    copy_client_body(
+    if let Err(error) = copy_client_body(
         client_response,
         &mut response,
         embed_ui,
         close_rx,
         keepalive_guard,
     )
-    .await?;
+    .await
+    {
+        // Only a page being buffered for the embedded UI is read this early
+        let Some(error) = error.downcast_ref::<reqwest::Error>() else {
+            return Err(error.into());
+        };
+        return Ok(target_failure(
+            req,
+            classify_reqwest(error),
+            &cause_chain(error),
+            started,
+        ));
+    }
 
     log_request_result(
         req.method(),
@@ -552,17 +602,86 @@ pub async fn proxy_websocket_request(
     ctx: &AuthenticatedRequestContext,
     admitted: AdmittedTarget<TargetHTTPOptions>,
     close_rx: broadcast::Receiver<()>,
-) -> poem::Result<impl IntoResponse> {
+) -> poem::Result<Response> {
     let options = admitted.specific_target().options().clone();
-    let uri = construct_uri(req, &options, true)?;
-    proxy_ws_inner(req, ws, uri.clone(), ctx, options, close_rx)
-        .await
-        .map_err(|error| {
-            // Displayed, not debug-printed: a refused upgrade carries the whole
-            // response, cookies and body included
-            tracing::error!(path = %uri.path(), %error, "WebSocket proxy failed");
-            error
-        })
+    let uri = match construct_uri(req, &options, true) {
+        Ok(uri) => uri,
+        Err(error) => {
+            return Ok(target_failure(
+                req,
+                UpstreamFailure::Configuration,
+                &format!("{error:#}"),
+                Instant::now(),
+            ));
+        }
+    };
+    proxy_ws_inner(req, ws, uri, ctx, options, close_rx).await
+}
+
+/// A target that could not be used: logged here, once, with what an
+/// administrator needs, and answered with a reason that names nothing internal.
+/// The session, user and target are on the surrounding spans.
+fn target_failure(
+    req: &Request,
+    failure: UpstreamFailure,
+    error: &str,
+    started: Instant,
+) -> Response {
+    let reference = Uuid::new_v4();
+    warn!(
+        method = %req.method(),
+        path = %req.original_uri().path(),
+        status = failure.status().as_u16(),
+        stage = failure.stage(),
+        reason = failure.reason(),
+        duration_ms = started.elapsed().as_millis(),
+        %reference,
+        %error,
+        "HTTP target request failed"
+    );
+    failure_page(req, failure.status(), failure.reason(), reference)
+}
+
+/// The target answered a WebSocket upgrade with an ordinary response. Turning
+/// the client away is a refusal; failing with a server error is a fault.
+fn upgrade_refused(req: &Request, target_status: StatusCode, started: Instant) -> Response {
+    const REASON: &str = "The target did not accept the WebSocket connection";
+    let reference = Uuid::new_v4();
+    macro_rules! log {
+        ($level:ident) => {
+            $level!(
+                method = %req.method(),
+                path = %req.original_uri().path(),
+                status = StatusCode::BAD_GATEWAY.as_u16(),
+                target_status = target_status.as_u16(),
+                stage = "upgrade",
+                reason = REASON,
+                duration_ms = started.elapsed().as_millis(),
+                %reference,
+                "HTTP target request failed"
+            )
+        };
+    }
+    if target_status.is_client_error() {
+        log!(info);
+    } else {
+        log!(warn);
+    }
+    failure_page(req, StatusCode::BAD_GATEWAY, REASON, reference)
+}
+
+fn failure_page(req: &Request, status: StatusCode, reason: &str, reference: Uuid) -> Response {
+    let message = format!("{reason} (reference: {reference})");
+    let mut response = if is_navigation_request(req) {
+        internal_page("Could not open the target", &message, None, None)
+            .with_status(status)
+            .into_response()
+    } else {
+        message.with_status(status).into_response()
+    };
+    // The proxy route is outside the security-header middleware
+    insert_security_headers(response.headers_mut());
+    response
 }
 
 /// Remove the username/password from the URL before using it for the Host header
@@ -602,13 +721,20 @@ async fn proxy_ws_inner(
     ctx: &AuthenticatedRequestContext,
     options: TargetHTTPOptions,
     mut close_rx: broadcast::Receiver<()>,
-) -> poem::Result<impl IntoResponse> {
+) -> poem::Result<Response> {
+    let started = Instant::now();
     let keepalive_guard = Data::<&SessionKeepalive>::from_request_without_body(req)
         .await
         .ok()
         .map(|x| x.guard());
 
-    let (authorization_header, uri) = extract_basic_auth(uri)?;
+    let misconfigured =
+        |error: &str| target_failure(req, UpstreamFailure::Configuration, error, started);
+
+    let (authorization_header, uri) = match extract_basic_auth(uri) {
+        Ok(parts) => parts,
+        Err(error) => return Ok(misconfigured(&format!("{error:#}"))),
+    };
     let mut client_request = http::request::Builder::new()
         .uri(uri.clone())
         .header(http::header::CONNECTION, "Upgrade")
@@ -634,26 +760,48 @@ async fn proxy_ws_inner(
     client_request = copy_server_request(req, client_request)?;
     client_request = inject_forwarding_headers(req, ctx, client_request);
     client_request = inject_own_headers(req, client_request).await?;
-    client_request = rewrite_request(client_request, &options)?;
+    client_request = match rewrite_request(client_request, &options) {
+        Ok(request) => request,
+        Err(error) => return Ok(misconfigured(&format!("{error:#}"))),
+    };
 
-    let tls_config = options
-        .tls
-        .client_config()
-        .map_err(poem::error::InternalServerError)?;
+    let tls_config = match options.tls.client_config() {
+        Ok(config) => config,
+        Err(error) => return Ok(misconfigured(&cause_chain(&error))),
+    };
     let connector = Connector::Rustls(Arc::new(tls_config));
+    let client_request = match client_request.body(()) {
+        Ok(request) => request,
+        Err(error) => return Ok(misconfigured(&cause_chain(&error))),
+    };
 
-    let connect = connect_async_tls_with_config(
-        client_request
-            .body(())
-            .map_err(poem::error::InternalServerError)?,
-        None,
-        true,
-        Some(connector),
-    );
-    let (client, client_response) = tokio::select! {
-        result = connect => result.map_err(poem::error::BadGateway)?,
+    let connect = connect_async_tls_with_config(client_request, None, true, Some(connector));
+    let connected = tokio::select! {
+        result = tokio::time::timeout(TARGET_CONNECT_TIMEOUT, connect) => result,
         _ = close_rx.recv() => {
             return Err(poem::Error::from_status(StatusCode::GONE));
+        }
+    };
+    let (client, client_response) = match connected {
+        Ok(Ok(connected)) => connected,
+        Ok(Err(tungstenite::Error::Http(response))) => {
+            return Ok(upgrade_refused(req, response.status(), started));
+        }
+        Ok(Err(error)) => {
+            return Ok(target_failure(
+                req,
+                classify(&error, true, false),
+                &cause_chain(&error),
+                started,
+            ));
+        }
+        Err(elapsed) => {
+            return Ok(target_failure(
+                req,
+                UpstreamFailure::ConnectTimeout,
+                &elapsed.to_string(),
+                started,
+            ));
         }
     };
 
@@ -1069,6 +1217,56 @@ mod tests {
         let logged = log.text();
         assert!(logged.contains("/@warpgate/api/sso/return"), "{logged}");
         assert!(!logged.contains("s3cret"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn a_target_failure_is_logged_once_with_its_stage_and_answered_safely() {
+        let (log, _guard) = Log::capture();
+        let req = Request::builder()
+            .uri(Uri::from_static("/app?token=s3cret"))
+            .header(http::header::ACCEPT, "text/html")
+            .finish();
+
+        let response = target_failure(
+            &req,
+            UpstreamFailure::Refused,
+            "tcp connect error: 10.1.2.3 refused",
+            Instant::now(),
+        );
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let page = response.into_body().into_string().await.unwrap();
+        assert!(page.contains("The target refused the connection"), "{page}");
+        assert!(!page.contains("10.1.2.3"), "{page}");
+
+        let logged = log.text();
+        assert_eq!(
+            logged.matches("HTTP target request failed").count(),
+            1,
+            "{logged}"
+        );
+        for field in [r#"stage="connect""#, "path=/app", "10.1.2.3 refused"] {
+            assert!(logged.contains(field), "{field} missing: {logged}");
+        }
+        assert!(!logged.contains("s3cret"), "{logged}");
+    }
+
+    #[test]
+    fn a_refused_upgrade_is_a_refusal_and_a_failed_one_a_fault() {
+        for (target_status, level) in [
+            (StatusCode::FORBIDDEN, "INFO"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "WARN"),
+        ] {
+            let (log, _guard) = Log::capture();
+            let req = Request::builder().uri(Uri::from_static("/socket")).finish();
+
+            let response = upgrade_refused(&req, target_status, Instant::now());
+
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let logged = log.text();
+            assert!(logged.starts_with(level), "{logged}");
+            assert!(logged.contains(r#"stage="upgrade""#), "{logged}");
+        }
     }
 
     #[test]
