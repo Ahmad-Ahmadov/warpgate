@@ -4,6 +4,7 @@
      * listed is refused, so the form reads as a list of permissions.
      */
     import { type SshControlRules, SshExecMode } from 'admin/lib/api'
+    import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
     import Select from 'ui/Select.svelte'
     import Textarea from 'ui/Textarea.svelte'
@@ -75,6 +76,28 @@
               ])
             : [],
     )
+    /**
+     * Denied commands of one word. Each refuses the program only when nothing
+     * follows it, which is rarely what was meant.
+     */
+    const bareDenied = $derived(
+        rules.exec.mode === SshExecMode.None
+            ? []
+            : linesToList(denied).filter(entry => !/\s/.test(entry)),
+    )
+    function denyAsPrograms() {
+        const moved = new Set(bareDenied)
+        const programs = bareDenied
+            .map(entry => entry.slice(entry.lastIndexOf('/') + 1))
+            .filter(program => program !== '')
+        deniedPrograms = listToLines([
+            ...new Set([...linesToList(deniedPrograms), ...programs]),
+        ])
+        denied = listToLines(
+            linesToList(denied).filter(entry => !moved.has(entry)),
+        )
+    }
+
     /** Some rule is about words and operators, so commands have to be read. */
     const reads = $derived(
         (rules.exec.mode === SshExecMode.List &&
@@ -155,6 +178,11 @@
             A shell runs anything that is typed into it. The command rules below
             only limit commands run on their own, like
             <code>ssh host command</code>.
+            {#if rules.exec.denied?.length || rules.exec.deniedPrograms?.length}
+                What you deny below can still be typed in the shell. To check
+                what is typed, switch the shell off and turn on the restricted
+                console.
+            {/if}
         </Callout>
     {:else}
         <Toggle
@@ -254,8 +282,22 @@
             label="Denied commands"
             rows={2}
             bind:value={denied}
-            hint="One command per line. On a target with a POSIX shell, writing it differently is refused too."
+            hint="Whole command lines, one per line: “systemctl stop nginx” refuses that line, not “systemctl stop sshd”. On a target with a POSIX shell, writing it differently is refused too."
         />
+        {#if bareDenied.length}
+            <Callout tone="warning">
+                As a denied command, <code>{bareDenied[0]}</code> refuses only
+                that word alone: <code>{bareDenied[0]} -f file</code> still runs.
+                To refuse every use of
+                <code>{bareDenied.join(', ')}</code>, deny
+                {bareDenied.length === 1 ? 'it as a program' : 'them as programs'}.
+                {#snippet actions()}
+                    <Button size="compact" onclick={denyAsPrograms}>
+                        Move to denied programs
+                    </Button>
+                {/snippet}
+            </Callout>
+        {/if}
         <Textarea
             label="Denied programs"
             rows={2}

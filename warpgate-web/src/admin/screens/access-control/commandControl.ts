@@ -8,6 +8,7 @@ import {
     SqlStatementKind,
     type SshControlRules,
     SshExecMode,
+    type Target,
 } from 'admin/lib/api'
 
 /** The statement kinds a database policy can allow. */
@@ -245,6 +246,82 @@ export function escapingPrograms(entries: readonly string[]): string[] {
         .map(program => program.slice(program.lastIndexOf('/') + 1))
         .filter(program => RUNS_OTHERS.has(program))
     return [...new Set(found)]
+}
+
+/** What rules would refuse on a target without a POSIX shell, and the way out. */
+export interface PosixShellNeed {
+    refused: string
+    /** What to change in the policy instead of marking the target. */
+    otherwise: string
+}
+
+/**
+ * What these rules would refuse on an SSH target that is not marked as having a
+ * POSIX shell; nothing if they work there as written. Follows
+ * `SshControlRules::decide` on the server.
+ */
+export function posixShellNeed(
+    rules: SshControlRules,
+): PosixShellNeed | undefined {
+    const exec = rules.exec
+    const commands = exec.mode !== SshExecMode.None
+    const scp = !!exec.scpDownload || !!exec.scpUpload
+    const filesOpen =
+        !!rules.sftp &&
+        !rules.sftpReadOnly &&
+        !rules.sftpPaths?.length &&
+        !rules.sftpDeniedPaths?.length
+    // Unless file transfer is unrestricted, nothing that runs is let through.
+    if (!filesOpen) {
+        return rules.shell || commands || scp
+            ? {
+                  refused: 'every shell and command',
+                  otherwise: 'allow file transfer without limits',
+              }
+            : undefined
+    }
+    if (commands && exec.deniedPrograms?.length) {
+        return {
+            refused: 'every command run on its own',
+            otherwise: 'remove the denied programs',
+        }
+    }
+    if (
+        exec.mode === SshExecMode.List &&
+        (exec.patterns?.length || exec.pipes || exec.sequences || exec.sudo)
+    ) {
+        return {
+            refused: 'commands that are not listed word for word',
+            otherwise: 'list each command in full',
+        }
+    }
+    if (exec.mode !== SshExecMode.Any && scp) {
+        return { refused: 'legacy scp', otherwise: 'switch legacy scp off' }
+    }
+    return undefined
+}
+
+/** The SSH targets in a policy's scope that are not marked as POSIX. */
+export function targetsWithoutPosixShell(
+    scope: { targetId?: string; targetGroupId?: string },
+    targets: readonly Target[],
+): Target[] {
+    return targets.filter(
+        target =>
+            target.options.kind === 'Ssh' &&
+            !target.options.posixShell &&
+            (!scope.targetId || target.id === scope.targetId) &&
+            (!scope.targetGroupId || target.groupId === scope.targetGroupId),
+    )
+}
+
+/** A few target names, and how many more there are. */
+export function targetNames(targets: readonly Target[]): string {
+    const names = targets.map(target => target.name).sort()
+    const more = names.length - 3
+    return more > 0
+        ? `${names.slice(0, 3).join(', ')} and ${more} more`
+        : names.join(', ')
 }
 
 /** Who and what a policy covers, one phrase per condition. */

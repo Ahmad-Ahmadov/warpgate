@@ -427,6 +427,9 @@
                                         id: target.id,
                                         groupId: target.groupId,
                                         database: target.options.kind !== 'Ssh',
+                                        posixShell:
+                                            target.options.kind === 'Ssh' &&
+                                            !!target.options.posixShell,
                                     }}
                                 />
                             </Section>

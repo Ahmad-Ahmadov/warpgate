@@ -12,11 +12,18 @@
         appliesToUser,
         modeLabel,
         policyScope,
+        posixShellNeed,
     } from './commandControl'
 
     interface Props {
         /** The target shown: policies for its users are listed. */
-        target?: { id: string; groupId?: string; database: boolean }
+        target?: {
+            id: string
+            groupId?: string
+            database: boolean
+            /** An SSH target's “POSIX shell” switch. */
+            posixShell?: boolean
+        }
         /** The user shown, with the access groups they are in. */
         user?: { id: string; roleIds: string[] }
     }
@@ -74,6 +81,18 @@
                         >
                     </div>
                     <p class="summary">{policy.summary}</p>
+                    {#if target && !target.posixShell && policy.ssh}
+                        {@const need = posixShellNeed(policy.ssh)}
+                        {#if need}
+                            <p class="problem">
+                                {policy.mode === ControlPolicyMode.Monitor
+                                    ? 'Would refuse'
+                                    : 'Refuses'}
+                                {need.refused} here, because this target is not
+                                marked as having a POSIX shell.
+                            </p>
+                        {/if}
+                    {/if}
                 </li>
             {/each}
         </ul>
@@ -111,6 +130,12 @@
     .summary {
         margin: var(--wg-space-xs) 0 0;
         color: var(--wg-text-muted);
+    }
+
+    .problem {
+        margin: var(--wg-space-xs) 0 0;
+        font: var(--wg-text-label-md);
+        color: var(--wg-error);
     }
 
     .hint {
