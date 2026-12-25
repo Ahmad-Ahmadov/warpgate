@@ -4,6 +4,7 @@ mod approval_gate;
 mod catchall;
 mod client_cache;
 mod common;
+mod exchange_log;
 mod middleware;
 mod path_matcher;
 pub mod proxy;

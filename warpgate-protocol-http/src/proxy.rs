@@ -17,7 +17,7 @@ use poem::web::websocket::WebSocket;
 use poem::{Body, FromRequest, IntoResponse, Request, Response};
 use tokio::sync::broadcast;
 use tokio_tungstenite::{Connector, connect_async_tls_with_config, tungstenite};
-use tracing::{Instrument, debug, error, info, warn};
+use tracing::{Instrument, debug, info, warn};
 use url::{Url, form_urlencoded};
 use uuid::Uuid;
 use warpgate_common::helpers::websocket::pump_websocket;
@@ -27,7 +27,6 @@ use warpgate_common::http_headers::{
 use warpgate_common::{TargetHTTPOptions, WarpgateError, try_block};
 use warpgate_common_http::ext::is_navigation_request;
 use warpgate_common_http::internal_page::internal_page;
-use warpgate_common_http::logging::{get_client_ip, log_request_result};
 use warpgate_common_http::upstream::{UpstreamFailure, cause_chain, classify, classify_reqwest};
 use warpgate_common_http::{
     AuthenticatedRequestContext, SessionAuthorization, SessionKeepalive, SessionKeepaliveGuard,
@@ -40,6 +39,7 @@ use warpgate_web::lookup_built_file;
 
 use crate::client_cache::{HttpClientCache, TARGET_CONNECT_TIMEOUT, build_client};
 use crate::common::{SESSION_COOKIE_NAME, SessionExt};
+use crate::exchange_log::{ResponseLog, Tunnel, TunnelEnd, Waiting};
 
 /// Injecting the embedded UI needs the whole page in memory. A larger page is
 /// passed through unmodified.
@@ -455,12 +455,21 @@ pub async fn proxy_normal_request(
         }
     };
 
+    let waiting = Waiting::new(req, started);
     let client_response = tokio::select! {
         result = client.execute(client_request) => result,
         _ = close_rx.recv() => {
+            waiting.over();
+            info!(
+                method = %req.method(),
+                path = %req.original_uri().path(),
+                reason = "the session was closed",
+                "HTTP request cut off"
+            );
             return Err(poem::Error::from_status(StatusCode::GONE));
         }
     };
+    waiting.over();
     let client_response = match client_response {
         Ok(response) => response,
         Err(error) => {
@@ -474,7 +483,7 @@ pub async fn proxy_normal_request(
             ));
         }
     };
-    let status = client_response.status();
+    let log = ResponseLog::new(req, client_response.status(), started);
 
     let mut response: Response = "".into();
 
@@ -500,6 +509,7 @@ pub async fn proxy_normal_request(
         embed_ui,
         close_rx,
         keepalive_guard,
+        log,
     )
     .await
     {
@@ -515,13 +525,6 @@ pub async fn proxy_normal_request(
         ));
     }
 
-    log_request_result(
-        req.method(),
-        req.original_uri(),
-        get_client_ip(req, ctx.services()).await.as_deref(),
-        status,
-    );
-
     rewrite_response(&mut response, &options, &uri)?;
     Ok(response)
 }
@@ -532,6 +535,7 @@ async fn copy_client_body(
     embed_ui: bool,
     close_rx: broadcast::Receiver<()>,
     keepalive_guard: Option<SessionKeepaliveGuard>,
+    mut log: ResponseLog,
 ) -> Result<()> {
     let body = if embed_ui {
         buffer_response(client_response, MAX_EMBED_PAGE_BYTES)
@@ -541,19 +545,29 @@ async fn copy_client_body(
         UpstreamBody::Streamed(client_response.bytes_stream().boxed())
     };
     let body = match body {
-        UpstreamBody::Buffered(page) => return embed_ui_into_page(&page, response),
+        UpstreamBody::Buffered(page) => {
+            log.add(page.len());
+            return embed_ui_into_page(&page, response);
+        }
         UpstreamBody::Streamed(body) => {
             body.map_err(|error| std::io::Error::other(error.without_url()))
         }
     };
     let guarded = futures::stream::unfold(
-        (body, close_rx, keepalive_guard),
-        |(mut body, mut close_rx, keepalive_guard)| async move {
+        (body, close_rx, keepalive_guard, log),
+        |(mut body, mut close_rx, keepalive_guard, mut log)| async move {
             tokio::select! {
                 item = body.next() => item.map(|item| {
-                    (item, (body, close_rx, keepalive_guard))
+                    match &item {
+                        Ok(chunk) => log.add(chunk.len()),
+                        Err(error) => log.target_failed(error),
+                    }
+                    (item, (body, close_rx, keepalive_guard, log))
                 }),
-                _ = close_rx.recv() => None,
+                _ = close_rx.recv() => {
+                    log.session_closed();
+                    None
+                }
             }
         },
     );
@@ -805,73 +819,56 @@ async fn proxy_ws_inner(
         }
     };
 
-    tracing::info!(
-        status = %client_response.status(),
-        path = %uri.path(),
-        "WebSocket opened"
-    );
+    let path = req.original_uri().path().to_owned();
+    info!(status = client_response.status().as_u16(), %path, "WebSocket opened");
 
     // poem drives the upgraded stream after this handler has returned, so the
     // request span is carried over explicitly; the database log layer keeps
     // only events that fall under a session span.
     let span = tracing::Span::current();
     let mut response = ws
-        .on_upgrade(|socket| {
+        .on_upgrade(move |socket| {
             async move {
                 let (client_sink, client_source) = client.split();
                 let (server_sink, server_source) = socket.split();
 
-                if let Err(error) = {
-                    let mut server_to_client =
-                        tokio::spawn(pump_websocket(server_source, client_sink, |msg| {
-                            Box::pin(async { anyhow::Ok(msg) })
-                        }));
-
-                    let mut client_to_server =
-                        tokio::spawn(pump_websocket(client_source, server_sink, |msg| {
-                            Box::pin(async { anyhow::Ok(msg) })
-                        }));
-
-                    let (server_finished, pump_result): (
-                        bool,
-                        Option<Result<anyhow::Result<()>, tokio::task::JoinError>>,
-                    ) = tokio::select! {
-                        result = &mut server_to_client => {
-                            (true, Some(result))
-                        }
-                        result = &mut client_to_server => {
-                            (false, Some(result))
-                        }
-                        _ = close_rx.recv() => {
-                            (false, None)
-                        }
-                    };
-
-                    match pump_result {
-                        Some(result) if server_finished => {
-                            client_to_server.abort();
-                            let _ = client_to_server.await;
-                            result.context("server-to-client WebSocket pump task failed")??;
-                        }
-                        Some(result) => {
-                            server_to_client.abort();
-                            let _ = server_to_client.await;
-                            result.context("client-to-server WebSocket pump task failed")??;
-                        }
-                        None => {
-                            debug!("Closing WebSocket stream after HTTP session ended");
-                            server_to_client.abort();
-                            client_to_server.abort();
-                            let _ = server_to_client.await;
-                            let _ = client_to_server.await;
-                        }
+                let tunnel = Arc::new(Tunnel::default());
+                let mut upstream = tokio::spawn(pump_websocket(server_source, client_sink, {
+                    let tunnel = tunnel.clone();
+                    move |msg: tungstenite::Message| {
+                        tunnel.client_sent(&msg);
+                        Box::pin(async { anyhow::Ok(msg) })
                     }
-                    debug!("Closing Websocket stream");
+                }));
+                let mut downstream = tokio::spawn(pump_websocket(client_source, server_sink, {
+                    let tunnel = tunnel.clone();
+                    move |msg: tungstenite::Message| {
+                        tunnel.target_sent(&msg);
+                        Box::pin(async { anyhow::Ok(msg) })
+                    }
+                }));
 
-                    Ok::<_, anyhow::Error>(())
-                } {
-                    error!(?error, "Websocket stream error");
+                let (upstream_done, downstream_done, finished) = tokio::select! {
+                    result = &mut upstream => (true, false, Some(result)),
+                    result = &mut downstream => (false, true, Some(result)),
+                    _ = close_rx.recv() => (false, false, None),
+                };
+                if !upstream_done {
+                    upstream.abort();
+                    let _ = upstream.await;
                 }
+                if !downstream_done {
+                    downstream.abort();
+                    let _ = downstream.await;
+                }
+
+                let end = match finished {
+                    None => TunnelEnd::SessionClosed,
+                    Some(Ok(Ok(()))) => TunnelEnd::Finished,
+                    Some(Ok(Err(error))) => TunnelEnd::Failed(error),
+                    Some(Err(error)) => TunnelEnd::Failed(error.into()),
+                };
+                tunnel.log_closed(&path, started, end);
 
                 drop(keepalive_guard);
 
@@ -1052,7 +1049,8 @@ mod tests {
         let mut response: Response = "".into();
         copy_client_response(&upstream, &mut response);
         let (_close_tx, close_rx) = broadcast::channel(1);
-        copy_client_body(upstream, &mut response, true, close_rx, None)
+        let log = ResponseLog::new(&Request::default(), StatusCode::OK, Instant::now());
+        copy_client_body(upstream, &mut response, true, close_rx, None, log)
             .await
             .unwrap();
 
