@@ -194,6 +194,9 @@ pub enum SqlRefusal {
     Database(String),
     Setting(String),
     Copy,
+    /// Shows what other connections and databases are doing, which a list of databases
+    /// or tables cannot narrow.
+    ServerWide,
 }
 
 impl fmt::Display for SqlRefusal {
@@ -208,14 +211,17 @@ impl fmt::Display for SqlRefusal {
             Self::Database(name) => write!(f, "the database {name} is not allowed"),
             Self::Setting(name) => write!(f, "the setting {name} may not be changed"),
             Self::Copy => f.write_str("this COPY is not allowed"),
+            Self::ServerWide => {
+                f.write_str("it shows what other connections and databases are doing")
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
-    /// A bare word, in lower case.
-    Word(String),
+    /// A bare word: in lower case, and as written.
+    Word(String, String),
     /// A quoted identifier, as written.
     Name(String),
     Text(String),
@@ -226,7 +232,15 @@ enum Token {
 impl Token {
     fn name(&self) -> Option<&str> {
         match self {
-            Self::Word(name) | Self::Name(name) => Some(name),
+            Self::Word(name, _) | Self::Name(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The name with its case, which MySQL tells databases apart by.
+    fn written(&self) -> Option<&str> {
+        match self {
+            Self::Word(_, name) | Self::Name(name) => Some(name),
             _ => None,
         }
     }
@@ -376,7 +390,7 @@ impl Lexer {
 
     /// Whether the last token is a name with nothing after it.
     fn directly_follows_name(&self, tokens: &[Token]) -> bool {
-        matches!(tokens.last(), Some(Token::Word(_) | Token::Name(_)))
+        matches!(tokens.last(), Some(Token::Word(..) | Token::Name(_)))
             && self
                 .at
                 .checked_sub(1)
@@ -423,20 +437,23 @@ impl Lexer {
         let pg = self.dialect == SqlDialect::Postgres;
         let start = self.at;
         self.skip_while(is_name_char);
-        let word = self
+        let written = self
             .chars
             .iter()
             .skip(start)
             .take(self.at - start)
-            .collect::<String>()
-            .to_lowercase();
+            .collect::<String>();
+        let word = written.to_lowercase();
         Ok(match (word.as_str(), self.peek(0)) {
             ("e", Some('\'')) if pg => Token::Text(self.quoted('\'', true)?),
             ("u", Some('&')) if pg && matches!(self.peek(1), Some('\'' | '"')) => {
                 return Err(SqlRefusal::Unreadable("U& escapes are not allowed"));
             }
             ("b" | "x" | "n", Some('\'')) => Token::Text(self.quoted('\'', !pg)?),
-            _ => Token::Word(identifier(word, self.dialect)),
+            _ => Token::Word(
+                identifier(word, self.dialect),
+                identifier(written, self.dialect),
+            ),
         })
     }
 
@@ -516,7 +533,7 @@ impl Lexer {
 
 fn word(tokens: &[Token], at: usize) -> Option<&str> {
     match tokens.get(at) {
-        Some(Token::Word(word)) => Some(word),
+        Some(Token::Word(word, _)) => Some(word),
         _ => None,
     }
 }
@@ -859,7 +876,7 @@ const EXPLAINED: &[&str] = &[
 ];
 
 fn is_word(token: &Token, expected: &str) -> bool {
-    matches!(token, Token::Word(word) if word == expected)
+    matches!(token, Token::Word(word, _) if word == expected)
 }
 
 /// Whether what follows the first word of a transaction statement only says how the
@@ -896,14 +913,14 @@ fn plain_transaction(first: &str, rest: &[Token]) -> bool {
     };
     if !named {
         return rest.iter().all(|token| match token {
-            Token::Word(word) => MODIFIERS.contains(&word.as_str()),
+            Token::Word(word, _) => MODIFIERS.contains(&word.as_str()),
             Token::Symbol(symbol) => *symbol == ',',
             _ => false,
         });
     }
     let before_name = ["work", "transaction", "to", "savepoint", "prepared"];
     rest.split_last().is_some_and(|(name, before)| {
-        matches!(name, Token::Word(_) | Token::Name(_) | Token::Text(_))
+        matches!(name, Token::Word(..) | Token::Name(_) | Token::Text(_))
             && before
                 .iter()
                 .all(|token| before_name.iter().any(|word| is_word(token, word)))
@@ -976,6 +993,16 @@ fn changes_permissions(first: &str, rest: &[Token]) -> bool {
     }
 }
 
+/// Whether what follows `SHOW` is the server's change log, the state of its engines or
+/// the queries of every connection.
+fn shows_server_wide(rest: &[Token]) -> bool {
+    let at = usize::from(word(rest, 0) == Some("full"));
+    matches!(
+        word(rest, at),
+        Some("binlog" | "relaylog" | "engine" | "processlist")
+    )
+}
+
 /// What follows `EXPLAIN` and its options.
 fn explained(mut tokens: &[Token]) -> &[Token] {
     const OPTIONS: &[&str] = &[
@@ -1012,7 +1039,9 @@ fn keeps_encoding(tokens: &[Token]) -> bool {
         .iter()
         .filter(|token| **token != Token::Symbol('='))
         .map(|token| match token {
-            Token::Word(word) | Token::Name(word) | Token::Text(word) => Some(word.to_lowercase()),
+            Token::Word(word, _) | Token::Name(word) | Token::Text(word) => {
+                Some(word.to_lowercase())
+            }
             _ => None,
         })
         .collect::<Option<Vec<_>>>()
@@ -1219,7 +1248,9 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "abs",
     "acos",
     "adddate",
+    "addtime",
     "age",
+    "any_value",
     "array_agg",
     "array_append",
     "array_cat",
@@ -1234,7 +1265,10 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "atan2",
     "avg",
     "bernoulli",
+    "bin",
+    "bit_and",
     "bit_length",
+    "bit_or",
     "bool_and",
     "bool_or",
     "btrim",
@@ -1253,12 +1287,14 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "concat",
     "concat_ws",
     "connection_id",
+    "conv",
     "convert",
     "corr",
     "cos",
     "count",
     "covar_pop",
     "covar_samp",
+    "crc32",
     "cume_dist",
     "curdate",
     "current_database",
@@ -1277,6 +1313,7 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "date_trunc",
     "datediff",
     "day",
+    "dayname",
     "dayofmonth",
     "dayofweek",
     "dayofyear",
@@ -1284,6 +1321,7 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "degrees",
     "dense_rank",
     "div",
+    "elt",
     "encode",
     "every",
     "exp",
@@ -1295,6 +1333,8 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "format",
     "format_type",
     "found_rows",
+    "from_base64",
+    "from_days",
     "from_unixtime",
     "generate_series",
     "generate_subscripts",
@@ -1315,9 +1355,11 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "json_array_elements",
     "json_array_elements_text",
     "json_array_length",
+    "json_arrayagg",
     "json_build_array",
     "json_build_object",
     "json_contains",
+    "json_contains_path",
     "json_each",
     "json_each_text",
     "json_extract",
@@ -1328,9 +1370,13 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "json_object",
     "json_object_agg",
     "json_object_keys",
+    "json_objectagg",
+    "json_search",
     "json_to_record",
+    "json_type",
     "json_typeof",
     "json_unquote",
+    "json_valid",
     "jsonb_agg",
     "jsonb_array_elements",
     "jsonb_array_elements_text",
@@ -1381,11 +1427,13 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "mod",
     "mode",
     "month",
+    "monthname",
     "now",
     "nth_value",
     "ntile",
     "nullif",
     "obj_description",
+    "oct",
     "octet_length",
     "percent_rank",
     "percentile_cont",
@@ -1429,6 +1477,7 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "rpad",
     "rtrim",
     "schema",
+    "sec_to_time",
     "second",
     "session_user",
     "sha1",
@@ -1451,13 +1500,20 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "subdate",
     "substr",
     "substring",
+    "substring_index",
+    "subtime",
     "sum",
     "system",
     "tan",
     "time",
+    "time_to_sec",
+    "timediff",
+    "timestampadd",
     "timestampdiff",
+    "to_base64",
     "to_char",
     "to_date",
+    "to_days",
     "to_hex",
     "to_json",
     "to_jsonb",
@@ -1474,13 +1530,20 @@ const SAFE_FUNCTIONS: &[&str] = &[
     "unnest",
     "upper",
     "user",
+    "utc_date",
+    "utc_time",
+    "utc_timestamp",
+    "uuid",
     "var_pop",
     "var_samp",
     "variance",
     "version",
     "week",
+    "weekday",
+    "weekofyear",
     "width_bucket",
     "year",
+    "yearweek",
 ];
 
 impl DatabaseControlRules {
@@ -1588,7 +1651,7 @@ impl DatabaseControlRules {
             "describe" | "desc" if !pg => {
                 let table = match rest.first() {
                     Some(Token::Name(_)) => true,
-                    Some(Token::Word(word)) => !EXPLAINED.contains(&word.as_str()),
+                    Some(Token::Word(word, _)) => !EXPLAINED.contains(&word.as_str()),
                     _ => false,
                 };
                 if !table {
@@ -1692,12 +1755,18 @@ impl DatabaseControlRules {
         }
         if !pg {
             if first == "use"
-                && let Some(name) = rest.first().and_then(Token::name)
+                && let Some(name) = rest.first().and_then(Token::written)
                 && !self.allows_selecting(name, dialect)
             {
                 return Err(SqlRefusal::Database(name.to_owned()));
             }
             self.check_databases(tokens, first)?;
+            if (!self.databases.is_empty() || !self.tables.deny.is_empty())
+                && first == "show"
+                && shows_server_wide(rest)
+            {
+                return Err(SqlRefusal::ServerWide);
+            }
         }
         self.check_functions(tokens, first)?;
         self.check_tables(tokens)
@@ -1768,8 +1837,8 @@ impl DatabaseControlRules {
                 Err(SqlRefusal::Database(name.to_owned()))
             }
         };
-        // Quoted names keep their case; bare ones are compared as lowered by the lexer.
-        let name_at = |at: usize| tokens.get(at).and_then(Token::name);
+        // Databases are told apart by case, so names are compared as written.
+        let name_at = |at: usize| tokens.get(at).and_then(Token::written);
         if first == "use"
             && let Some(name) = name_at(1)
         {
@@ -1810,14 +1879,31 @@ impl DatabaseControlRules {
                                 .any(|function| name.eq_ignore_ascii_case(function))
                         }))
             });
-            let database = match chain.as_slice() {
-                [database, _, _, ..] => Some(*database),
-                [database, _] if table || sequence || symbol(tokens, next, '(') => Some(*database),
-                [database] if wildcard && table => Some(*database),
+            let database = match chain.len() {
+                3.. => name_at(at),
+                2 if table || sequence || symbol(tokens, next, '(') => name_at(at),
+                1 if wildcard && table => name_at(at),
                 _ => None,
             };
             if let Some(database) = database.filter(|_| !variable) {
                 named(database)?;
+            }
+            // The catalogue is open to every connection, but these of its tables hold
+            // what other connections are running.
+            let of_others = |name: &str| {
+                ["processlist", "innodb_trx"]
+                    .iter()
+                    .any(|listed| name.eq_ignore_ascii_case(listed))
+            };
+            let others_queries = match chain.as_slice() {
+                [database, name, ..] => {
+                    database.eq_ignore_ascii_case("information_schema") && of_others(name)
+                }
+                [name] => table && of_others(name),
+                [] => false,
+            };
+            if others_queries {
+                return Err(SqlRefusal::ServerWide);
             }
             at = next;
         }
@@ -1829,11 +1915,11 @@ impl DatabaseControlRules {
                     continue;
                 }
                 let (chain, _) = chain_at(tokens, at + 1);
-                match chain.as_slice() {
+                if let Some(name) = name_at(at + 1)
                     // `SHOW COLUMNS FROM table FROM database`
-                    [name] if lists || seen > 0 => named(name)?,
-                    [database, _, ..] => named(database)?,
-                    _ => {}
+                    && (chain.len() > 1 || lists || seen > 0)
+                {
+                    named(name)?;
                 }
                 seen += 1;
             }
@@ -1889,7 +1975,7 @@ impl DatabaseControlRules {
                 start -= 2;
             }
             let keyword =
-                chain.len() == 1 && matches!(token, Token::Word(_)) && KEYWORDS.contains(&name);
+                chain.len() == 1 && matches!(token, Token::Word(..)) && KEYWORDS.contains(&name);
             if keyword || ctes.contains(&at) {
                 continue;
             }
@@ -1938,13 +2024,19 @@ impl DatabaseControlRules {
                 at += 1;
                 continue;
             }
+            // `SHOW TABLES FROM database` names a database on its own.
+            let listed = word(tokens, 0) == Some("show")
+                && at
+                    .checked_sub(1)
+                    .is_some_and(|before| matches!(word(tokens, before), Some("from" | "in")));
             at = next;
             let chain = chain.iter().map(|p| p.to_lowercase()).collect::<Vec<_>>();
             for entry in &self.tables.deny {
                 let denied = entry.to_lowercase();
                 let hit = match denied.split_once('.') {
                     Some((schema, "*")) => {
-                        chain.len() > 1 && chain.iter().any(|part| part.as_str() == schema)
+                        (chain.len() > 1 || listed)
+                            && chain.iter().any(|part| part.as_str() == schema)
                     }
                     // Unqualified, the server may resolve it to the denied one.
                     Some((schema, table)) => {
@@ -2435,6 +2527,73 @@ mod tests {
         ] {
             assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
         }
+    }
+
+    #[test]
+    fn mysql_database_names_keep_their_case() {
+        let mut rules = reading();
+        rules.databases = vec!["Sales".into()];
+        for sql in [
+            "select * from Sales.t",
+            "use Sales",
+            "show tables from Sales",
+            "show columns from t from Sales",
+        ] {
+            assert_eq!(rules.check(sql, MySql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "select * from sales.t",
+            "use SALES",
+            "show tables from sales",
+        ] {
+            assert!(rules.check(sql, MySql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_limits_cover_what_the_server_shows_of_others() {
+        let mut named = reading();
+        named.databases = vec!["app".into()];
+        let mut denied = reading();
+        denied.tables.deny = vec!["hr.*".into()];
+        for sql in [
+            "show binlog events",
+            "show relaylog events",
+            "show engine innodb status",
+            "show processlist",
+            "show full processlist",
+        ] {
+            assert_eq!(reading().check(sql, MySql), Ok(()), "{sql}");
+            assert!(named.check(sql, MySql).is_err(), "{sql}");
+            assert!(denied.check(sql, MySql).is_err(), "{sql}");
+        }
+        for sql in [
+            "select * from information_schema.processlist",
+            "select * from information_schema.innodb_trx",
+        ] {
+            assert!(named.check(sql, MySql).is_err(), "{sql}");
+        }
+        for sql in [
+            "show table status where engine = 'InnoDB'",
+            "show engines",
+            "select * from app.processlist",
+        ] {
+            assert_eq!(named.check(sql, MySql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "show tables from hr",
+            "show columns from salaries from hr",
+            "show index from salaries in hr",
+        ] {
+            assert!(denied.check(sql, MySql).is_err(), "{sql}");
+        }
+        assert_eq!(
+            reading().check(
+                "select substring_index('a.b', '.', 1), monthname(now()), to_base64('x')",
+                MySql,
+            ),
+            Ok(())
+        );
     }
 
     #[test]
