@@ -139,11 +139,25 @@ fn without_privilege(words: &[String]) -> (bool, &[String]) {
 }
 
 /// Whether running `words` is running the `denied` command. One denied on its own is denied
-/// under sudo as well; one denied under sudo stays allowed without it.
+/// under sudo as well; one denied under sudo stays allowed without it. The program is told
+/// apart by its basename, as `denied_programs` and the privileged-program list already are, so
+/// writing it by another path does not get past it.
 fn same_command(denied: &[String], words: &[String]) -> bool {
     let (denied_under_sudo, denied) = without_privilege(denied);
     let (under_sudo, words) = without_privilege(words);
-    denied == words && (under_sudo || !denied_under_sudo)
+    same_program_and_arguments(denied, words) && (under_sudo || !denied_under_sudo)
+}
+
+/// Whether `words` names the same program as `denied`, by its basename, with the same
+/// arguments after it.
+fn same_program_and_arguments(denied: &[String], words: &[String]) -> bool {
+    match (denied.split_first(), words.split_first()) {
+        (Some((denied_program, denied_rest)), Some((program, rest))) => {
+            basename(denied_program) == basename(program) && denied_rest == rest
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Whether what runs as another user cannot be told from `words`: `su`, which is a shell,
@@ -1311,6 +1325,11 @@ mod tests {
             "sudo halt",
             "doas reboot",
             "/bin/sudo -n reboot",
+            // The same program by another path is still the denied one.
+            "/sbin/reboot",
+            "/usr/sbin/reboot",
+            "/usr/bin/systemctl stop nginx",
+            "sudo -n /usr/bin/halt",
         ] {
             assert_eq!(
                 exec.decide(command, true),
