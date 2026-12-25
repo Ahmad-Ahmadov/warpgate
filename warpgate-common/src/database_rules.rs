@@ -1096,17 +1096,100 @@ const CATALOGUE_TABLES: &[&str] = &[
     "views",
 ];
 
+/// PostgreSQL's catalogue relations that describe objects and settings, or this session.
+/// These stay open under a limit; no other `pg_` relation does.
+const CATALOGUE_RELATIONS: &[&str] = &[
+    "pg_aggregate",
+    "pg_am",
+    "pg_amop",
+    "pg_amproc",
+    "pg_attrdef",
+    "pg_attribute",
+    "pg_auth_members",
+    "pg_available_extension_versions",
+    "pg_available_extensions",
+    "pg_cast",
+    "pg_class",
+    "pg_collation",
+    "pg_constraint",
+    "pg_conversion",
+    "pg_cursors",
+    "pg_database",
+    "pg_db_role_setting",
+    "pg_default_acl",
+    "pg_depend",
+    "pg_description",
+    "pg_enum",
+    "pg_event_trigger",
+    "pg_extension",
+    "pg_foreign_data_wrapper",
+    "pg_foreign_server",
+    "pg_foreign_table",
+    "pg_group",
+    "pg_index",
+    "pg_indexes",
+    "pg_inherits",
+    "pg_init_privs",
+    "pg_language",
+    "pg_largeobject_metadata",
+    "pg_matviews",
+    "pg_namespace",
+    "pg_opclass",
+    "pg_operator",
+    "pg_opfamily",
+    "pg_partitioned_table",
+    "pg_policies",
+    "pg_policy",
+    "pg_prepared_statements",
+    "pg_proc",
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+    "pg_publication_tables",
+    "pg_range",
+    "pg_rewrite",
+    "pg_roles",
+    "pg_rules",
+    "pg_seclabel",
+    "pg_seclabels",
+    "pg_sequence",
+    "pg_sequences",
+    "pg_settings",
+    "pg_shdepend",
+    "pg_shdescription",
+    "pg_shseclabel",
+    "pg_statistic_ext",
+    "pg_tables",
+    "pg_tablespace",
+    "pg_timezone_abbrevs",
+    "pg_timezone_names",
+    "pg_transform",
+    "pg_trigger",
+    "pg_ts_config",
+    "pg_ts_config_map",
+    "pg_ts_dict",
+    "pg_ts_parser",
+    "pg_ts_template",
+    "pg_type",
+    "pg_user",
+    "pg_views",
+];
+
 /// PostgreSQL relations and functions that show what other sessions run, values from tables
-/// kept as statistics, or stored passwords.
-const SERVER_VIEWS: &[&str] = &[
+/// kept as statistics, or stored passwords. Refused wherever they are named, so that a
+/// function is too when any function is allowed.
+const SERVER_DATA: &[&str] = &[
+    "_pg_user_mappings",
     "pg_authid",
+    "pg_get_replication_slots",
     "pg_largeobject",
+    "pg_lock_status",
     "pg_locks",
+    "pg_prepared_xact",
     "pg_prepared_xacts",
     "pg_shadow",
+    "pg_show_all_file_settings",
     "pg_stat_activity",
-    "pg_stat_get_activity",
-    "pg_stat_get_backend_activity",
     "pg_stat_replication",
     "pg_stat_statements",
     "pg_statistic",
@@ -1119,6 +1202,26 @@ const SERVER_VIEWS: &[&str] = &[
     "pg_user_mappings",
     "user_mapping_options",
 ];
+
+/// Whether a PostgreSQL name is that of server data, the functions behind the statistics
+/// views included.
+fn shows_server_data(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("pg_stat_get_") || SERVER_DATA.contains(&name.as_str())
+}
+
+/// Whether a PostgreSQL relation, written after this schema if after any, is one of the
+/// server's that is not known to be open.
+fn closed_relation(schema: Option<&str>, relation: &str) -> bool {
+    let relation = relation.to_ascii_lowercase();
+    let of_server = schema.is_none_or(|schema| {
+        let schema = schema.to_ascii_lowercase();
+        schema == "information_schema" || schema.starts_with("pg_")
+    });
+    of_server
+        && (relation.starts_with("pg_") || relation.starts_with("_pg_"))
+        && !CATALOGUE_RELATIONS.contains(&relation.as_str())
+}
 
 /// Which of MySQL's own schemas a name stands for. Letters the server might read as ASCII
 /// ones count as those, the dot that lower-casing `İ` leaves behind included.
@@ -1708,14 +1811,13 @@ impl DatabaseControlRules {
     /// need not be listed as a database, but a deny entry for it counts.
     pub fn allows_selecting(&self, name: &str, dialect: SqlDialect) -> bool {
         let mysql = dialect == SqlDialect::MySql;
-        let catalogue = mysql && name.eq_ignore_ascii_case("information_schema");
         let wholly_denied = mysql
             && self.tables.deny.iter().any(|entry| {
                 entry.split_once('.').is_some_and(|(database, table)| {
                     table == "*" && database.to_lowercase() == name.to_lowercase()
                 })
             });
-        (catalogue || self.allows_database(name))
+        self.allows_database(name)
             && !wholly_denied
             // Or names written without it would reach the server's own tables.
             && !(mysql && self.closes_schema(name))
@@ -2071,11 +2173,11 @@ impl DatabaseControlRules {
             let (chain, next) = chain_at(tokens, at);
             if let [schema, name, ..] = chain.as_slice() {
                 let closed = if server_schema(schema) == Some("information_schema") {
-                    // Wherever it stands, and only the tables that describe objects.
-                    self.closes_schema(schema)
-                        && !CATALOGUE_TABLES
-                            .iter()
-                            .any(|open| name.eq_ignore_ascii_case(open))
+                    // Wherever it stands, listed or not: only the tables that describe
+                    // objects.
+                    !CATALOGUE_TABLES
+                        .iter()
+                        .any(|open| name.eq_ignore_ascii_case(open))
                 } else {
                     (tables.get(at).copied().unwrap_or(true) || symbol(tokens, next, '('))
                         && self.closes_schema(schema)
@@ -2089,30 +2191,44 @@ impl DatabaseControlRules {
         Ok(())
     }
 
-    /// The PostgreSQL side of the same. Its catalogue is one schema that every client
-    /// reads, so what is refused is named.
+    /// The PostgreSQL side of the same. Every client reads its catalogue, so the relations
+    /// that describe objects stay open. A name that is followed by a bracket is a function,
+    /// which the function rules decide on as well.
     fn check_server_views(&self, tokens: &[Token]) -> Result<(), SqlRefusal> {
-        let shows = tokens.iter().filter_map(Token::name).any(|name| {
-            SERVER_VIEWS
-                .iter()
-                .any(|view| name.eq_ignore_ascii_case(view))
-        });
-        if self.limited() && shows {
+        if !self.limited() {
+            return Ok(());
+        }
+        if tokens.iter().filter_map(Token::name).any(shows_server_data) {
             return Err(SqlRefusal::ServerWide);
+        }
+        let tables = table_positions(tokens);
+        let mut at = 0;
+        while at < tokens.len() {
+            let (chain, next) = chain_at(tokens, at);
+            if let Some((relation, qualifiers)) = chain.split_last()
+                && tables.get(at).copied().unwrap_or(true)
+                && !symbol(tokens, next, '(')
+                && closed_relation(qualifiers.last().copied(), relation)
+            {
+                return Err(SqlRefusal::ServerWide);
+            }
+            at = next.max(at + 1);
         }
         Ok(())
     }
 
-    /// Under a limit, MySQL's own schemas are closed unless the list of databases names
-    /// them: without that they are not selected, so that no name written without its schema
-    /// reaches them.
+    /// Under a limit, MySQL's own schemas are closed: `information_schema` always, so that
+    /// it is never selected and no name written without it reaches its other tables, and
+    /// the rest unless the list of databases names them.
     fn closes_schema(&self, name: &str) -> bool {
         self.limited()
-            && server_schema(name).is_some()
-            && !self
-                .databases
-                .iter()
-                .any(|listed| listed.eq_ignore_ascii_case(name))
+            && server_schema(name).is_some_and(|schema| {
+                schema == "information_schema"
+                    || !self
+                        .databases
+                        .iter()
+                        .any(|listed| listed.eq_ignore_ascii_case(name))
+            })
     }
 
     fn check_functions(&self, tokens: &[Token], first: &str) -> Result<(), SqlRefusal> {
@@ -2558,14 +2674,20 @@ mod tests {
         // A PostgreSQL database is not the schema of the same name.
         assert!(rules.allows_selecting("hr", Postgres));
 
-        // Under a limit the catalogue is selected only when listed, and denying it counts.
-        rules.databases = vec!["app".into()];
-        assert!(!rules.allows_selecting("information_schema", MySql));
-        rules.databases.push("information_schema".into());
-        assert!(rules.allows_selecting("information_schema", MySql));
-        rules.tables.deny = vec!["information_schema.*".into()];
+        // Under a limit the catalogue is not selected, listed or not. Its tables that
+        // describe objects are read by their full names, and denying it counts.
+        rules.databases = vec!["app".into(), "information_schema".into()];
         assert!(!rules.allows_selecting("information_schema", MySql));
         assert!(rules.check("use information_schema", MySql).is_err());
+        let tables = "select * from information_schema.tables";
+        assert_eq!(rules.check(tables, MySql), Ok(()));
+        assert!(
+            rules
+                .check("select * from information_schema.processlist", MySql)
+                .is_err()
+        );
+        rules.tables.deny = vec!["information_schema.*".into()];
+        assert!(rules.check(tables, MySql).is_err());
     }
 
     #[test]
@@ -2808,14 +2930,29 @@ mod tests {
             "select most_common_vals from pg_catalog.pg_stats",
             "select * from \"pg_shadow\"",
             "table pg_stat_statements",
+            "select * from pg_stat_wal_receiver",
+            "select * from information_schema._pg_user_mappings",
+            "select * from pg_toast.pg_toast_16385",
+            "select c.relname from pg_class c, pg_file_settings",
         ] {
             assert_eq!(reading().check(sql, Postgres), Ok(()), "{sql}");
             assert!(named.check(sql, Postgres).is_err(), "{sql}");
             assert!(denied.check(sql, Postgres).is_err(), "{sql}");
         }
+        // Any function allowed is not one that reads the server's own data.
+        let mut any = denied.clone();
+        any.functions.mode = SqlFunctionMode::Any;
+        for sql in [
+            "select * from pg_lock_status()",
+            "select pg_stat_get_wal_senders()",
+        ] {
+            assert!(any.check(sql, Postgres).is_err(), "{sql}");
+        }
         for sql in [
             "select relname from pg_catalog.pg_class",
             "select * from information_schema.tables",
+            "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace",
+            "select pg_id from public.pg_orders",
         ] {
             assert_eq!(denied.check(sql, Postgres), Ok(()), "{sql}");
         }
