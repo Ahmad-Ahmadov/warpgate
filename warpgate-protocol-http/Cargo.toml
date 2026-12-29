@@ -26,7 +26,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["serde-well-known"] }
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true

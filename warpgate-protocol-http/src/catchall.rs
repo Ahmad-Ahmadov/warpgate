@@ -158,9 +158,15 @@ pub async fn catchall_endpoint(
         target = %admitted.target().name,
     );
 
+    let activity = session_store.lock().await.activity_log(
+        session_id,
+        admitted.id(),
+        &ctx.services().recordings,
+    );
+
     Ok(match ws {
         Some(ws) => {
-            proxy_websocket_request(req, ws, &ctx, admitted, close_rx)
+            proxy_websocket_request(req, ws, &ctx, admitted, close_rx, activity)
                 .instrument(span)
                 .await?
         }
@@ -172,6 +178,7 @@ pub async fn catchall_endpoint(
             admitted,
             close_rx,
             keepalive_guard,
+            activity,
         )
         .instrument(span)
         .await?
@@ -436,6 +443,7 @@ mod tests {
                 tls: Tls::default(),
                 headers: Default::default(),
                 external_host: external_host.map(Into::into),
+                redirect_hosts: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

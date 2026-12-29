@@ -2,9 +2,13 @@
 //! it ended, how long it took and how much went through. The session, user,
 //! target and client are on the span each of these was created in.
 //!
-//! A page loads hundreds of files, so a request that worked is only a debug
-//! line. A WebSocket is a connection of its own and is logged when it opens and
-//! when it closes.
+//! A page loads hundreds of files, so one of those that worked is only a debug
+//! line. A page the user opened and anything they changed are what an audit of
+//! the session reads, and are info lines. A WebSocket is a connection of its own
+//! and is logged when it opens and when it closes.
+//!
+//! Every request, whatever its level here, also has a line in the session's
+//! activity record ([`crate::activity`]).
 
 use std::error::Error;
 use std::sync::OnceLock;
@@ -17,6 +21,8 @@ use tokio_tungstenite::tungstenite;
 use tracing::{Span, debug, info, warn};
 use warpgate_common_http::logging::{log_path, log_request_result};
 use warpgate_common_http::upstream::cause_chain;
+
+use crate::activity::{PendingLine, is_user_action};
 
 /// A request to the gateway's own pages and API. Reads and static files are
 /// per-request detail; what changes something, is refused or fails stays
@@ -98,6 +104,8 @@ enum ResponseEnd {
     Sent,
     TargetFailed(String),
     SessionClosed,
+    /// The client gets an error instead, which whoever answers it logs
+    Replaced,
 }
 
 /// Travels with a response body and logs when it is dropped, however that came
@@ -110,6 +118,10 @@ pub struct ResponseLog {
     started: Instant,
     bytes: u64,
     end: ResponseEnd,
+    /// Whether this is something the user did, see [`is_user_action`]
+    audit: bool,
+    /// Written to the session's record when this is dropped
+    line: Option<PendingLine>,
 }
 
 impl ResponseLog {
@@ -122,6 +134,8 @@ impl ResponseLog {
             started,
             bytes: 0,
             end: ResponseEnd::Sent,
+            audit: is_user_action(req),
+            line: None,
         };
         // The target's own failure, passed to the client as it is
         if status.is_server_error() {
@@ -135,6 +149,15 @@ impl ResponseLog {
             );
         }
         log
+    }
+
+    /// Puts the request into the session's record once it is over
+    pub fn record_into(&mut self, line: PendingLine) {
+        self.line = Some(line);
+    }
+
+    pub fn replaced(&mut self) {
+        self.end = ResponseEnd::Replaced;
     }
 
     pub fn add(&mut self, bytes: usize) {
@@ -155,15 +178,39 @@ impl Drop for ResponseLog {
         // The body is sent after the request's handler has returned
         let _entered = self.span.enter();
         let duration_ms = self.started.elapsed().as_millis();
+        if let Some(line) = &mut self.line {
+            line.received(self.bytes);
+            match &self.end {
+                ResponseEnd::Sent => {}
+                ResponseEnd::TargetFailed(_) => line.ended("the target stopped sending"),
+                ResponseEnd::SessionClosed => line.ended("the session was closed"),
+                ResponseEnd::Replaced => line.failed(
+                    StatusCode::BAD_GATEWAY,
+                    "the target's answer could not be read",
+                ),
+            }
+        }
         match &self.end {
-            ResponseEnd::Sent => debug!(
-                method = %self.method,
-                path = %self.path,
-                status = self.status.as_u16(),
-                duration_ms,
-                bytes = self.bytes,
-                "HTTP request"
-            ),
+            ResponseEnd::Sent => {
+                macro_rules! log {
+                    ($level:ident) => {
+                        $level!(
+                            method = %self.method,
+                            path = %self.path,
+                            status = self.status.as_u16(),
+                            duration_ms,
+                            bytes = self.bytes,
+                            "HTTP request"
+                        )
+                    };
+                }
+                if self.audit {
+                    log!(info);
+                } else {
+                    log!(debug);
+                }
+            }
+            ResponseEnd::Replaced => {}
             ResponseEnd::TargetFailed(error) => warn!(
                 method = %self.method,
                 path = %self.path,
@@ -221,10 +268,19 @@ impl Tunnel {
         }
     }
 
-    pub fn log_closed(&self, path: &str, started: Instant, end: TunnelEnd) {
+    pub fn bytes_from_client(&self) -> u64 {
+        self.from_client.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_from_target(&self) -> u64 {
+        self.from_target.load(Ordering::Relaxed)
+    }
+
+    /// Returns why it closed, as it was logged
+    pub fn log_closed(&self, path: &str, started: Instant, end: TunnelEnd) -> &'static str {
         let duration_ms = started.elapsed().as_millis();
-        let bytes_from_client = self.from_client.load(Ordering::Relaxed);
-        let bytes_from_target = self.from_target.load(Ordering::Relaxed);
+        let bytes_from_client = self.bytes_from_client();
+        let bytes_from_target = self.bytes_from_target();
         let reason = match &end {
             TunnelEnd::SessionClosed => "the session was closed",
             TunnelEnd::Failed(error) if !is_hang_up(error) => {
@@ -238,7 +294,7 @@ impl Tunnel {
                     error = %format!("{error:#}"),
                     "WebSocket closed"
                 );
-                return;
+                return "the connection failed";
             }
             TunnelEnd::Failed(_) | TunnelEnd::Finished => self
                 .closed_by
@@ -254,6 +310,7 @@ impl Tunnel {
             reason,
             "WebSocket closed"
         );
+        reason
     }
 }
 
@@ -285,6 +342,7 @@ fn is_hang_up(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activity::ActivityLog;
     use crate::test_log::Log;
 
     fn request(uri: &'static str) -> Request {
@@ -390,6 +448,46 @@ mod tests {
             assert!(logged.contains("status="), "{logged}");
             assert_eq!(logged.contains("WARN"), warns, "{status}: {logged}");
         }
+    }
+
+    #[test]
+    fn a_page_opened_or_a_change_is_an_info_line() {
+        for request in [
+            Request::builder()
+                .uri(poem::http::Uri::from_static("/users?token=s3cret"))
+                .header("accept", "text/html")
+                .finish(),
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(poem::http::Uri::from_static("/users?token=s3cret"))
+                .finish(),
+        ] {
+            let (log, _guard) = Log::capture();
+            drop(ResponseLog::new(&request, StatusCode::OK, Instant::now()));
+
+            let logged = log.text();
+            assert!(logged.starts_with("INFO"), "{logged}");
+            assert!(logged.contains("path=/users"), "{logged}");
+            assert!(!logged.contains("s3cret"), "{logged}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_response_is_recorded_with_what_was_sent_and_how_it_ended() {
+        let (activity, mut lines) = ActivityLog::captured();
+        let req = request("/big");
+        let mut line = PendingLine::new(&activity, &req, Instant::now());
+        line.answered(StatusCode::OK);
+        let mut response = ResponseLog::new(&req, StatusCode::OK, Instant::now());
+        response.record_into(line);
+        response.add(40);
+        response.session_closed();
+        drop(response);
+
+        let line = lines.try_recv().unwrap();
+        assert_eq!(line.status, Some(200));
+        assert_eq!(line.received, 40);
+        assert_eq!(line.note, Some("the session was closed"));
     }
 
     #[test]

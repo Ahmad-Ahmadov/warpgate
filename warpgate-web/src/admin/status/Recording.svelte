@@ -2,8 +2,8 @@
     /**
      * A recording, in the viewer for its kind: a terminal session or a desktop
      * plays back (live, while it is still being made), a Kubernetes API session
-     * reads as a log, and a forwarded connection's traffic downloads as a
-     * packet capture.
+     * and an HTTP session read as logs (the latter also live), and a forwarded
+     * connection's traffic downloads as a packet capture.
      *
      * Before any of that, the page asks for the recording's first byte. A file
      * that is gone (removed with its session once the retention period passed,
@@ -41,6 +41,7 @@
     import RelativeDate from 'ui/RelativeDate.svelte'
     import StatusMarker from 'ui/StatusMarker.svelte'
     import { adminPermissions } from '../lib/store'
+    import HttpRecording from './HttpRecording.svelte'
     import KubernetesRecording from './KubernetesRecording.svelte'
 
     interface Props {
@@ -291,6 +292,8 @@
         <DesktopRecordingPlayer {recording} />
     {:else if recording.kind === RecordingKind.Kubernetes}
         <KubernetesRecording {recording} />
+    {:else if recording.kind === RecordingKind.Http}
+        <HttpRecording {recording} />
     {/if}
 {/if}
 

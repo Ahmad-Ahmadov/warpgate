@@ -3827,7 +3827,8 @@ logs change too. SSH, RDP, VNC and database protocol behaviour is unchanged.
 
 1. Per-target response and idle timeouts (config, API, UI).
 2. A trusted proxy address list for `X-Forwarded-*` (config).
-3. Extra internal hostnames per target for redirect rewriting (config, API).
+3. Extra internal hostnames per target for redirect rewriting (config, API). Done on
+   2026-12-29, see "HTTP redirects and activity record".
 4. `auth/state` answering 200 `NotStarted` instead of 404 (API; UPSTREAM-ISSUES #8).
 5. Header tickets not spending a use per request (changes what a use limit means).
 6. A page explaining a refusal instead of the silent redirect (UI).
@@ -3887,3 +3888,48 @@ cargo cranky -p warpgate-core -p warpgate-web-desktop -p warpgate-protocol-rdp -
 Then by hand: open an RDP target in the browser on a screen at 150% and check that text is
 sharp and normal in size, that resizing the window and moving it between screens follows,
 and that a video still plays; then the same target with mstsc.
+
+## HTTP redirects and activity record, RDP pointer (2026-12-29)
+
+Asked for: the mouse pointer is missing from RDP recordings; a second redirect in an HTTP
+session goes to the main domain; better HTTP session logging so an administrator can audit
+the user. The Rust here has not been compiled. The web viewer was checked in a browser with
+made-up data, not against a server.
+
+### Changed
+
+- **RDP recordings.** The target's pointer shapes are now recorded and the player draws them.
+  For older recordings the player draws a plain arrow where the user's input put the pointer.
+- **HTTP redirects.** A redirect stays on Warpgate when it points to the target's address, its
+  configured `Host` header, an address listed under the target's "Other addresses of this
+  application" (`redirect_hosts`), or the host name the browser used. Any other redirect still
+  leaves, and is now logged and recorded.
+- **HTTP log lines.** Pages the user opens, and requests other than GET, HEAD and OPTIONS, are
+  info lines. The rest stay debug.
+- **HTTP activity record.** A new recording kind `http` (`activity.rs`): one line per request
+  with time, method, path, status, duration, sizes, redirect and a note. It is on the session
+  page with the other recordings, and can be watched live.
+
+### Costs and limits
+
+- The record needs session recording switched on. The log lines do not.
+- One record per node and target session. It is finished when the session ends on that node
+  or is terminated.
+- Bodies, query strings and headers are not recorded. Paths are kept as sent, so an
+  application that puts a token in the path will show it.
+- Links and JavaScript redirects inside page bodies are not rewritten.
+- A page that sends a POST on a timer adds an info line each time.
+
+### To run on the build server
+
+```sh
+cargo test -p warpgate-core
+cargo test --all-features -p warpgate-common-http -p warpgate-protocol-http
+cargo cranky --workspace --all-features
+just gitops-schema && git diff --exit-code gitops-schema.json
+cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_http_proxy_logging.py test_http_redirects.py
+```
+
+Then by hand: record an RDP session and check the pointer in playback; open an HTTP target
+that redirects twice and check that the browser stays on Warpgate; watch its activity record
+while clicking through it.

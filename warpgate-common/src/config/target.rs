@@ -277,6 +277,12 @@ pub struct TargetHTTPOptions {
 
     #[serde(default)]
     pub external_host: Option<String>,
+
+    // Other addresses the same application answers to, such as its public
+    // hostname, as `host` or `host:port`. A redirect to one of them stays on
+    // Warpgate
+    #[serde(default)]
+    pub redirect_hosts: Option<Vec<String>>,
 }
 
 // `#[serde(default)]` sits on the container, not on each field, so that

@@ -7,13 +7,15 @@ use poem::{FromRequest, Request};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{error, info, warn};
-use warpgate_common::{UserId, UserSessionId, WarpgateError};
+use warpgate_common::{TargetSessionId, UserId, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_socket_addr;
 use warpgate_common_http::{SessionAuthorization, SessionKeepalive};
+use warpgate_core::recordings::SessionRecordings;
 use warpgate_core::{State, UserSessionStateInit, WarpgateServerHandle};
 use warpgate_db_entities::HttpSession;
 
+use crate::activity::ActivityLog;
 use crate::common::{PROTOCOL_NAME, SessionExt};
 use crate::middleware::ticket::{TicketSessionKey, ticket_session_key};
 use crate::session_handle::{HttpSessionHandle, SessionHandleCommand};
@@ -31,6 +33,9 @@ struct SessionEntry {
     /// Set for a [`TemporaryTicketSession`]: the key this entry is indexed
     /// under in `ticket_sessions`, so removing it clears the index too.
     ticket_key: Option<TicketSessionKey>,
+    /// The record of what is done on each target opened here. Dropped with the
+    /// entry, which is what ends the recordings.
+    activity: HashMap<TargetSessionId, ActivityLog>,
 }
 
 fn log_cookie_of_another_user() {
@@ -303,6 +308,7 @@ impl SessionStore {
                 last_activity: Instant::now(),
                 keepalive: Weak::new(),
                 ticket_key,
+                activity: HashMap::new(),
             },
         );
         if let Some(key) = ticket_key {
@@ -337,14 +343,35 @@ impl SessionStore {
                     }
                     SessionHandleCommand::DisconnectTargets => {
                         // The login stays; only what is in flight is aborted.
-                        if let Some(entry) = this.lock().await.sessions.get(&id) {
+                        if let Some(entry) = this.lock().await.sessions.get_mut(&id) {
                             let _ = entry.close_sender.send(());
+                            // The target sessions are over, and so are their records
+                            entry.activity.clear();
                         }
                         info!(%id, "Disconnected the HTTP session from its targets");
                     }
                 }
             }
         });
+    }
+
+    /// Where to record what a session does on one of its targets
+    pub fn activity_log(
+        &mut self,
+        id: UserSessionId,
+        target_session: TargetSessionId,
+        recordings: &Arc<SessionRecordings>,
+    ) -> ActivityLog {
+        let new = || ActivityLog::new(recordings.clone(), target_session);
+        match self.sessions.get_mut(&id) {
+            Some(entry) => entry
+                .activity
+                .entry(target_session)
+                .or_insert_with(new)
+                .clone(),
+            // Removed while this request was on its way, which also cuts it off
+            None => new(),
+        }
     }
 
     pub fn handle_for(&self, session: &Session) -> Option<Arc<Mutex<WarpgateServerHandle>>> {

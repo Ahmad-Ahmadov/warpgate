@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+mod activity;
 pub mod api;
 mod approval_gate;
 mod catchall;

@@ -311,14 +311,15 @@ export interface ProtocolProperties {
     /**
      * Whether Warpgate records sessions over the protocol at all (shells and
      * forwarded connections over SSH, pods and API calls on Kubernetes,
-     * desktops), when recording is on. HTTP and database sessions never are.
+     * desktops, the requests of an HTTP session), when recording is on.
+     * Database sessions never are.
      */
     sessionsAreRecorded: boolean
 }
 
 export const PROTOCOL_PROPERTIES: Record<string, ProtocolProperties> = {
     SSH: { sessionsCanBeClosed: true, sessionsAreRecorded: true },
-    HTTP: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
+    HTTP: { sessionsCanBeClosed: true, sessionsAreRecorded: true },
     MySQL: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
     PostgreSQL: { sessionsCanBeClosed: true, sessionsAreRecorded: false },
     Kubernetes: { sessionsCanBeClosed: false, sessionsAreRecorded: true },

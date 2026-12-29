@@ -80,7 +80,11 @@
             if (status.recording.kind === RecordingKind.Traffic) {
                 return captureUrl ? 'Download' : 'Capture'
             }
-            return 'View log'
+            // An HTTP session's log fills in while the user works
+            return status.recording.kind === RecordingKind.Http &&
+                status.recording.state === RecordingState.Live
+                ? 'Watch live'
+                : 'View log'
         }
         return ''
     })
@@ -116,7 +120,10 @@
               : status.kind === 'other' &&
                   status.recording.kind === RecordingKind.Traffic
                 ? 'Open the traffic capture'
-                : 'Read the API log',
+                : status.kind === 'other' &&
+                    status.recording.kind === RecordingKind.Http
+                  ? 'Read what the user did on this target'
+                  : 'Read the API log',
     )
 
     function keepToItself(event: Event) {

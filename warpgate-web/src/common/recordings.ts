@@ -64,6 +64,9 @@ export type RecordingMetadata =
           protocol: string
           target: string
       }
+    | {
+          type: 'http'
+      }
 
 export function recordingMetadataToFieldSet(
     metadata: RecordingMetadata,
@@ -102,6 +105,7 @@ export function recordingMetadataToFieldSet(
             fieldSets.push(['Path', metadata.path])
             break
         case 'desktop':
+        case 'http':
             break
     }
 
@@ -142,6 +146,8 @@ export function recordingTypeLabel(recording: DescribedRecording): string {
             return 'Remote UNIX socket forward'
         case 'desktop':
             return 'Desktop session'
+        case 'http':
+            return 'HTTP activity'
     }
 
     return 'Unknown session type'
@@ -152,13 +158,15 @@ export type RecordingAction = 'watch' | 'view' | 'download'
 
 /**
  * Terminal sessions and desktops play back in a player; a Kubernetes API
- * session is a log of requests to read, not to play; a forwarded connection's
- * traffic is a capture to download. Only the first gets a play action.
+ * session and an HTTP session are logs of requests to read, not to play; a
+ * forwarded connection's traffic is a capture to download. Only the first gets
+ * a play action.
  */
 const ACTIONS: Record<RecordingKind, RecordingAction> = {
     [RecordingKind.Terminal]: 'watch',
     [RecordingKind.Desktop]: 'watch',
     [RecordingKind.Kubernetes]: 'view',
+    [RecordingKind.Http]: 'view',
     [RecordingKind.Traffic]: 'download',
 }
 
@@ -201,6 +209,7 @@ function kindOrder(recording: RecordingSnapshot): number {
         case RecordingKind.Terminal:
             return 2
         case RecordingKind.Kubernetes:
+        case RecordingKind.Http:
             return 3
     }
     return 4
@@ -326,13 +335,15 @@ export function recordingTitle(
 /**
  * An outline icon per kind of recording, on a 16x16 viewBox and stroked in
  * the current colour, as the shell's own icons are: a desktop, a terminal, a
- * Kubernetes wheel, and traffic both ways.
+ * Kubernetes wheel, a globe, and traffic both ways.
  */
 export const RECORDING_KIND_ICONS: Record<RecordingKind, string> = {
     [RecordingKind.Desktop]: 'M2 3h12v8H2zM6 14h4M8 11v3',
     [RecordingKind.Terminal]: 'M2 3h12v10H2zM4.5 6.5 6.5 8l-2 1.5M8 10h3',
     [RecordingKind.Kubernetes]:
         'M8 1.8l5.4 3.1v6.2L8 14.2l-5.4-3.1V4.9zM8 5.5v5M5.8 6.8l4.4 2.4M10.2 6.8 5.8 9.2',
+    [RecordingKind.Http]:
+        'M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2M2 8h12M8 2c-4 3.5-4 8.5 0 12M8 2c4 3.5 4 8.5 0 12',
     [RecordingKind.Traffic]: 'M2.5 5.5h10L10 3M13.5 10.5h-10L6 13',
 }
 

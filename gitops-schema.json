@@ -513,6 +513,16 @@
           "default": {},
           "type": "object"
         },
+        "redirect_hosts": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "tls": {
           "$ref": "#/$defs/Tls",
           "default": {
