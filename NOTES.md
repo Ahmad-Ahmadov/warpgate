@@ -3919,6 +3919,9 @@ made-up data, not against a server.
   application that puts a token in the path will show it.
 - Links and JavaScript redirects inside page bodies are not rewritten.
 - A page that sends a POST on a timer adds an info line each time.
+- If requests arrive faster than the record can be written, what pages load by themselves is
+  left out first, and the record gets a line saying how many are missing. Nothing is held up
+  to wait for the record.
 
 ### To run on the build server
 

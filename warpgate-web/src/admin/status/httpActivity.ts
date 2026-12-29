@@ -4,7 +4,9 @@ import { LiveRecordingStream } from 'common/liveRecordingStream'
 /** A `data.ndjson` line of an HTTP recording: one request, as the recorder wrote it. */
 export interface ActivityLine {
     time: string
-    kind: 'page' | 'request' | 'websocket'
+    /** A `gap` is not a request: `missed` of them were left out around then. */
+    kind: 'page' | 'request' | 'websocket' | 'gap'
+    missed?: number
     method: string
     path: string
     status?: number

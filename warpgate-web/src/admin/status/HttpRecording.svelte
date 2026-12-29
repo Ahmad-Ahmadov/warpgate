@@ -83,6 +83,8 @@
     onDestroy(() => stop.abort())
 
     const actions = $derived(lines.filter(isAction))
+    // Listed with the requests, but not counted as ones
+    const gaps = $derived(lines.filter(line => line.kind === 'gap').length)
 
     const matching = $derived.by(() => {
         const list = view === 'actions' ? actions : lines
@@ -90,10 +92,13 @@
         if (!needle) {
             return list
         }
-        return list.filter(line =>
-            `${line.method} ${line.path} ${line.redirect ?? ''}`
-                .toLowerCase()
-                .includes(needle),
+        // What was left out could be what is searched for: a gap stays listed
+        return list.filter(
+            line =>
+                line.kind === 'gap' ||
+                `${line.method} ${line.path} ${line.redirect ?? ''}`
+                    .toLowerCase()
+                    .includes(needle),
         )
     })
 
@@ -126,9 +131,13 @@
                 {
                     value: 'actions',
                     label: 'Pages and changes',
-                    count: actions.length,
+                    count: actions.length - gaps,
                 },
-                { value: 'all', label: 'All requests', count: lines.length },
+                {
+                    value: 'all',
+                    label: 'All requests',
+                    count: lines.length - gaps,
+                },
             ]}
         />
         <Input
@@ -177,42 +186,52 @@
                             >
                                 {new Date(line.time).toLocaleTimeString()}
                             </td>
-                            <td class="request">
-                                <span class="method">{line.method}</span>
-                                <span class="path">{line.path}</span>
-                                {#if line.kind === 'page'}
-                                    <span class="tag">page</span>
-                                {:else if line.kind === 'websocket'}
-                                    <span class="tag">WebSocket</span>
-                                {/if}
-                                {#if line.redirect}
-                                    <span class="detail">
-                                        {line.left
-                                            ? 'Left Warpgate for'
-                                            : 'Redirected to'}
-                                        <span class="path"
-                                            >{line.redirect}</span
-                                        >
-                                    </span>
-                                {/if}
-                                {#if line.note}
-                                    <span class="detail">{line.note}</span>
-                                {/if}
-                                {#if line.sent}
-                                    <span class="detail">
-                                        Sent {formatSize(line.sent)}
-                                    </span>
-                                {/if}
-                            </td>
-                            <td class="status {statusTone(line.status)}">
-                                {#if line.status !== undefined}
-                                    {line.status}
-                                {:else if line.kind !== 'websocket'}
-                                    none
-                                {/if}
-                            </td>
-                            <td class="num">{formatSize(line.received)}</td>
-                            <td class="num">{formatTook(line.duration_ms)}</td>
+                            {#if line.kind === 'gap'}
+                                <td class="missed" colspan="4">
+                                    Requests not recorded around here:
+                                    {line.missed}. They arrived faster than they
+                                    could be written.
+                                </td>
+                            {:else}
+                                <td class="request">
+                                    <span class="method">{line.method}</span>
+                                    <span class="path">{line.path}</span>
+                                    {#if line.kind === 'page'}
+                                        <span class="tag">page</span>
+                                    {:else if line.kind === 'websocket'}
+                                        <span class="tag">WebSocket</span>
+                                    {/if}
+                                    {#if line.redirect}
+                                        <span class="detail">
+                                            {line.left
+                                                ? 'Left Warpgate for'
+                                                : 'Redirected to'}
+                                            <span class="path"
+                                                >{line.redirect}</span
+                                            >
+                                        </span>
+                                    {/if}
+                                    {#if line.note}
+                                        <span class="detail">{line.note}</span>
+                                    {/if}
+                                    {#if line.sent}
+                                        <span class="detail">
+                                            Sent {formatSize(line.sent)}
+                                        </span>
+                                    {/if}
+                                </td>
+                                <td class="status {statusTone(line.status)}">
+                                    {#if line.status !== undefined}
+                                        {line.status}
+                                    {:else if line.kind !== 'websocket'}
+                                        none
+                                    {/if}
+                                </td>
+                                <td class="num">{formatSize(line.received)}</td>
+                                <td class="num">
+                                    {formatTook(line.duration_ms)}
+                                </td>
+                            {/if}
                         </tr>
                     {/each}
                 </tbody>
@@ -337,7 +356,8 @@
     }
 
     .status.warn,
-    .status.bad {
+    .status.bad,
+    .missed {
         color: var(--wg-error);
         font-weight: 600;
     }

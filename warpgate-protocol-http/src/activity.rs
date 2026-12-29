@@ -4,6 +4,7 @@
 //! holds a query string, a header or a body.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use poem::Request;
@@ -24,12 +25,20 @@ use crate::proxy::Redirected;
 /// Lines waiting to be written. A page can load hundreds of files at once
 const QUEUE_CAPACITY: usize = 4096;
 
+/// The room in that queue which what pages load by themselves cannot take
+const RESERVED_FOR_ACTIONS: usize = 512;
+
 /// How often a running record rechecks that recording is still enabled, and one
 /// that is not running whether it now is
 const RECORDER_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// A longer path is cut, so that one request cannot make a line of any size
+/// What is longer is cut, so that one request cannot make a line of any size
 const MAX_PATH_CHARS: usize = 2048;
+const MAX_METHOD_CHARS: usize = 32;
+
+fn cut(text: &str, chars: usize) -> String {
+    text.chars().take(chars).collect()
+}
 
 /// What someone auditing a session reads first: a page the user opened, or
 /// something they changed. The rest is what pages load by themselves
@@ -46,6 +55,8 @@ pub enum ActivityKind {
     /// Anything a page asks for by itself
     Request,
     Websocket,
+    /// Not a request: some were left out around here
+    Gap,
 }
 
 /// One line of the record
@@ -73,6 +84,34 @@ pub struct ActivityItem {
     /// How it ended, when that was not simply with the whole answer
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// On a gap line, how many lines were left out
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed: Option<u64>,
+}
+
+impl ActivityItem {
+    /// What a page loads by itself, which gives way first when the queue fills
+    fn is_background(&self) -> bool {
+        self.kind == ActivityKind::Request
+            && matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+    }
+
+    fn gap(missed: u64) -> Self {
+        Self {
+            time: OffsetDateTime::now_utc(),
+            kind: ActivityKind::Gap,
+            method: String::new(),
+            path: String::new(),
+            status: None,
+            duration_ms: 0,
+            sent: None,
+            received: 0,
+            redirect: None,
+            left: false,
+            note: None,
+            missed: Some(missed),
+        }
+    }
 }
 
 struct HttpRecorder {
@@ -103,25 +142,33 @@ enum Metadata {
 #[derive(Clone)]
 pub struct ActivityLog {
     sender: mpsc::Sender<ActivityItem>,
+    /// Lines left out since the record last said so
+    missed: Arc<AtomicU64>,
 }
 
 impl ActivityLog {
     pub fn new(recordings: Arc<SessionRecordings>, id: TargetSessionId) -> Self {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(write_activity(recordings, id, receiver));
-        Self { sender }
+        let missed = Arc::<AtomicU64>::default();
+        tokio::spawn(write_activity(recordings, id, receiver, missed.clone()));
+        Self { sender, missed }
     }
 
     /// A record that is read back instead of being stored
     #[cfg(test)]
     pub fn captured() -> (Self, mpsc::Receiver<ActivityItem>) {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        (Self { sender }, receiver)
+        let missed = Arc::default();
+        (Self { sender, missed }, receiver)
     }
 
     fn add(&self, item: ActivityItem) {
-        if self.sender.try_send(item).is_err() {
-            warn!("An HTTP request was left out of the session's record, which could not keep up");
+        let crowded = item.is_background() && self.sender.capacity() <= RESERVED_FOR_ACTIONS;
+        if (crowded || self.sender.try_send(item).is_err())
+            // Said once for each run of them, not once for each
+            && self.missed.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            warn!("HTTP requests are being left out of the session's record, which cannot keep up");
         }
     }
 }
@@ -130,6 +177,7 @@ async fn write_activity(
     recordings: Arc<SessionRecordings>,
     id: TargetSessionId,
     mut receiver: mpsc::Receiver<ActivityItem>,
+    missed: Arc<AtomicU64>,
 ) {
     let mut recorder: Option<HttpRecorder> = None;
     let mut checked: Option<Instant> = None;
@@ -156,13 +204,25 @@ async fn write_activity(
         let Some(current) = &recorder else {
             continue;
         };
-        if let Err(error) = current.writer.write_json_line(&item).await {
-            warn!(%id, %error, "Failed to record HTTP activity");
-            // A closed writer cannot be reopened: the next line starts anew
-            if matches!(error, Error::Closed) {
-                recorder = None;
-                checked = None;
+        // Lines are only left out while the queue is full, so once it has
+        // drained, all that came before the omission is written
+        let lost = if receiver.is_empty() {
+            missed.swap(0, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let gap = (lost > 0).then(|| ActivityItem::gap(lost));
+        let mut closed = false;
+        for line in std::iter::once(item).chain(gap) {
+            if let Err(error) = current.writer.write_json_line(&line).await {
+                warn!(%id, %error, "Failed to record HTTP activity");
+                closed |= matches!(error, Error::Closed);
             }
+        }
+        // A closed writer cannot be reopened: the next line starts anew
+        if closed {
+            recorder = None;
+            checked = None;
         }
     }
 }
@@ -197,13 +257,8 @@ impl PendingLine {
             item: Some(ActivityItem {
                 time: OffsetDateTime::now_utc(),
                 kind,
-                method: req.method().to_string(),
-                path: req
-                    .original_uri()
-                    .path()
-                    .chars()
-                    .take(MAX_PATH_CHARS)
-                    .collect(),
+                method: cut(req.method().as_str(), MAX_METHOD_CHARS),
+                path: cut(req.original_uri().path(), MAX_PATH_CHARS),
                 status: None,
                 duration_ms: 0,
                 sent: req
@@ -216,6 +271,7 @@ impl PendingLine {
                 redirect: None,
                 left: false,
                 note: None,
+                missed: None,
             }),
         }
     }
@@ -244,7 +300,7 @@ impl PendingLine {
                 Redirected::Within(path) => (path, false),
                 Redirected::Away(origin) => (origin, true),
             };
-            item.redirect = Some(destination);
+            item.redirect = Some(cut(&destination, MAX_PATH_CHARS));
             item.left = left;
         }
     }
@@ -340,6 +396,46 @@ mod tests {
         assert_eq!(line.kind, ActivityKind::Page);
         assert_eq!(line.status, None);
         assert_eq!(line.note, Some("ended before an answer"));
+    }
+
+    #[test]
+    fn a_line_stays_small_however_long_the_request_or_the_redirect() {
+        let (log, mut lines) = ActivityLog::captured();
+        let long = "a".repeat(10_000);
+        let req = Request::builder()
+            .method(Method::from_bytes(long.as_bytes()).unwrap())
+            .uri(poem::http::Uri::from_static("/x"))
+            .finish();
+
+        let mut line = PendingLine::new(&log, &req, Instant::now());
+        line.redirected(Redirected::Away(long));
+        drop(line);
+
+        let line = lines.try_recv().unwrap();
+        assert_eq!(line.method.len(), MAX_METHOD_CHARS);
+        assert_eq!(line.redirect.unwrap().len(), MAX_PATH_CHARS);
+    }
+
+    #[test]
+    fn what_pages_load_by_themselves_cannot_push_out_what_the_user_did() {
+        let (log, mut lines) = ActivityLog::captured();
+        let background = request(Method::GET, "/asset", &[]);
+        for _ in 0..QUEUE_CAPACITY {
+            drop(PendingLine::new(&log, &background, Instant::now()));
+        }
+        let change = request(Method::POST, "/users", &[]);
+        drop(PendingLine::new(&log, &change, Instant::now()));
+
+        assert_eq!(
+            log.missed.load(Ordering::Relaxed),
+            u64::try_from(RESERVED_FOR_ACTIONS).unwrap()
+        );
+        let mut kept = Vec::new();
+        while let Ok(line) = lines.try_recv() {
+            kept.push(line.method);
+        }
+        assert_eq!(kept.len(), QUEUE_CAPACITY - RESERVED_FOR_ACTIONS + 1);
+        assert_eq!(kept.last().map(String::as_str), Some("POST"));
     }
 
     #[test]

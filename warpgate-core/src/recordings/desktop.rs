@@ -19,6 +19,9 @@ use crate::{DesktopEvent, DesktopInput, DesktopRect, LogonState};
 const MAX_GOP_BYTES: usize = 2_000_000;
 const MAX_GOP_SECONDS: f32 = 10.0;
 const PNG_OFFLOAD_ENCODING_ABOVE_SIZE: usize = 64 * 1024;
+/// The largest pointer RDP can announce. The shape is said again at every keyframe, so
+/// a target must not choose how much that weighs.
+const MAX_POINTER_DIM: u16 = 384;
 /// Minimum wall-clock gap between PNG-encoded delta frames. A busy target (e.g. a window
 /// drag) emits hundreds of tiny rects per second; without a cap the recorder PNG-encodes
 /// every one and pins a core. We instead composite them into the framebuffer and encode the
@@ -195,6 +198,9 @@ impl PointerShape {
                 if pixels == 0 {
                     // How a target hides the pointer without saying so
                     Some(Self::Hidden)
+                } else if rect.width > MAX_POINTER_DIM || rect.height > MAX_POINTER_DIM {
+                    // The plain arrow, rather than leaving the shape before this one
+                    Some(Self::Default)
                 } else if data.len() == pixels * 4 {
                     Some(Self::Image {
                         rect: (*rect).into(),
@@ -635,6 +641,8 @@ impl DesktopRecorder {
             self.write_data_item(st, &DesktopRecordingItem::CursorPosition { time, x, y })
                 .await?;
         }
+        // Said again, not new: it must not bring the next keyframe closer
+        st.bytes_since_keyframe = 0;
         Ok(())
     }
 
@@ -828,6 +836,12 @@ mod tests {
         assert_eq!(kind(&image(empty, &[])).as_deref(), Some("cursor_hidden"));
         // Pixels that do not fill the rect are not a shape
         assert_eq!(kind(&image(rect, &[1])), None);
+        // One too large to be repeated is shown as the plain arrow
+        let huge = DesktopRect {
+            width: MAX_POINTER_DIM + 1,
+            ..rect
+        };
+        assert_eq!(kind(&image(huge, &[])).as_deref(), Some("cursor_default"));
         assert_eq!(kind(&DesktopEvent::Bell), None);
     }
 }
