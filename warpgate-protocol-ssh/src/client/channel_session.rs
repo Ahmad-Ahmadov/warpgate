@@ -15,7 +15,7 @@ use warpgate_core::control_policy::ConnectionControls;
 use super::console::{Action, Console};
 use super::error::SshClientError;
 use super::handler::ClientHandler;
-use super::output_budget::OutputBudget;
+use super::output_budget::{Ending, OutputBudget, clip_exit_text};
 use super::sftp_gate::{FileChannel, Relay, SftpViolation};
 use super::target_writer::TargetWriter;
 use crate::{ChannelOperation, RCEvent};
@@ -33,6 +33,7 @@ pub struct SessionChannel {
     reader: ChannelReadHalf,
     writer: TargetWriter,
     output_budget: OutputBudget,
+    ending: Ending,
     channel_id: Uuid,
     ops_rx: UnboundedReceiver<ChannelOperation>,
     events_tx: Sender<RCEvent>,
@@ -63,6 +64,7 @@ impl SessionChannel {
             reader,
             writer: TargetWriter::new(writer),
             output_budget: OutputBudget::for_channel(),
+            ending: Ending::default(),
             channel_id,
             ops_rx,
             events_tx,
@@ -182,17 +184,27 @@ impl SessionChannel {
                             break;
                         },
                         Some(russh::ChannelMsg::Eof) => {
-                            self.events_tx.send(RCEvent::Eof(self.channel_id)).await.map_err(|_| SshClientError::MpscError)?;
+                            if self.ending.eof() {
+                                self.send_event(RCEvent::Eof(self.channel_id)).await?;
+                            }
                         }
                         Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
-                            self.events_tx.send(RCEvent::ExitStatus(self.channel_id, exit_status)).await.map_err(|_| SshClientError::MpscError)?;
+                            if self.ending.exit_status() {
+                                self.send_event(RCEvent::ExitStatus(self.channel_id, exit_status)).await?;
+                            }
                         }
                         Some(russh::ChannelMsg::ExitSignal {
                             core_dumped, error_message, lang_tag, signal_name
                         }) => {
-                            self.events_tx.send(RCEvent::ExitSignal {
-                                channel: self.channel_id, core_dumped, error_message, lang_tag, signal_name
-                            }).await.map_err(|_| SshClientError::MpscError)?;
+                            if self.ending.exit_signal() {
+                                self.send_event(RCEvent::ExitSignal {
+                                    channel: self.channel_id,
+                                    core_dumped,
+                                    error_message: clip_exit_text(error_message),
+                                    lang_tag: clip_exit_text(lang_tag),
+                                    signal_name,
+                                }).await?;
+                            }
                         },
                         Some(russh::ChannelMsg::Success | russh::ChannelMsg::WindowAdjusted { .. } | russh::ChannelMsg::XonXoff { .. }) => { }
                         Some(russh::ChannelMsg::ExtendedData { data, ext }) => {

@@ -18,6 +18,42 @@ const MIN_CHUNK_COST: usize = 4 * 1024;
 /// `None` for output that is not counted
 pub type OutputPermit = Option<OwnedSemaphorePermit>;
 
+/// The longest text passed on with a target's exit signal
+const MAX_EXIT_TEXT: usize = 1024;
+
+/// Which of the target's messages about how a channel ends were passed on. Each is passed on
+/// once: unlike output they take nothing from the budget, so a target that repeats one to a
+/// client that is not reading would otherwise fill the gateway's memory
+#[derive(Default)]
+pub struct Ending {
+    eof: bool,
+    exit_status: bool,
+    exit_signal: bool,
+}
+
+impl Ending {
+    /// `true` the first time
+    pub const fn eof(&mut self) -> bool {
+        !std::mem::replace(&mut self.eof, true)
+    }
+
+    /// `true` the first time
+    pub const fn exit_status(&mut self) -> bool {
+        !std::mem::replace(&mut self.exit_status, true)
+    }
+
+    /// `true` the first time
+    pub const fn exit_signal(&mut self) -> bool {
+        !std::mem::replace(&mut self.exit_signal, true)
+    }
+}
+
+/// An exit signal's text, cut to a length worth passing on
+pub fn clip_exit_text(mut text: String) -> String {
+    text.truncate(text.floor_char_boundary(MAX_EXIT_TEXT));
+    text
+}
+
 pub struct OutputBudget(Arc<Semaphore>);
 
 impl OutputBudget {
@@ -41,6 +77,14 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[test]
+    fn a_target_ends_a_channel_once_and_briefly() {
+        let mut ending = Ending::default();
+        assert!(ending.eof() && ending.exit_status() && ending.exit_signal());
+        assert!(!(ending.eof() || ending.exit_status() || ending.exit_signal()));
+        assert_eq!(clip_exit_text("\u{259}".repeat(2000)).len(), MAX_EXIT_TEXT);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_spent_budget_holds_back_its_own_channel_only() {

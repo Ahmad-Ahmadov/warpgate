@@ -8,7 +8,7 @@ use uuid::Uuid;
 use warpgate_common::UserSessionId;
 
 use super::error::SshClientError;
-use super::output_budget::OutputBudget;
+use super::output_budget::{Ending, OutputBudget};
 use super::target_writer::TargetWriter;
 use crate::{ChannelOperation, RCEvent};
 
@@ -20,6 +20,7 @@ pub struct DirectTCPIPChannel {
     events_tx: Sender<RCEvent>,
     session_id: UserSessionId,
     output_budget: OutputBudget,
+    ending: Ending,
 }
 
 impl DirectTCPIPChannel {
@@ -39,6 +40,7 @@ impl DirectTCPIPChannel {
             events_tx,
             session_id,
             output_budget: OutputBudget::for_channel(),
+            ending: Ending::default(),
         }
     }
 
@@ -79,7 +81,9 @@ impl DirectTCPIPChannel {
                         }
                         Some(russh::ChannelMsg::Close) | None => break,
                         Some(russh::ChannelMsg::Eof) => {
-                            self.events_tx.send(RCEvent::Eof(self.channel_id)).await.map_err(|_| SshClientError::MpscError)?;
+                            if self.ending.eof() {
+                                self.events_tx.send(RCEvent::Eof(self.channel_id)).await.map_err(|_| SshClientError::MpscError)?;
+                            }
                         }
                         // The target made room for more of what is written to it
                         Some(russh::ChannelMsg::WindowAdjusted { .. }) => {}
