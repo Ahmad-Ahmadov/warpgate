@@ -3860,8 +3860,8 @@ compiled as a whole or run against a target.
 - **Browser viewer, encoding.** A tile that is mostly flat colour (text, window chrome) goes
   as PNG, exact at once. Others go as JPEG at quality 95 (was 90) and are sent again
   losslessly after 1 second of quiet (was 5).
-- **Dropped frames.** A viewer that fell behind now gets a lossless resend once things calm
-  down (server side), or asks for a new base image (browser side).
+- **Dropped frames.** A viewer that fell behind is sent the whole picture once it keeps up
+  again (server side, not recorded), or asks for one (browser side).
 - **Target connection.** `lossless` is the default compression for new targets and for
   configurations that do not set it. Existing targets keep their stored value: change it
   under the target's Quality setting. Desktop composition is requested.

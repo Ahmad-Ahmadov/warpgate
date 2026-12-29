@@ -2,8 +2,7 @@
 //!
 //! Protocol: changes that do not go out losslessly go out as JPEG immediately and mark
 //! their respective rects as dirty. Once a dirty rect has settled for a while, it (merged
-//! with other settled neighbours) gets sent as PNG. The whole surface is marked when the
-//! viewer's queue had to drop frames.
+//! with other settled neighbours) gets sent as PNG.
 
 use std::time::{Duration, Instant};
 
@@ -68,19 +67,6 @@ impl DirtyTracker {
                 }
             }
         }
-    }
-
-    /// Mark the whole surface, as after frames were dropped on their way to the viewer.
-    pub fn touch_all(&mut self, now: Instant) {
-        self.touch(
-            DesktopRect {
-                x: 0,
-                y: 0,
-                width: self.width,
-                height: self.height,
-            },
-            now,
-        );
     }
 
     /// Take the areas that have settled and untrack them
@@ -283,13 +269,6 @@ mod tests {
         let t0 = Instant::now();
         t.touch(rect(0, 0, 100, 100), t0);
         assert_eq!(t.take_settled(t0 + SETTLE), vec![rect(0, 0, 100, 100)]);
-    }
-
-    #[test]
-    fn touching_everything_refines_the_whole_surface() {
-        let (mut t, t0) = tracker();
-        t.touch_all(t0);
-        assert_eq!(t.take_settled(t0 + SETTLE), vec![rect(0, 0, 1280, 768)]);
     }
 
     #[test]

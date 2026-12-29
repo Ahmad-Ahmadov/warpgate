@@ -23,7 +23,7 @@ use warpgate_web_clients_common::{
     ClientManager, register_provisional_web_client_session, run_web_client_lifecycle,
 };
 
-use crate::dirty::DirtyTracker;
+use crate::dirty::{DirtyTracker, SETTLE};
 use crate::protocol::{ServerMessage, SignInRequest, phase_for};
 use crate::session::{DesktopBackend, WebDesktopSession};
 
@@ -367,6 +367,14 @@ fn prepare(
     }
 }
 
+/// Sleep until `due`, or for ever when there is nothing to wake up for.
+async fn sleep_until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn relay_events(
     session: &WebDesktopSession,
     handles: DesktopClientHandles,
@@ -386,19 +394,16 @@ async fn relay_events(
     let mut pipeline: FuturesOrdered<_> = FuturesOrdered::new();
     let mut backend_done = false;
     let mut final_result: Result<(), Arc<DesktopConnectionError>> = Ok(());
+    // Set when a viewer that lost frames is keeping up again and is owed the picture.
+    let mut repair_due = None;
     loop {
         if backend_done && pipeline.is_empty() {
             break;
         }
         // No pending regions means nothing to wake up for; park on the far future
         // rather than spinning, and let an incoming event arm the timer.
-        let next_due = dirty.next_due();
-        let refine = async {
-            match next_due {
-                Some(due) => tokio::time::sleep_until(due.into()).await,
-                None => std::future::pending().await,
-            }
-        };
+        let refine = sleep_until_due(dirty.next_due());
+        let repair = sleep_until_due(repair_due);
 
         tokio::select! {
             event = event_rx.recv(), if !backend_done && pipeline.len() < MAX_PIPELINED_EVENTS => {
@@ -426,9 +431,6 @@ async fn relay_events(
                 if let Err(err) = emit(session, recorder.as_deref(), event, raw.as_ref()).await {
                     final_result = Err(err);
                 }
-                if encode_jpeg && session.take_shed().await {
-                    dirty.touch_all(Instant::now());
-                }
             }
             // Gated on an empty pipeline: a refinement snapshots the composited
             // surface, which is ahead of anything still awaiting emission — sent
@@ -444,8 +446,17 @@ async fn relay_events(
                         debug!(?rect, "Settled region no longer refinable");
                     }
                 }
-                if encode_jpeg && session.take_shed().await {
-                    dirty.touch_all(Instant::now());
+            }
+            // Waiting a moment, and keeping the first deadline, sends at most one a second.
+            () = session.wait_caught_up() => {
+                repair_due.get_or_insert_with(|| Instant::now() + SETTLE);
+            }
+            // Gated like a refinement, for the same reason. Sent to the viewer alone, as
+            // the recorder missed nothing, and never shed, so it cannot call for another.
+            () = repair, if pipeline.is_empty() => {
+                repair_due = None;
+                if let Some(keyframe) = session.keyframe().await {
+                    session.push(keyframe).await;
                 }
             }
         }
