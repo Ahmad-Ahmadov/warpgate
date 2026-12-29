@@ -1,7 +1,6 @@
 mod auth;
 mod channel_registry;
 mod client_link;
-mod event_intake;
 mod exec_recording;
 mod russh_handler;
 mod service_output;

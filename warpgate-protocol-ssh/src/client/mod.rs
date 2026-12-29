@@ -4,7 +4,9 @@ mod channel_session;
 mod console;
 mod error;
 mod handler;
+mod output_budget;
 mod sftp_gate;
+mod target_writer;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +20,7 @@ pub use error::SshClientError;
 use futures::future::BoxFuture;
 use futures::{FutureExt, pin_mut};
 use handler::ClientHandler;
+pub use output_budget::OutputPermit;
 use russh::client::{AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey};
 use russh::{MethodKind, Preferred, Sig, kex, mac};
@@ -348,7 +351,7 @@ pub async fn resolve_approved_ssh_chain(
 #[derive(Debug)]
 pub enum RCEvent {
     State(RCState),
-    Output(Uuid, Bytes),
+    Output(Uuid, Bytes, OutputPermit),
     Eof(Uuid),
     Close(Uuid),
     Error(SshClientError),
@@ -364,6 +367,7 @@ pub enum RCEvent {
         channel: Uuid,
         data: Bytes,
         ext: u32,
+        permit: OutputPermit,
     },
     ConnectionError(ConnectionError),
     HopConnected,
@@ -392,7 +396,7 @@ impl RCEvent {
     /// whether it names a channel rather than silently defaulting to "no".
     pub(crate) const fn channel(&self) -> Option<Uuid> {
         match self {
-            Self::Output(channel, _)
+            Self::Output(channel, ..)
             | Self::Eof(channel)
             | Self::Close(channel)
             | Self::ExitStatus(channel, _)

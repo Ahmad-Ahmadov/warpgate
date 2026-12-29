@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::Bytes;
 use russh::client::{Handle, Msg};
-use russh::{Channel, ChannelMsg, Sig};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, Sig};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tracing::*;
 use uuid::Uuid;
@@ -15,8 +15,10 @@ use warpgate_core::control_policy::ConnectionControls;
 use super::console::{Action, Console};
 use super::error::SshClientError;
 use super::handler::ClientHandler;
+use super::output_budget::OutputBudget;
 use super::sftp_gate::{FileChannel, Relay, SftpViolation};
-use crate::{ChannelOperation, PtyRequest, RCEvent};
+use super::target_writer::TargetWriter;
+use crate::{ChannelOperation, RCEvent};
 
 /// The most environment variables kept to give the console's commands.
 const MAX_CONSOLE_ENV: usize = 64;
@@ -28,7 +30,9 @@ pub struct ConsoleHost {
 }
 
 pub struct SessionChannel {
-    client_channel: Channel<Msg>,
+    reader: ChannelReadHalf,
+    writer: TargetWriter,
+    output_budget: OutputBudget,
     channel_id: Uuid,
     ops_rx: UnboundedReceiver<ChannelOperation>,
     events_tx: Sender<RCEvent>,
@@ -45,7 +49,7 @@ pub struct SessionChannel {
 }
 
 impl SessionChannel {
-    pub const fn new(
+    pub fn new(
         client_channel: Channel<Msg>,
         channel_id: Uuid,
         ops_rx: UnboundedReceiver<ChannelOperation>,
@@ -54,8 +58,11 @@ impl SessionChannel {
         files: Option<FileChannel>,
         console: Option<ConsoleHost>,
     ) -> Self {
+        let (reader, writer) = client_channel.split();
         Self {
-            client_channel,
+            reader,
+            writer: TargetWriter::new(writer),
+            output_budget: OutputBudget::for_channel(),
             channel_id,
             ops_rx,
             events_tx,
@@ -80,12 +87,12 @@ impl SessionChannel {
                                     break;
                                 }
                             } else {
-                                self.client_channel.data(&*data).await?;
+                                self.writer.send(ChannelOperation::Data(data));
                             }
                         }
-                        Some(ChannelOperation::ExtendedData { ext, data }) => {
+                        Some(operation @ ChannelOperation::ExtendedData { .. }) => {
                             if self.files.as_ref().is_none_or(FileChannel::takes_extended_data) {
-                                self.client_channel.extended_data(ext, &*data).await?;
+                                self.writer.send(operation);
                             }
                         }
                         Some(ChannelOperation::RequestPty(request)) => {
@@ -95,7 +102,7 @@ impl SessionChannel {
                                 None => Some(request),
                             };
                             if let Some(request) = request {
-                                self.request_pty(&request).await?;
+                                self.writer.send(ChannelOperation::RequestPty(request));
                             }
                         }
                         Some(ChannelOperation::ResizePty(request)) => {
@@ -104,23 +111,18 @@ impl SessionChannel {
                                 None => Some(request),
                             };
                             if let Some(request) = request {
-                                self.client_channel.window_change(
-                                    request.col_width,
-                                    request.row_height,
-                                    request.pix_width,
-                                    request.pix_height,
-                                ).await?;
+                                self.writer.send(ChannelOperation::ResizePty(request));
                             }
                         },
                         Some(ChannelOperation::RequestShell) => {
-                            self.start_program(None).await?;
-                            self.client_channel.request_shell(true).await?;
+                            self.start_program(None);
+                            self.writer.send(ChannelOperation::RequestShell);
                         },
                         Some(ChannelOperation::RequestEnv(name, value)) => {
                             if self.console.is_some() && self.env.len() < MAX_CONSOLE_ENV {
                                 self.env.push((name.clone(), value.clone()));
                             }
-                            self.client_channel.set_env(false, name, value).await?;
+                            self.writer.send(ChannelOperation::RequestEnv(name, value));
                         },
                         Some(ChannelOperation::RequestConsole) => {
                             if let Some(host) = self.console.take() {
@@ -129,40 +131,30 @@ impl SessionChannel {
                             break;
                         },
                         Some(ChannelOperation::RequestExec(command)) => {
-                            self.start_program(None).await?;
-                            self.client_channel.exec(true, command).await?;
+                            self.start_program(None);
+                            self.writer.send(ChannelOperation::RequestExec(command));
                         },
                         Some(ChannelOperation::RequestSubsystem(name)) => {
-                            self.start_program(Some(&name)).await?;
-                            self.client_channel.request_subsystem(true, &name).await?;
+                            self.start_program(Some(&name));
+                            self.writer.send(ChannelOperation::RequestSubsystem(name));
                         },
                         Some(ChannelOperation::Eof) => {
                             // Held back while requests before it are.
                             if self.files.as_mut().is_none_or(FileChannel::client_eof) {
-                                self.client_channel.eof().await?;
+                                self.writer.send(ChannelOperation::Eof);
                             }
                         },
-                        Some(ChannelOperation::Signal(signal)) => {
-                            self.client_channel.signal(signal).await?;
-                        },
                         Some(ChannelOperation::OpenShell | ChannelOperation::OpenDirectTCPIP { .. } | ChannelOperation::OpenDirectStreamlocal { .. } | ChannelOperation::OpenX11 { .. }) => unreachable!(),
-                        Some(ChannelOperation::RequestX11(request)) => {
-                            self.client_channel.request_x11(
-                                false,
-                                request.single_conection,
-                                request.x11_auth_protocol,
-                                request.x11_auth_cookie,
-                                request.x11_screen_number,
-                            ).await?;
-                        },
-                        Some(ChannelOperation::AgentForward) => {
-                            self.client_channel.agent_forward(false).await?;
-                        }
+                        Some(
+                            operation @ (ChannelOperation::Signal(_)
+                            | ChannelOperation::RequestX11(_)
+                            | ChannelOperation::AgentForward),
+                        ) => self.writer.send(operation),
                         Some(ChannelOperation::Close)
                         | None => break,
                     }
                 }
-                channel_event = self.client_channel.wait() => {
+                channel_event = self.reader.wait() => {
                     match channel_event {
                         Some(russh::ChannelMsg::Data { data }) => {
                             let bytes: &[u8] = &data;
@@ -173,13 +165,10 @@ impl SessionChannel {
                                     break;
                                 }
                                 if self.files.as_mut().is_some_and(FileChannel::take_eof) {
-                                    self.client_channel.eof().await?;
+                                    self.writer.send(ChannelOperation::Eof);
                                 }
                             } else {
-                                self.events_tx.send(RCEvent::Output(
-                                    self.channel_id,
-                                    Bytes::from(bytes.to_vec()),
-                                )).await.map_err(|_| SshClientError::MpscError)?;
+                                self.output(Bytes::from(bytes.to_vec())).await?;
                             }
                         }
                         Some(russh::ChannelMsg::Close) => {
@@ -207,12 +196,7 @@ impl SessionChannel {
                         },
                         Some(russh::ChannelMsg::Success | russh::ChannelMsg::WindowAdjusted { .. } | russh::ChannelMsg::XonXoff { .. }) => { }
                         Some(russh::ChannelMsg::ExtendedData { data, ext }) => {
-                            let data: &[u8] = &data;
-                            self.events_tx.send(RCEvent::ExtendedData {
-                                channel: self.channel_id,
-                                data: Bytes::from(data.to_vec()),
-                                ext,
-                            }).await.map_err(|_| SshClientError::MpscError)?;
+                            self.error_output(Bytes::from(data.to_vec()), ext).await?;
                         }
                         Some(msg) => {
                             warn!("unhandled channel message: {:?}", msg);
@@ -225,6 +209,7 @@ impl SessionChannel {
             }
         }
         self.close_and_wait().await;
+        self.writer.close(&mut self.reader).await;
         Ok(())
     }
 
@@ -240,10 +225,7 @@ impl SessionChannel {
         loop {
             while let Some(action) = actions.pop_front() {
                 match action {
-                    Action::Show(bytes) => {
-                        self.send_event(RCEvent::Output(self.channel_id, bytes.into()))
-                            .await?;
-                    }
+                    Action::Show(bytes) => self.output(bytes.into()).await?,
                     Action::Say(message) => self.say(&message).await?,
                     Action::Run(line) => match self.run_line(&host, line).await {
                         Ok(channel) => {
@@ -271,7 +253,7 @@ impl SessionChannel {
                         self.send_event(RCEvent::ExitStatus(self.channel_id, code))
                             .await?;
                         self.send_event(RCEvent::Eof(self.channel_id)).await?;
-                        let _ = self.client_channel.close().await;
+                        self.writer.send(ChannelOperation::Close);
                         return Ok(());
                     }
                 }
@@ -305,7 +287,7 @@ impl SessionChannel {
                     Some(_) => {}
                 },
                 // The session channel on the target going away ends the console.
-                message = self.client_channel.wait() => {
+                message = self.reader.wait() => {
                     if matches!(message, Some(ChannelMsg::Close) | None) {
                         break;
                     }
@@ -351,8 +333,7 @@ impl SessionChannel {
         ext: Option<u32>,
         last_byte: &mut u8,
     ) -> Result<(), SshClientError> {
-        let channel = self.channel_id;
-        let event = if self.terminal {
+        if self.terminal {
             let mut converted = Vec::with_capacity(data.len());
             for &byte in data {
                 if byte == b'\n' && *last_byte != b'\r' {
@@ -361,30 +342,41 @@ impl SessionChannel {
                 converted.push(byte);
                 *last_byte = byte;
             }
-            RCEvent::Output(channel, converted.into())
-        } else {
-            let data = Bytes::copy_from_slice(data);
-            match ext {
-                Some(ext) => RCEvent::ExtendedData { channel, data, ext },
-                None => RCEvent::Output(channel, data),
-            }
-        };
-        self.send_event(event).await
+            return self.output(converted.into()).await;
+        }
+        let data = Bytes::copy_from_slice(data);
+        match ext {
+            Some(ext) => self.error_output(data, ext).await,
+            None => self.output(data).await,
+        }
     }
 
     /// A message of the console's own: on the terminal, or else on standard error.
     async fn say(&mut self, message: &str) -> Result<(), SshClientError> {
-        let channel = self.channel_id;
-        let event = if self.terminal {
-            RCEvent::Output(channel, format!("{message}\r\n").into())
+        if self.terminal {
+            self.output(format!("{message}\r\n").into()).await
         } else {
-            RCEvent::ExtendedData {
-                channel,
-                data: format!("{message}\n").into(),
-                ext: 1,
-            }
-        };
-        self.send_event(event).await
+            self.error_output(format!("{message}\n").into(), 1).await
+        }
+    }
+
+    /// Waits while the client is behind on this channel
+    async fn output(&mut self, data: Bytes) -> Result<(), SshClientError> {
+        let permit = self.output_budget.claim(data.len()).await;
+        self.send_event(RCEvent::Output(self.channel_id, data, permit))
+            .await
+    }
+
+    /// The same, for standard error and the like
+    async fn error_output(&mut self, data: Bytes, ext: u32) -> Result<(), SshClientError> {
+        let permit = self.output_budget.claim(data.len()).await;
+        self.send_event(RCEvent::ExtendedData {
+            channel: self.channel_id,
+            data,
+            ext,
+            permit,
+        })
+        .await
     }
 
     async fn send_event(&mut self, event: RCEvent) -> Result<(), SshClientError> {
@@ -394,28 +386,12 @@ impl SessionChannel {
             .map_err(|_| SshClientError::MpscError)
     }
 
-    async fn request_pty(&mut self, request: &PtyRequest) -> Result<(), SshClientError> {
-        self.client_channel
-            .request_pty(
-                false,
-                &request.term,
-                request.col_width,
-                request.row_height,
-                request.pix_width,
-                request.pix_height,
-                &request.modes,
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Tells the file gate what is about to run, and asks for the terminal it was holding.
-    async fn start_program(&mut self, subsystem: Option<&str>) -> Result<(), SshClientError> {
+    fn start_program(&mut self, subsystem: Option<&str>) {
         let held = self.files.as_mut().and_then(|files| files.start(subsystem));
         if let Some(request) = held {
-            self.request_pty(&request).await?;
+            self.writer.send(ChannelOperation::RequestPty(request));
         }
-        Ok(())
     }
 
     /// Sends on what the file gate let through, each way. `false` when the stream cannot be
@@ -432,16 +408,11 @@ impl SessionChannel {
             }
         };
         if !relay.to_target.is_empty() {
-            self.client_channel.data(&*relay.to_target).await?;
+            self.writer
+                .send(ChannelOperation::Data(Bytes::from(relay.to_target)));
         }
         if !relay.to_client.is_empty() {
-            self.events_tx
-                .send(RCEvent::Output(
-                    self.channel_id,
-                    Bytes::from(relay.to_client),
-                ))
-                .await
-                .map_err(|_| SshClientError::MpscError)?;
+            self.output(Bytes::from(relay.to_client)).await?;
         }
         Ok(true)
     }

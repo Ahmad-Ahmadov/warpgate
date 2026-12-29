@@ -7,6 +7,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use bytes::Bytes;
 use futures::{Future, FutureExt};
+use russh::ChannelWriteHalf;
+use russh::server::Msg;
 use termcolor::Color;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, broadcast, oneshot};
@@ -15,7 +17,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::*;
 use uuid::Uuid;
 use warpgate_common::auth::{AuthStateUserInfo, RememberApprovalBy};
-use warpgate_common::eventhub::{EventHub, EventSender};
+use warpgate_common::eventhub::{EventHub, EventSender, EventSubscription};
 use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::{
     TargetId, TargetSSHOptions, UserFacingReason as _, UserSessionId, WarpgateError,
@@ -29,9 +31,8 @@ use warpgate_core::{
 };
 
 use super::auth::Authenticator;
-use super::channel_registry::{Channel, ChannelRegistry, DeferredEvent};
+use super::channel_registry::{Channel, ChannelRegistry};
 use super::client_link::ClientLink;
-use super::event_intake::EventIntake;
 use super::russh_handler::ServerHandlerEvent;
 use super::service_output::ServiceOutput;
 use super::session_handle::SessionHandleCommand;
@@ -72,7 +73,7 @@ pub enum Event {
     /// The target answered a channel open the client asked for
     ClientChannelOpenResult(Uuid, Result<(), SshClientError>),
     /// The client answered a channel open the target asked for
-    ServerChannelOpenResult(Uuid, Result<ServerChannelId, russh::Error>),
+    ServerChannelOpenResult(Uuid, Result<ChannelWriteHalf<Msg>, russh::Error>),
     AdminApprovalPending {
         /// Why approval is needed, when an access policy asked for it.
         notice: Option<String>,
@@ -108,7 +109,10 @@ pub struct ServerSession {
     target: TargetPhase,
     hub: EventHub<Event>,
     event_sender: EventSender<Event>,
-    intake: EventIntake<Event>,
+    /// Target-side events have a queue of their own, so that a flood of output
+    /// does not hold what the client sends behind it
+    control_events: EventSubscription<Event>,
+    target_events: EventSubscription<Event>,
     service_output: ServiceOutput,
     client: ClientLink,
     auth: Authenticator,
@@ -156,7 +160,6 @@ impl ServerSession {
             .await;
         let target_events = hub.subscribe(|e| matches!(e, Event::Client(_))).await;
         let client = ClientLink::new(protocol_task);
-        let intake = EventIntake::new(control_events, target_events, client.data_slots());
 
         let mut this = Self {
             id,
@@ -171,7 +174,8 @@ impl ServerSession {
             target: TargetPhase::default(),
             hub,
             event_sender: event_sender.clone(),
-            intake,
+            control_events,
+            target_events,
             service_output: ServiceOutput::new(),
             client,
             auth: Authenticator::new(id, remote_address.ip(), services, pre_auth).await?,
@@ -256,7 +260,12 @@ impl ServerSession {
                 } else {
                     Some(inactivity_timeout)
                 };
-                let next_event_fut = this.intake.next();
+                let next_event_fut = async {
+                    tokio::select! {
+                        event = this.control_events.recv() => event,
+                        event = this.target_events.recv() => event,
+                    }
+                };
                 let next_event = match inactivity_timeout {
                     Some(timeout) => tokio::time::timeout(timeout, next_event_fut).await,
                     None => Ok(next_event_fut.await),
@@ -576,7 +585,7 @@ impl ServerSession {
                     let e = if let Some(ch) = e.channel()
                         && let Some(channel) = self.channels.get_mut(&ch)
                     {
-                        match channel.try_defer(e, || self.intake.take_slot()) {
+                        match channel.try_defer(e) {
                             Ok(()) => {
                                 debug!(channel=%ch, "Deferring event until the channel open resolves");
                                 return Ok(());
@@ -661,13 +670,18 @@ impl ServerSession {
                 }
                 Event::ServerChannelOpenResult(id, result) => {
                     match result {
-                        Ok(server_channel_id) => {
-                            if let Some(deferred) =
-                                self.channels.confirm_server_open(id, server_channel_id)
-                            {
+                        Ok(writer) => {
+                            let client_id = writer.id();
+                            let deferred = self
+                                .channels
+                                .confirm_server_open(id, ServerChannelId(client_id));
+                            self.client.add_channel(writer);
+                            if let Some(deferred) = deferred {
                                 self.replay_deferred(deferred).await?;
                             } else {
                                 debug!(channel=%id, "Open resolved for an already-closed channel");
+                                // Nothing else would ever close it
+                                let _ = self.client.close_channel(client_id);
                                 self.replay_deferred_server_events().await?;
                             }
                         }
@@ -729,7 +743,7 @@ impl ServerSession {
                 open.channel,
                 open.operation,
                 Some(open.recording),
-                open.open_handle,
+                open.request,
             );
         }
         Ok(())
@@ -738,11 +752,8 @@ impl ServerSession {
     /// Re-dispatch everything held back while a channel's open was in flight.
     /// Events whose channel is still opening are deferred again by
     /// [`Self::handle_event`], so overlapping opens replay safely
-    async fn replay_deferred(&mut self, deferred: Vec<DeferredEvent>) -> Result<(), WarpgateError> {
-        for (event, slot) in deferred {
-            if let Some(slot) = slot {
-                self.intake.restore_slot(slot);
-            }
+    async fn replay_deferred(&mut self, deferred: Vec<RCEvent>) -> Result<(), WarpgateError> {
+        for event in deferred {
             self.handle_event(Event::Client(event)).await?;
         }
         self.replay_deferred_server_events().await

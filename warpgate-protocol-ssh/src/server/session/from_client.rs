@@ -7,7 +7,6 @@ use std::str::FromStr;
 use anyhow::Result;
 use bytes::Bytes;
 use russh::Sig;
-use russh::server::ChannelOpenHandle;
 use tokio::sync::oneshot;
 use tracing::*;
 use uuid::Uuid;
@@ -23,7 +22,7 @@ use super::{
 use crate::server::auth::{AuthAttempt, AuthVerdict, Login, LoginDestination};
 use crate::server::channel_registry::Channel;
 use crate::server::exec_recording::is_scp_transfer;
-use crate::server::russh_handler::ServerHandlerEvent;
+use crate::server::russh_handler::{ClientOpenRequest, ServerHandlerEvent};
 use crate::server::target_menu::spawn_target_menu_loop;
 use crate::server::target_phase::{DirectOpen, PendingDirectOpen};
 use crate::{
@@ -137,7 +136,7 @@ impl ServerSession {
                 self.client.authenticated(handle.0);
             }
 
-            ServerHandlerEvent::ChannelOpenSession(server_channel_id, reply) => {
+            ServerHandlerEvent::ChannelOpenSession(server_channel_id, request) => {
                 if !self.admit_client_open(server_channel_id) {
                     return Ok(());
                 }
@@ -146,7 +145,7 @@ impl ServerSession {
                     server_channel_id,
                     ChannelOperation::OpenShell,
                     None,
-                    reply.0,
+                    request,
                 );
             }
 
@@ -254,13 +253,13 @@ impl ServerSession {
                 let _ = reply.send(true);
             }
 
-            ServerHandlerEvent::ChannelOpenDirectTcpIp(channel, params, reply) => {
-                self._channel_open_direct_tcpip(channel, params, reply.0)
+            ServerHandlerEvent::ChannelOpenDirectTcpIp(channel, params, request) => {
+                self._channel_open_direct_tcpip(channel, params, request)
                     .await;
             }
 
-            ServerHandlerEvent::ChannelOpenDirectStreamlocal(channel, path, reply) => {
-                self._channel_open_direct_streamlocal(channel, path, reply.0)
+            ServerHandlerEvent::ChannelOpenDirectStreamlocal(channel, path, request) => {
+                self._channel_open_direct_streamlocal(channel, path, request)
                     .await;
             }
 
@@ -305,7 +304,7 @@ impl ServerSession {
         &mut self,
         channel: ServerChannelId,
         params: DirectTCPIPParams,
-        open_handle: ChannelOpenHandle,
+        request: ClientOpenRequest,
     ) {
         info!(%channel, "Opening direct TCP/IP channel from {}:{} to {}:{}", params.originator_address, params.originator_port, params.host_to_connect, params.port_to_connect);
         let key = TrafficRecorderKey::Tcp(params.host_to_connect.clone(), params.port_to_connect);
@@ -324,7 +323,7 @@ impl ServerSession {
             channel,
             ChannelOperation::OpenDirectTCPIP(params),
             (key, metadata, connection_params),
-            open_handle,
+            request,
         )
         .await;
     }
@@ -333,7 +332,7 @@ impl ServerSession {
         &mut self,
         channel: ServerChannelId,
         path: String,
-        open_handle: ChannelOpenHandle,
+        request: ClientOpenRequest,
     ) {
         info!(%channel, "Opening direct streamlocal channel to {}", path);
         let key = TrafficRecorderKey::Socket(path.clone());
@@ -345,7 +344,7 @@ impl ServerSession {
             channel,
             ChannelOperation::OpenDirectStreamlocal(path),
             (key, metadata, connection_params),
-            open_handle,
+            request,
         )
         .await;
     }
@@ -355,7 +354,7 @@ impl ServerSession {
         channel: ServerChannelId,
         operation: ChannelOperation,
         recording: TrafficRecording,
-        open_handle: ChannelOpenHandle,
+        request: ClientOpenRequest,
     ) {
         if !self.admit_client_open(channel) {
             return;
@@ -368,14 +367,14 @@ impl ServerSession {
             channel,
             operation,
             recording,
-            open_handle,
+            request,
         };
         match self.target.direct_open(open) {
             DirectOpen::Proceed(open) => self._channel_open(
                 open.channel,
                 open.operation,
                 Some(open.recording),
-                open.open_handle,
+                open.request,
             ),
             DirectOpen::Parked => {
                 debug!(%channel, "Holding port forward until the target session starts");
@@ -385,7 +384,7 @@ impl ServerSession {
     }
 
     /// Whether another client channel open may be taken on. A refused open's
-    /// handle is dropped by the caller, which rejects it
+    /// request is dropped by the caller, which rejects it
     fn admit_client_open(&self, channel: ServerChannelId) -> bool {
         let pending = self.target.parked_direct_opens() + self.channels.pending_client_opens();
         if pending >= MAX_PENDING_CHANNEL_OPENS {
@@ -404,12 +403,12 @@ impl ServerSession {
         channel: ServerChannelId,
         operation: ChannelOperation,
         recording: Option<TrafficRecording>,
-        open_handle: ChannelOpenHandle,
+        request: ClientOpenRequest,
     ) {
         let session = matches!(operation, ChannelOperation::OpenShell);
         let id = self
             .channels
-            .begin_client_open(channel, session, open_handle, recording);
+            .begin_client_open(channel, session, request, recording);
         let sender = self.event_sender.clone();
         self.send_command_with_reply(
             RCCommand::Channel(id, operation),
@@ -776,6 +775,9 @@ impl ServerSession {
     }
 
     fn _channel_close(&mut self, server_channel_id: ServerChannelId) -> Result<()> {
+        // Also for a channel the target closed first: its output may still be
+        // waiting for a client that has now given up on it
+        self.client.channel_closed(server_channel_id.0);
         let Ok(channel_id) = self.map_channel(server_channel_id) else {
             debug!(channel=%server_channel_id.0, "Channel already closed");
             return Ok(());

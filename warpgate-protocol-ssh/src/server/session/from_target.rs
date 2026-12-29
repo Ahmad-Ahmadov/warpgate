@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::Future;
 use russh::keys::{PublicKey, PublicKeyBase64};
+use russh::server::Msg;
 use russh::{ChannelId, ChannelOpenFailure};
 use tokio::sync::oneshot;
 use tracing::*;
@@ -23,13 +24,12 @@ use super::{
 };
 use crate::server::channel_registry::Channel;
 use crate::{
-    ChannelOperation, ConnectionError, RCCommand, RCEvent, RCState, ServerChannelId,
-    SshClientError, SshRecordingMetadata,
+    ChannelOperation, ConnectionError, RCCommand, RCEvent, RCState, SshClientError,
+    SshRecordingMetadata,
 };
 
 /// How long the client has to answer a channel open requested by the target.
-/// Output deferred on an unanswered open keeps outbound slots from the other
-/// channels
+/// An unanswered one keeps the target's channel and what was deferred on it
 const SERVER_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl ServerSession {
@@ -53,8 +53,8 @@ impl ServerSession {
         Ok(())
     }
 
-    /// Opens a server->client channel in the background and delivers the
-    /// resulting channel id back into the event loop as an event. Awaiting
+    /// Opens a server->client channel in the background and delivers its
+    /// write half back into the event loop as an event. Awaiting
     /// the client's confirmation inline would deadlock: the russh session
     /// loop might itself be blocked on a handler event that this event loop
     /// hasn't gotten to yet (#1459). The registry entry created here is what
@@ -62,9 +62,7 @@ impl ServerSession {
     fn open_server_channel_in_background(
         &mut self,
         id: Uuid,
-        open: impl Future<Output = Result<russh::Channel<russh::server::Msg>, russh::Error>>
-        + Send
-        + 'static,
+        open: impl Future<Output = Result<russh::Channel<Msg>, russh::Error>> + Send + 'static,
     ) {
         if self.channels.pending_server_opens() >= MAX_PENDING_CHANNEL_OPENS {
             warn!(channel=%id, "Too many channel opens awaiting the client, refusing");
@@ -75,7 +73,8 @@ impl ServerSession {
         let sender = self.event_sender.clone();
         tokio::spawn(async move {
             let result = match tokio::time::timeout(SERVER_CHANNEL_OPEN_TIMEOUT, open).await {
-                Ok(result) => result.map(|channel| ServerChannelId(channel.id())),
+                // The read half is dropped, as for the channels the client opens
+                Ok(result) => result.map(|channel| channel.split().1),
                 Err(elapsed) => Err(elapsed.into()),
             };
             let _ = sender
@@ -90,9 +89,7 @@ impl ServerSession {
         &mut self,
         id: Uuid,
         recording: TrafficRecording,
-        open: impl Future<Output = Result<russh::Channel<russh::server::Msg>, russh::Error>>
-        + Send
-        + 'static,
+        open: impl Future<Output = Result<russh::Channel<Msg>, russh::Error>> + Send + 'static,
     ) {
         let recorder = match self.record_connection(recording).await {
             Ok(recorder) => recorder,
@@ -192,16 +189,15 @@ impl ServerSession {
                 )))
                 .await;
             }
-            RCEvent::Output(channel, data) => {
+            RCEvent::Output(channel, data, permit) => {
                 if let Some(channel_state) = self.channels.get_mut(&channel)
                     && let Err(error) = channel_state.record_output(&data).await
                 {
                     return self.fail_on_recording_error(error).await;
                 }
 
-                let slot = self.intake.take_slot();
                 let id = self.client_channel(&channel)?;
-                if let Err(error) = self.client.write(id, data, slot) {
+                if let Err(error) = self.client.write(id, data, permit) {
                     return self.fail_on_channel_writer_error(error).await;
                 }
             }
@@ -246,15 +242,19 @@ impl ServerSession {
                     .exit_signal(id, signal_name, core_dumped, error_message, lang_tag)?;
                 self.release_held_eof(&channel, id)?;
             }
-            RCEvent::ExtendedData { channel, data, ext } => {
+            RCEvent::ExtendedData {
+                channel,
+                data,
+                ext,
+                permit,
+            } => {
                 if let Some(channel_state) = self.channels.get_mut(&channel)
                     && let Err(error) = channel_state.audit.on_error_output(&data).await
                 {
                     return self.fail_on_recording_error(error.into()).await;
                 }
-                let slot = self.intake.take_slot();
                 let id = self.client_channel(&channel)?;
-                if let Err(error) = self.client.write_extended(id, ext, data, slot) {
+                if let Err(error) = self.client.write_extended(id, ext, data, permit) {
                     return self.fail_on_channel_writer_error(error).await;
                 }
             }
@@ -282,10 +282,9 @@ impl ServerSession {
                 {
                     return self.fail_on_recording_error(error.into()).await;
                 }
-                let slot = self.intake.take_slot();
                 if let Err(error) = self
                     .client
-                    .write_extended(id, 1, message.into_bytes(), slot)
+                    .write_extended(id, 1, message.into_bytes(), None)
                 {
                     return self.fail_on_channel_writer_error(error).await;
                 }
@@ -485,7 +484,10 @@ impl ServerSession {
                     },
                     None => None,
                 };
-                if let Some(deferred) = self.channels.accept_client_open(id, recorder).await {
+                if let Some((writer, deferred)) =
+                    self.channels.accept_client_open(id, recorder).await
+                {
+                    self.client.add_channel(writer);
                     self.replay_deferred(deferred).await?;
                 } else {
                     debug!(channel=%id, "Open resolved for an already-closed channel");

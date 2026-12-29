@@ -173,7 +173,8 @@ async fn relay_events(
             RCEvent::State(RCState::Connected) => {
                 session.set_phase(LiveSessionPhase::Connected).await;
             }
-            RCEvent::Output(channel_id, data) => {
+            // The permit is kept until the output is queued for the browser
+            RCEvent::Output(channel_id, data, _permit) => {
                 if session.on_output(channel_id, &data).await {
                     session
                         .push(ServerMessage::Output { channel_id, data })
