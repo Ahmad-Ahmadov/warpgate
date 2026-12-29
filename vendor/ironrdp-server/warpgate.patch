@@ -1,28 +1,20 @@
-diff -ruN ironrdp-server-1f4dee6b/src/builder.rs base/ironrdp-server/src/builder.rs
---- ironrdp-server-1f4dee6b/src/builder.rs	2026-12-11 18:15:03.901004200 +0400
-+++ base/ironrdp-server/src/builder.rs	2026-12-11 18:15:13.578995500 +0400
-@@ -13,7 +13,7 @@
+diff -ruN a/src/builder.rs b/src/builder.rs
+--- a/src/builder.rs	2026-12-29 11:36:24.422116100 +0400
++++ b/src/builder.rs	2026-12-29 11:36:24.797336700 +0400
+@@ -15,7 +15,7 @@
  use super::handler::{KeyboardEvent, MouseEvent, RdpServerInputHandler};
  use super::server::{
-     ConnectionBinder, ConnectionHandler, ConnectionPolicy, CredentialValidator, RdpServer, RdpServerOptions,
--    RdpServerSecurity, StaticChannelFactory,
-+    RdpServerSecurity, StaticChannelFactory, TlsConfigSelector,
+     ConnectionBinder, ConnectionHandler, ConnectionPolicy, CredentialValidator, DynamicChannelFactory, RdpServer,
+-    RdpServerOptions, RdpServerSecurity, StaticChannelFactory,
++    RdpServerOptions, RdpServerSecurity, StaticChannelFactory, TlsConfigSelector,
  };
  use crate::error::ServerResult;
  #[cfg(feature = "usb")]
-@@ -65,6 +65,8 @@
-     remotefx_quant: Quant,
-     remotefx_entropy_coder: Option<EntropyBits>,
-     udp_bind_addr: Option<SocketAddr>,
-+    max_static_channel_message_size: Option<usize>,
-+    max_dynamic_channel_message_size: Option<usize>,
- }
- 
- pub struct RdpServerBuilder<State> {
-@@ -109,6 +111,15 @@
+@@ -117,6 +117,15 @@
+             },
          }
      }
- 
++
 +    pub fn with_tls_config_per_client(self, select: TlsConfigSelector) -> RdpServerBuilder<WantsHandler> {
 +        RdpServerBuilder {
 +            state: WantsHandler {
@@ -31,548 +23,73 @@ diff -ruN ironrdp-server-1f4dee6b/src/builder.rs base/ironrdp-server/src/builder
 +            },
 +        }
 +    }
-+
+ 
      pub fn with_hybrid(self, acceptor: impl Into<TlsAcceptor>, pub_key: Vec<u8>) -> RdpServerBuilder<WantsHandler> {
          RdpServerBuilder {
-             state: WantsHandler {
-@@ -180,6 +191,8 @@
-                 remotefx_quant: Quant::default(),
-                 remotefx_entropy_coder: None,
-                 udp_bind_addr: None,
-+                max_static_channel_message_size: None,
-+                max_dynamic_channel_message_size: None,
-             },
-         }
-     }
-@@ -216,6 +229,8 @@
-                 remotefx_quant: Quant::default(),
-                 remotefx_entropy_coder: None,
-                 udp_bind_addr: None,
-+                max_static_channel_message_size: None,
-+                max_dynamic_channel_message_size: None,
-             },
-         }
-     }
-@@ -471,6 +486,28 @@
-         self
-     }
- 
-+    /// Bounds the messages a client sends on each static channel. A message over the limit,
-+    /// declared or received, ends the session. Clipboard content travels as one message, so
-+    /// the limit must exceed the largest clipboard payload worth supporting. Without a dynamic
-+    /// channel limit, it also bounds each DRDYNVC PDU, which a conforming client keeps under
-+    /// 1,600 bytes.
-+    ///
-+    /// Unset by default: a message is bounded only by its declared length, up to 4 GiB.
-+    pub fn with_max_static_channel_message_size(mut self, max_message_size: usize) -> Self {
-+        self.state.max_static_channel_message_size = Some(max_message_size);
-+        self
-+    }
-+
-+    /// Bounds the messages a client sends on each dynamic channel; a declared length over the
-+    /// limit ends the session. It must cover the largest legitimate message of every attached
-+    /// dynamic channel, e.g. a 65,542-byte EGFX cache import offer.
-+    ///
-+    /// Unset by default: a message is bounded only by its declared length, up to 4 GiB.
-+    pub fn with_max_dynamic_channel_message_size(mut self, max_message_size: usize) -> Self {
-+        self.state.max_dynamic_channel_message_size = Some(max_message_size);
-+        self
-+    }
-+
-     pub fn build(self) -> RdpServer {
-         let mut server = RdpServer::new(
-             RdpServerOptions {
-@@ -483,6 +520,8 @@
-                 remotefx_quant: self.state.remotefx_quant,
-                 remotefx_entropy_coder: self.state.remotefx_entropy_coder,
-                 udp_bind_addr: self.state.udp_bind_addr,
-+                max_static_channel_message_size: self.state.max_static_channel_message_size,
-+                max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
-             },
-             self.state.handler,
-             self.state.display,
-diff -ruN ironrdp-server-1f4dee6b/src/display.rs base/ironrdp-server/src/display.rs
---- ironrdp-server-1f4dee6b/src/display.rs	2026-12-11 18:15:01.762225500 +0400
-+++ base/ironrdp-server/src/display.rs	2026-12-11 18:15:13.583438000 +0400
-@@ -31,9 +31,10 @@
+diff -ruN a/src/display.rs b/src/display.rs
+--- a/src/display.rs	2026-12-29 11:36:24.422777500 +0400
++++ b/src/display.rs	2026-12-29 11:36:24.811202000 +0400
+@@ -52,10 +52,13 @@
      RGBAPointer(RGBAPointer),
-     /// A pointer shape wider or taller than the 96x96 ceiling `RGBAPointer` can carry
-     /// (MS-RDPBCGR 2.2.7.2.7), up to 384x384. Only usable when the client's negotiated
--    /// Large Pointer Capability Set includes `LARGE_POINTER_FLAG_384x384`; dropped
--    /// otherwise. See [`RGBAPointer`] for shapes up to 96x96 (32x32 without that
--    /// capability set at all).
-+    /// Large Pointer Capability Set includes `LARGE_POINTER_FLAG_384x384`. Otherwise it goes
-+    /// as an [`RGBAPointer`] would if it fits one, and as the client's default pointer if
-+    /// not (a Warpgate change; upstream drops it). See [`RGBAPointer`] for shapes up to
-+    /// 96x96 (32x32 without that capability set at all).
+     /// A pointer shape up to 384x384, sent as a Fast-Path Large Pointer Update (MS-RDPBCGR 2.2.9.1.2.1.11).
+     /// Only usable when the client's negotiated Large Pointer Capability Set (MS-RDPBCGR 2.2.7.2.7)
+-    /// includes `LARGE_POINTER_FLAG_384x384`; dropped otherwise.
+-    /// An [`RGBAPointer`] or [`ColorPointer`] above the client's Color/New Pointer Update ceiling
+-    /// (96x96 with `LARGE_POINTER_FLAG_96x96`, 32x32 otherwise) is promoted to one under the same conditions
+-    /// and dropped otherwise.
++    /// includes `LARGE_POINTER_FLAG_384x384`. An [`RGBAPointer`] or [`ColorPointer`] above the client's
++    /// Color/New Pointer Update ceiling (96x96 with `LARGE_POINTER_FLAG_96x96`, 32x32 otherwise) is promoted
++    /// to one under the same conditions.
++    ///
++    /// A Warpgate change: a `LargePointer` or [`RGBAPointer`] the client cannot take goes as its default
++    /// pointer (upstream drops it, which leaves the shape before it on screen). A [`ColorPointer`] is
++    /// dropped, as upstream does.
      LargePointer(LargePointer),
      HidePointer,
      DefaultPointer,
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/bitmap.rs base/ironrdp-server/src/encoder/bitmap.rs
---- ironrdp-server-1f4dee6b/src/encoder/bitmap.rs	2026-12-11 18:15:01.928326300 +0400
-+++ base/ironrdp-server/src/encoder/bitmap.rs	2026-12-11 18:15:13.610736700 +0400
-@@ -1,117 +1,266 @@
--use core::num::NonZeroUsize;
-+//! Warpgate: RDP 6.0 bitmap updates (MS-RDPBCGR 2.2.9.1.1.3.1.2), lossless, for a client that
-+//! shares no bitmap codec with the server or takes no surface commands.
-+//!
-+//! Upstream's snapshot sent the first kind of client raw 32-bit surface bits, about 8 MB for a
-+//! 1080p screen, and sent the second bitmaps as tall as a fast-path update allows, failing any
-+//! whose width is not a multiple of four. Here a bitmap goes as tiles of at most 64x64, as
-+//! Windows servers send them and as FreeRDP's planar decoder requires, each padded to a width
-+//! that is a multiple of four. The padding repeats the last column and lies outside the tile's
-+//! destination rectangle, so no client shows it. Each tile is RLE-compressed unless that comes
-+//! out larger than its planes, and the tiles are encoded in parallel.
- 
--use ironrdp_core::{Encode as _, WriteCursor, cast_int, cast_length, invalid_field_err};
-+use ironrdp_core::{Encode as _, WriteCursor, cast_length};
- use ironrdp_graphics::image_processing::PixelFormat;
- use ironrdp_graphics::rdp6::{
-     ABgrChannels, ARgbChannels, BgrAChannels, BitmapEncodeError, BitmapStreamEncoder, RgbAChannels,
- };
--use ironrdp_pdu::bitmap::{self, BitmapData, BitmapUpdateData, Compression};
-+use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, CompressedDataHeader, Compression};
- use ironrdp_pdu::geometry::InclusiveRectangle;
- 
- use crate::BitmapUpdate;
- 
--// PERF: we could also remove the need for this buffer
--#[derive(Clone)]
--pub(crate) struct BitmapEncoder {
--    buffer: Vec<u8>,
-+/// The largest tile, per side.
-+pub(crate) const TILE_SIZE: u16 = 64;
-+
-+/// A tile's place in its bitmap: x, y, width, height.
-+type TileRect = (u16, u16, u16, u16);
-+
-+struct EncodedTile {
-+    rect: TileRect,
-+    /// The width the tile is sent at, a multiple of four.
-+    padded_width: u16,
-+    stream: Vec<u8>,
- }
- 
--impl BitmapEncoder {
--    pub(crate) fn new() -> Self {
--        Self {
--            buffer: vec![0; usize::from(u16::MAX)],
--        }
-+/// The TS_UPDATE_BITMAP_DATA that paints `bitmap`.
-+pub(crate) fn encode(bitmap: &BitmapUpdate) -> Result<Vec<u8>, BitmapEncodeError> {
-+    #[cfg(feature = "rayon")]
-+    use rayon::prelude::*;
-+
-+    let rects = tile_rects(bitmap.width.get(), bitmap.height.get());
-+    #[cfg(feature = "rayon")]
-+    let rects = rects.into_par_iter();
-+    #[cfg(not(feature = "rayon"))]
-+    let rects = rects.into_iter();
-+    let tiles: Vec<EncodedTile> = rects.map(|rect| encode_tile(bitmap, rect)).collect::<Result<_, _>>()?;
-+
-+    let bits_per_pixel = u16::from(bitmap.format.bytes_per_pixel()) * 8;
-+    let mut rectangles = Vec::with_capacity(tiles.len());
-+    for tile in &tiles {
-+        let (x, y, width, height) = tile.rect;
-+        let left = bitmap.x + x;
-+        let top = bitmap.y + y;
-+        rectangles.push(BitmapData {
-+            rectangle: InclusiveRectangle {
-+                left,
-+                top,
-+                right: left + width - 1,
-+                bottom: top + height - 1,
-+            },
-+            width: tile.padded_width,
-+            height,
-+            bits_per_pixel,
-+            compression_flags: Compression::BITMAP_COMPRESSION,
-+            compressed_data_header: Some(CompressedDataHeader {
-+                main_body_size: cast_length!("main body size", tile.stream.len()).map_err(BitmapEncodeError::Encode)?,
-+                scan_width: tile.padded_width,
-+                uncompressed_size: tile.padded_width * height * u16::from(bitmap.format.bytes_per_pixel()),
-+            }),
-+            bitmap_data: &tile.stream,
-+        });
-     }
- 
--    pub(crate) fn encode(&mut self, bitmap: &BitmapUpdate, output: &mut [u8]) -> Result<usize, BitmapEncodeError> {
--        // FIXME: support non-multiple of 4 widths.
--        //
--        // It’s not clear how to achieve that yet, but generally, server uses multiple of 4-widths,
--        // and client has surface capabilities, so this path is unlikely.
--        if !bitmap.width.get().is_multiple_of(4) {
--            return Err(BitmapEncodeError::Encode(invalid_field_err!(
--                "bitmap",
--                "Width must be a multiple of 4"
--            )));
--        }
-+    let update = BitmapUpdateData { rectangles };
-+    let mut output = vec![0; update.size()];
-+    update
-+        .encode(&mut WriteCursor::new(&mut output))
-+        .map_err(BitmapEncodeError::Encode)?;
-+    Ok(output)
-+}
- 
--        let bytes_per_pixel = u16::from(bitmap.format.bytes_per_pixel());
--        let row_len = bitmap.width.get() * bytes_per_pixel;
--        let chunk_height = u16::MAX / row_len;
--
--        let mut cursor = WriteCursor::new(output);
--        let stride = bitmap.stride.get();
--        let chunks = bitmap.data.chunks(stride * usize::from(chunk_height));
--
--        let total = cast_int!("chunks length lower bound", chunks.size_hint().0).map_err(BitmapEncodeError::Encode)?;
--        BitmapUpdateData::encode_header(total, &mut cursor).map_err(BitmapEncodeError::Encode)?;
--
--        for (i, chunk) in chunks.enumerate() {
--            let height = cast_int!("bitmap height", chunk.len() / stride).map_err(BitmapEncodeError::Encode)?;
--            let i: u16 = cast_int!("chunk idx", i).map_err(BitmapEncodeError::Encode)?;
--            let top = bitmap.y + i * chunk_height;
--
--            let encoder = BitmapStreamEncoder::new(NonZeroUsize::from(bitmap.width).get(), usize::from(height));
--
--            let len = {
--                let pixels = chunk
--                    .chunks(stride)
--                    .map(|row| &row[..usize::from(row_len)])
--                    .rev()
--                    .flat_map(|row| row.chunks(usize::from(bytes_per_pixel)));
--
--                Self::encode_iter(encoder, bitmap.format, pixels, self.buffer.as_mut_slice())?
--            };
--
--            let data = BitmapData {
--                rectangle: InclusiveRectangle {
--                    left: bitmap.x,
--                    top,
--                    right: bitmap.x + bitmap.width.get() - 1,
--                    bottom: top + height - 1,
--                },
--                width: u16::from(bitmap.width),
--                height,
--                bits_per_pixel: u16::from(bitmap.format.bytes_per_pixel()) * 8,
--                compression_flags: Compression::BITMAP_COMPRESSION,
--                compressed_data_header: Some(bitmap::CompressedDataHeader {
--                    main_body_size: cast_length!("main body size", len).map_err(BitmapEncodeError::Encode)?,
--                    scan_width: u16::from(bitmap.width),
--                    uncompressed_size: height * row_len,
--                }),
--                bitmap_data: &self.buffer[..len],
--            };
-+/// The tiles that cover a `width` by `height` bitmap, row by row.
-+fn tile_rects(width: u16, height: u16) -> Vec<TileRect> {
-+    let step = usize::from(TILE_SIZE);
-+    (0..height)
-+        .step_by(step)
-+        .flat_map(|y| {
-+            (0..width)
-+                .step_by(step)
-+                .map(move |x| (x, y, TILE_SIZE.min(width - x), TILE_SIZE.min(height - y)))
-+        })
-+        .collect()
-+}
- 
--            data.encode(&mut cursor).map_err(BitmapEncodeError::Encode)?;
-+fn encode_tile(bitmap: &BitmapUpdate, rect: TileRect) -> Result<EncodedTile, BitmapEncodeError> {
-+    let (x, y, width, height) = rect;
-+    let padded_width = width.next_multiple_of(4);
-+    let bpp = usize::from(bitmap.format.bytes_per_pixel());
-+    let stride = bitmap.stride.get();
-+    let row_len = usize::from(width) * bpp;
-+
-+    // Bottom-up, as a bitmap's rows go, each padded with copies of its last pixel.
-+    let mut pixels = Vec::with_capacity(usize::from(padded_width) * usize::from(height) * bpp);
-+    for row in (usize::from(y)..usize::from(y) + usize::from(height)).rev() {
-+        let start = row * stride + usize::from(x) * bpp;
-+        let line = &bitmap.data[start..start + row_len];
-+        pixels.extend_from_slice(line);
-+        let last = &line[row_len - bpp..];
-+        for _ in width..padded_width {
-+            pixels.extend_from_slice(last);
-         }
-+    }
- 
--        Ok(cursor.pos())
-+    // A header byte, the three planes, and a padding byte: the stream without RLE. RLE is kept
-+    // only if it fits in that, which is all the room it gets.
-+    let planes = 3 * usize::from(padded_width) * usize::from(height);
-+    let mut stream = vec![0; planes + 2];
-+    let mut encoder = BitmapStreamEncoder::new(usize::from(padded_width), usize::from(height));
-+    let len = match encode_planes(&mut encoder, bitmap.format, &pixels, &mut stream, true) {
-+        Ok(len) => len,
-+        Err(_) => encode_planes(&mut encoder, bitmap.format, &pixels, &mut stream, false)?,
-+    };
-+    stream.truncate(len);
-+
-+    Ok(EncodedTile {
-+        rect,
-+        padded_width,
-+        stream,
-+    })
-+}
-+
-+fn encode_planes(
-+    encoder: &mut BitmapStreamEncoder,
-+    format: PixelFormat,
-+    pixels: &[u8],
-+    dst: &mut [u8],
-+    rle: bool,
-+) -> Result<usize, BitmapEncodeError> {
-+    match format {
-+        PixelFormat::ARgb32 | PixelFormat::XRgb32 => encoder.encode_bitmap::<ARgbChannels>(pixels, dst, rle),
-+        PixelFormat::RgbA32 | PixelFormat::RgbX32 => encoder.encode_bitmap::<RgbAChannels>(pixels, dst, rle),
-+        PixelFormat::ABgr32 | PixelFormat::XBgr32 => encoder.encode_bitmap::<ABgrChannels>(pixels, dst, rle),
-+        PixelFormat::BgrA32 | PixelFormat::BgrX32 => encoder.encode_bitmap::<BgrAChannels>(pixels, dst, rle),
-     }
-+}
- 
--    fn encode_iter<'a, P>(
--        mut encoder: BitmapStreamEncoder,
--        format: PixelFormat,
--        src: P,
--        dst: &mut [u8],
--    ) -> Result<usize, BitmapEncodeError>
--    where
--        P: Iterator<Item = &'a [u8]> + Clone,
--    {
--        let written = match format {
--            PixelFormat::ARgb32 | PixelFormat::XRgb32 => {
--                encoder.encode_pixels_stream::<_, ARgbChannels>(src, dst, true)?
--            }
--            PixelFormat::RgbA32 | PixelFormat::RgbX32 => {
--                encoder.encode_pixels_stream::<_, RgbAChannels>(src, dst, true)?
-+#[cfg(test)]
-+mod tests {
-+    use core::num::{NonZeroU16, NonZeroUsize};
-+
-+    use ironrdp_core::decode;
-+    use ironrdp_graphics::rdp6::BitmapStreamDecoder;
-+
-+    use super::*;
-+
-+    /// A `width` by `height` BGRA bitmap at (`x`, `y`), from `pixel(column, row)`.
-+    fn bitmap(x: u16, y: u16, width: u16, height: u16, pixel: impl Fn(usize, usize) -> [u8; 4]) -> BitmapUpdate {
-+        let mut data = Vec::new();
-+        for row in 0..usize::from(height) {
-+            for column in 0..usize::from(width) {
-+                data.extend_from_slice(&pixel(column, row));
-             }
--            PixelFormat::ABgr32 | PixelFormat::XBgr32 => {
--                encoder.encode_pixels_stream::<_, ABgrChannels>(src, dst, true)?
--            }
--            PixelFormat::BgrA32 | PixelFormat::BgrX32 => {
--                encoder.encode_pixels_stream::<_, BgrAChannels>(src, dst, true)?
-+        }
-+        BitmapUpdate {
-+            x,
-+            y,
-+            width: NonZeroU16::new(width).unwrap(),
-+            height: NonZeroU16::new(height).unwrap(),
-+            format: PixelFormat::BgrA32,
-+            data: data.into(),
-+            stride: NonZeroUsize::new(usize::from(width) * 4).unwrap(),
-+        }
-+    }
-+
-+    fn noise(column: usize, row: usize) -> [u8; 4] {
-+        let mut state = (column as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (row as u64 + 7) << 32;
-+        state ^= state >> 29;
-+        state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-+        state ^= state >> 32;
-+        let [b, g, r, ..] = state.to_le_bytes();
-+        [b, g, r, 0xff]
-+    }
-+
-+    fn flat(_: usize, row: usize) -> [u8; 4] {
-+        [0x30, 0x60, 0x90 + (row / 16) as u8, 0xff]
-+    }
-+
-+    /// Decode what `encode` wrote and check that it paints exactly `bitmap`.
-+    fn assert_paints(bitmap: &BitmapUpdate) {
-+        let update_data = encode(bitmap).unwrap();
-+        let update: BitmapUpdateData<'_> = decode(&update_data).unwrap();
-+        let (left, top) = (usize::from(bitmap.x), usize::from(bitmap.y));
-+        let (width, height) = (usize::from(bitmap.width.get()), usize::from(bitmap.height.get()));
-+        let mut painted = vec![false; width * height];
-+
-+        for tile in &update.rectangles {
-+            let rect = &tile.rectangle;
-+            let tile_width = usize::from(rect.right - rect.left) + 1;
-+            let tile_height = usize::from(rect.bottom - rect.top) + 1;
-+            assert!(tile_width <= 64 && tile_height <= 64, "{rect:?} is larger than 64x64");
-+            assert_eq!(tile.width % 4, 0, "{rect:?} is sent {} wide", tile.width);
-+            assert!(usize::from(tile.width) >= tile_width && usize::from(tile.width) < tile_width + 4);
-+            assert_eq!(usize::from(tile.height), tile_height);
-+            assert_eq!(tile.bits_per_pixel, 32);
-+            assert!(tile.compression_flags.contains(Compression::BITMAP_COMPRESSION));
-+            let header = tile.compressed_data_header.as_ref().unwrap();
-+            assert_eq!(usize::from(header.main_body_size), tile.bitmap_data.len());
-+            assert_eq!(header.scan_width, tile.width);
-+
-+            let mut rgb = Vec::new();
-+            BitmapStreamDecoder::default()
-+                .decode_bitmap_stream_to_rgb24(tile.bitmap_data, &mut rgb, usize::from(tile.width), tile_height)
-+                .unwrap();
-+            assert_eq!(rgb.len(), usize::from(tile.width) * tile_height * 3);
-+            let tile_left = usize::from(rect.left) - left;
-+            for (bottom_up, line) in rgb.chunks_exact(usize::from(tile.width) * 3).enumerate() {
-+                let row = usize::from(rect.top) - top + tile_height - 1 - bottom_up;
-+                for (column, decoded) in line.chunks_exact(3).enumerate() {
-+                    // The padding repeats the last column.
-+                    let source_column = tile_left + column.min(tile_width - 1);
-+                    let start = (row * width + source_column) * 4;
-+                    let expected = [bitmap.data[start + 2], bitmap.data[start + 1], bitmap.data[start]];
-+                    assert_eq!(decoded, expected, "pixel ({source_column}, {row}) of {rect:?}");
-+                    if column < tile_width {
-+                        let pixel = &mut painted[row * width + source_column];
-+                        assert!(!*pixel, "pixel ({source_column}, {row}) is painted twice");
-+                        *pixel = true;
-+                    }
-+                }
-             }
--        };
-+        }
-+        assert!(painted.iter().all(|&painted| painted), "some pixels are not painted");
-+    }
-+
-+    #[test]
-+    fn a_bitmap_is_painted_exactly_in_tiles_of_at_most_64x64() {
-+        for (width, height) in [(1, 1), (3, 5), (4, 4), (63, 2), (64, 64), (65, 70), (130, 3), (2, 130), (257, 129)] {
-+            assert_paints(&bitmap(0, 0, width, height, noise));
-+            assert_paints(&bitmap(17, 33, width, height, flat));
-+        }
-+    }
-+
-+    #[test]
-+    fn flat_content_is_compressed_and_noise_is_never_larger_than_its_planes() {
-+        let flat = encode(&bitmap(0, 0, 64, 64, flat)).unwrap();
-+        let noisy = encode(&bitmap(0, 0, 64, 64, noise)).unwrap();
-+        let raw = 64 * 64 * 4;
-+        assert!(flat.len() < raw / 10, "{} bytes for a flat tile", flat.len());
-+        // A header byte, three planes, a padding byte, and the update's own headers.
-+        assert!(noisy.len() <= 3 * 64 * 64 + 2 + 64, "{} bytes for a noisy tile", noisy.len());
-+    }
- 
--        Ok(written)
-+    #[test]
-+    fn tiles_cover_the_bitmap_row_by_row() {
-+        assert_eq!(
-+            tile_rects(130, 70),
-+            [
-+                (0, 0, 64, 64),
-+                (64, 0, 64, 64),
-+                (128, 0, 2, 64),
-+                (0, 64, 64, 6),
-+                (64, 64, 64, 6),
-+                (128, 64, 2, 6)
-+            ]
-+        );
-     }
- }
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/fast_path.rs base/ironrdp-server/src/encoder/fast_path.rs
---- ironrdp-server-1f4dee6b/src/encoder/fast_path.rs	2026-12-11 18:15:02.032567900 +0400
-+++ base/ironrdp-server/src/encoder/fast_path.rs	2026-12-11 18:15:13.611742000 +0400
-@@ -57,6 +57,11 @@
- 
-     fn encode_next(&mut self, dst: &mut [u8]) -> Option<(usize, usize)> {
-         match self.data.len() - self.position {
-+            // Warpgate: from upstream, after the snapshot. An update with nothing in it, the
-+            // default or the hidden pointer, is still one PDU; this used to send nothing.
-+            0 if self.index == 0 => self
-+                .encode_fastpath(Fragmentation::Single, &[], dst)
-+                .map(|written| (0, written)),
-             0 => None,
- 
-             1..=MAX_FASTPATH_UPDATE_SIZE => {
-@@ -137,6 +142,28 @@
-         assert!(fragmenter.next(&mut buffer).is_none());
-     }
- 
-+    /// The default and the hidden pointer carry no data (MS-RDPBCGR 2.2.9.1.2.1.5 and
-+    /// 2.2.9.1.2.1.6), and must still reach the client.
-+    #[test]
-+    fn an_update_without_data_is_sent_once() {
-+        for code in [UpdateCode::DefaultPointer, UpdateCode::HiddenPointer] {
-+            let mut fragmenter = UpdateFragmenter::new(code, Vec::new());
-+            let mut buffer = vec![0; fragmenter.size_hint()];
-+            let written = fragmenter.next(&mut buffer).unwrap();
-+
-+            let mut cursor = ReadCursor::new(&buffer[..written]);
-+            let header: FastPathHeader = decode_cursor(&mut cursor).unwrap();
-+            let update: FastPathUpdatePdu<'_> = decode_cursor(&mut cursor).unwrap();
-+            assert!(matches!(header, FastPathHeader { data_length: 3, .. }));
-+            assert_eq!(update.update_code, code);
-+            assert_eq!(update.fragmentation, Fragmentation::Single);
-+            assert!(update.data.is_empty());
-+            assert!(cursor.is_empty());
-+
-+            assert!(fragmenter.next(&mut buffer).is_none());
-+        }
-+    }
-+
-     #[test]
-     fn test_multi_fragment() {
-         let data = vec![0u8; MAX_FASTPATH_UPDATE_SIZE * 2 + 10];
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/encoder/mod.rs
---- ironrdp-server-1f4dee6b/src/encoder/mod.rs	2026-12-11 18:15:03.901669400 +0400
-+++ base/ironrdp-server/src/encoder/mod.rs	2026-12-11 18:15:13.614073500 +0400
-@@ -13,9 +13,8 @@
- };
+diff -ruN a/src/encoder/mod.rs b/src/encoder/mod.rs
+--- a/src/encoder/mod.rs	2026-12-29 11:36:24.431956900 +0400
++++ b/src/encoder/mod.rs	2026-12-29 11:36:24.820640600 +0400
+@@ -14,7 +14,7 @@
  use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
  use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+ use ironrdp_server_session::UpdateFragmenter;
 -use tracing::{debug, warn};
 +use tracing::{debug, info, warn};
  
--use self::bitmap::BitmapEncoder;
+ use self::bitmap::BitmapEncoder;
  use self::rfx::RfxEncoder;
- use super::BitmapUpdate;
- use crate::error::{ServerError, ServerErrorExt as _, ServerResult, ServerResultExt as _};
-@@ -28,25 +27,14 @@
+@@ -28,9 +28,14 @@
  #[cfg(feature = "qoiz")]
  pub(crate) mod qoiz;
  pub(crate) mod rfx;
 +mod rfx_component;
  
- pub(crate) use fast_path::*;
  use ironrdp_graphics::rdp6::BitmapEncodeError;
  
--#[derive(Debug, Copy, Clone, PartialEq, Eq)]
--#[repr(u8)]
--enum CodecId {
--    None = 0x0,
--}
--
--impl CodecId {
--    #[expect(
--        clippy::as_conversions,
--        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
--    )]
--    fn as_u8(self) -> u8 {
--        self as u8
--    }
--}
 +/// Warpgate: the tracing target of the display path's own reports, the graphics a viewer
 +/// negotiated and how its updates fare, so they can be enabled apart from the rest of the crate.
 +pub(crate) const DISPLAY_TARGET: &str = "ironrdp_server::graphics";
- 
++
  #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
  #[derive(Debug)]
-@@ -134,8 +122,9 @@
+ pub(crate) struct UpdateEncoderCodecs {
+@@ -119,9 +124,10 @@
      max_request_size: usize,
      /// Client's advertised New Pointer Update cache size (MS-RDPBCGR 2.2.7.1.5
      /// `pointerCacheSize`). Zero means the client did not advertise support for the
 -    /// New Pointer Update; `RGBAPointer`/`CachedPointer` emission is skipped in that
--    /// case rather than sending a PDU the client did not agree to accept.
+-    /// case rather than sending a PDU the client did not agree to accept. It is also the
+-    /// number of cache entries a New, Large or Cached Pointer Update can use.
 +    /// New Pointer Update; a pointer shape then goes as the default pointer and
 +    /// `CachedPointer` is skipped, rather than sending a PDU the client did not agree to
-+    /// accept.
++    /// accept. It is also the number of cache entries a New, Large or Cached Pointer Update
++    /// can use.
      pointer_cache_size: u16,
-     /// Client's advertised Large Pointer Capability Set flags (MS-RDPBCGR 2.2.7.2.7).
-     /// Empty when the client didn't send this capability set at all. Governs both the
-@@ -163,19 +152,28 @@
-         pointer_cache_size: u16,
+     /// Client's advertised Color Pointer Update cache size (MS-RDPBCGR 2.2.7.1.5
+     /// `colorPointerCacheSize`): the number of cache entries a Color Pointer Update can use.
+@@ -153,26 +159,26 @@
+         color_pointer_cache_size: u16,
          large_pointer_flags: LargePointerSupportFlags,
      ) -> ServerResult<Self> {
 -        let bitmap_updater = if surface_flags.contains(CmdFlags::SET_SURFACE_BITS) {
@@ -587,41 +104,48 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 -                UpdateEncoderCodecs { qoi: Some(id), .. } => BitmapUpdater::Qoi(QoiHandler::new(id)),
 +                UpdateEncoderCodecs { qoi: Some(id), .. } => (BitmapUpdater::Qoi(QoiHandler::new(id)), "QOI".to_owned()),
                  UpdateEncoderCodecs {
-                     remotefx: Some((algo, id, codec)),
+                     remotefx: Some((algo, id, codec, mode)),
                      remotefx_quant,
                      ..
                  } => {
                      let command = codec.surface_bits_command(surface_flags);
--                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, command))
+-                    BitmapUpdater::RemoteFx(RemoteFxHandler::new(
+-                        algo,
+-                        remotefx_quant,
+-                        id,
+-                        desktop_size,
+-                        mode,
+-                        command,
+-                    ))
 +                    let graphics = format!(
 +                        "{codec:?} ({algo:?}) in {command:?} Surface Bits, quantization {}",
 +                        quant_values(&remotefx_quant)
 +                    );
-+                    (
-+                        BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, command)),
-+                        graphics,
-+                    )
++                    let handler = RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, mode, command);
++                    (BitmapUpdater::RemoteFx(handler), graphics)
                  }
                  // NSCodec is the lowest-priority codec because it predates
                  // RemoteFX and produces larger output. It's relevant mainly
-@@ -187,12 +185,29 @@
+@@ -184,16 +190,31 @@
                  UpdateEncoderCodecs {
                      nscodec: Some((id, cll)),
                      ..
 -                } => BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)),
--                _ => BitmapUpdater::None(NoneHandler),
 +                } => (BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)), "NSCodec".to_owned()),
-+                // Warpgate: lossless RDP 6.0 bitmaps rather than raw surface bits, a fraction of
-+                // the bytes. See `bitmap`.
+                 // No shared codec: send RDP 6.0 compressed bitmap updates,
+                 // which every client decodes and which are lossless, rather
+                 // than uncompressed surface bits (~25x the bytes on a moving
+                 // 1080p window).
+-                _ => BitmapUpdater::Bitmap(BitmapHandler::new()),
 +                _ => (
-+                    BitmapUpdater::Bitmap(BitmapHandler),
++                    BitmapUpdater::Bitmap(BitmapHandler::new()),
 +                    "RDP 6.0 bitmaps (lossless, no codec in common)".to_owned(),
 +                ),
              }
          } else {
 -            BitmapUpdater::Bitmap(BitmapHandler::new())
 +            (
-+                BitmapUpdater::Bitmap(BitmapHandler),
++                BitmapUpdater::Bitmap(BitmapHandler::new()),
 +                "RDP 6.0 bitmaps (lossless, no surface commands)".to_owned(),
 +            )
          };
@@ -637,7 +161,15 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
  
          Ok(Self {
              desktop_size,
-@@ -248,6 +263,47 @@
+@@ -320,7 +341,6 @@
+                     height: bitmap.height.get().into(),
+                 }),
+                 bitmap,
+-                pos: 0,
+             },
+             None => State::Ended,
+         };
+@@ -375,6 +395,41 @@
              .set_desktop_size(size);
      }
  
@@ -645,47 +177,41 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +    /// a `LargePointer`: a New Pointer Update if the client takes one that size, otherwise a
 +    /// Large Pointer Update if the client takes those, otherwise the client's default pointer.
 +    /// Upstream drops a shape the client cannot take, which leaves the client showing the
-+    /// shape before it, one the application has already moved away from.
-+    fn pointer_shape(&self, ptr: RGBAPointer) -> ServerResult<UpdateFragmenter> {
-+        /// MS-RDPBCGR 2.2.9.1.2.1.11.
-+        const LARGE_POINTER_MAX: u16 = 384;
-+
++    /// shape before it, one the application has already moved away from. `None` only for a
++    /// cache entry the client does not have.
++    fn pointer_shape(&self, ptr: RGBAPointer) -> Option<ServerResult<UpdateFragmenter>> {
 +        if self.pointer_cache_size == 0 {
 +            debug!("Client did not advertise New Pointer Update support, sending the default pointer");
-+            return Self::default_pointer();
++            return Some(Self::default_pointer());
 +        }
-+        if self.color_or_new_pointer_size_ok(ptr.width, ptr.height) {
-+            return Self::rgba_pointer(ptr);
++        let Some(large) = self.pointer_needs_large_update(ptr.width, ptr.height) else {
++            debug!(
++                "{}x{} pointer is larger than the client negotiated, sending the default pointer",
++                ptr.width, ptr.height,
++            );
++            return Some(Self::default_pointer());
++        };
++        if !Self::cache_index_ok("pointer", ptr.cache_index, self.pointer_cache_size) {
++            return None;
 +        }
-+        if self.large_pointer_update_supported() && ptr.width <= LARGE_POINTER_MAX && ptr.height <= LARGE_POINTER_MAX {
-+            let RGBAPointer {
-+                cache_index,
-+                width,
-+                height,
-+                hot_x,
-+                hot_y,
-+                data,
-+            } = ptr;
-+            return Self::large_pointer(LargePointer {
-+                cache_index,
-+                width,
-+                height,
-+                hot_x,
-+                hot_y,
-+                data,
-+            });
-+        }
-+        debug!(
-+            "{}x{} pointer is larger than the client negotiated, sending the default pointer",
-+            ptr.width, ptr.height,
-+        );
-+        Self::default_pointer()
++        Some(if large {
++            Self::large_pointer(LargePointer {
++                cache_index: ptr.cache_index,
++                width: ptr.width,
++                height: ptr.height,
++                hot_x: ptr.hot_x,
++                hot_y: ptr.hot_y,
++                data: ptr.data,
++            })
++        } else {
++            Self::rgba_pointer(ptr)
++        })
 +    }
 +
      fn rgba_pointer(ptr: RGBAPointer) -> ServerResult<UpdateFragmenter> {
          let xor_mask = ptr.data;
          let and_mask = pointer_mask::and_mask_from_alpha(&xor_mask, ptr.width, ptr.height);
-@@ -432,13 +488,17 @@
+@@ -606,13 +661,17 @@
          }
      }
  
@@ -705,10 +231,11 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
              (result, updater)
          })
          .await
-@@ -450,13 +510,47 @@
+@@ -624,13 +683,52 @@
      }
  }
  
+-#[derive(Debug, Default)]
 +/// The parts of `bitmap` the changed rectangles `diffs` cover, as bitmaps of their own, or `None`
 +/// if one of them is not inside it.
 +fn sub_bitmaps(bitmap: &BitmapUpdate, diffs: &[Rect]) -> ServerResult<Option<Vec<BitmapUpdate>>> {
@@ -741,65 +268,64 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +    .join(",")
 +}
 +
- #[derive(Debug, Default)]
++#[derive(Default)]
  enum State {
      Start(DisplayUpdate),
--    BitmapDiffs {
--        diffs: Vec<Rect>,
++    /// The changed rectangles of `bitmap`, still to be encoded.
+     BitmapDiffs {
+         diffs: Vec<Rect>,
+         bitmap: BitmapUpdate,
+-        pos: usize,
++    },
 +    /// Warpgate: every changed rectangle of `bitmap` encoded, the updates for them left to hand
 +    /// out; `diffs` goes into the framebuffer once they have all been.
 +    BitmapEncoded {
 +        updates: std::vec::IntoIter<UpdateFragmenter>,
-         bitmap: BitmapUpdate,
--        pos: usize,
++        bitmap: BitmapUpdate,
 +        diffs: Vec<Rect>,
      },
      #[default]
      Ended,
-@@ -488,46 +582,46 @@
+@@ -674,62 +772,36 @@
                              continue;
                          }
                          let diffs = encoder.bitmap_diffs(&bitmap);
 -                        self.state = State::BitmapDiffs { diffs, bitmap, pos: 0 };
-+                        let subs = match sub_bitmaps(&bitmap, &diffs) {
-+                            Ok(Some(subs)) => subs,
-+                            Ok(None) => {
-+                                warn!("Failed to extract bitmap subregion");
-+                                return None;
-+                            }
-+                            Err(error) => return Some(Err(error)),
-+                        };
-+                        let updates = if subs.is_empty() {
-+                            Vec::new()
-+                        } else {
-+                            match encoder.bitmaps(subs).await {
-+                                Ok(updates) => updates,
-+                                Err(error) => return Some(Err(error)),
-+                            }
-+                        };
-+                        self.state = State::BitmapEncoded {
-+                            updates: updates.into_iter(),
-+                            bitmap,
-+                            diffs,
-+                        };
++                        self.state = State::BitmapDiffs { diffs, bitmap };
                          continue;
                      }
                      DisplayUpdate::PointerPosition(pos) => UpdateEncoder::pointer_position(pos),
--                    DisplayUpdate::RGBAPointer(ptr) => {
+                     DisplayUpdate::RGBAPointer(ptr) => {
 -                        if encoder.pointer_cache_size == 0 {
 -                            debug!("Dropping RGBAPointer update: client did not advertise New Pointer Update support");
 -                            continue;
 -                        }
--                        if !encoder.color_or_new_pointer_size_ok(ptr.width, ptr.height) {
+-                        let Some(large) = encoder.pointer_needs_large_update(ptr.width, ptr.height) else {
 -                            debug!(
 -                                "Dropping RGBAPointer update: {}x{} exceeds the client's negotiated pointer size \
 -                                 ceiling",
 -                                ptr.width, ptr.height,
 -                            );
++                        let Some(update) = encoder.pointer_shape(ptr) else {
+                             continue;
+                         };
+-                        if !UpdateEncoder::cache_index_ok("RGBAPointer", ptr.cache_index, encoder.pointer_cache_size) {
 -                            continue;
 -                        }
--                        UpdateEncoder::rgba_pointer(ptr)
--                    }
+-                        if large {
+-                            UpdateEncoder::large_pointer(LargePointer {
+-                                cache_index: ptr.cache_index,
+-                                width: ptr.width,
+-                                height: ptr.height,
+-                                hot_x: ptr.hot_x,
+-                                hot_y: ptr.hot_y,
+-                                data: ptr.data,
+-                            })
+-                        } else {
+-                            UpdateEncoder::rgba_pointer(ptr)
+-                        }
++                        update
+                     }
 -                    DisplayUpdate::LargePointer(ptr) => {
 -                        if encoder.pointer_cache_size == 0 {
 -                            debug!("Dropping LargePointer update: client did not advertise New Pointer Update support");
@@ -819,9 +345,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 -                            );
 -                            continue;
 -                        }
--                        UpdateEncoder::large_pointer(ptr)
--                    }
-+                    DisplayUpdate::RGBAPointer(ptr) => encoder.pointer_shape(ptr),
+-                        if !UpdateEncoder::cache_index_ok("LargePointer", ptr.cache_index, encoder.pointer_cache_size) {
 +                    DisplayUpdate::LargePointer(LargePointer {
 +                        cache_index,
 +                        width,
@@ -829,33 +353,34 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +                        hot_x,
 +                        hot_y,
 +                        data,
-+                    }) => encoder.pointer_shape(RGBAPointer {
-+                        cache_index,
-+                        width,
-+                        height,
-+                        hot_x,
-+                        hot_y,
-+                        data,
-+                    }),
-                     DisplayUpdate::ColorPointer(ptr) => UpdateEncoder::color_pointer(ptr),
-                     DisplayUpdate::HidePointer => UpdateEncoder::hide_pointer(),
-                     DisplayUpdate::DefaultPointer => UpdateEncoder::default_pointer(),
-@@ -542,77 +636,18 @@
++                    }) => {
++                        let shape = RGBAPointer {
++                            cache_index,
++                            width,
++                            height,
++                            hot_x,
++                            hot_y,
++                            data,
++                        };
++                        let Some(update) = encoder.pointer_shape(shape) else {
+                             continue;
+-                        }
+-                        UpdateEncoder::large_pointer(ptr)
++                        };
++                        update
                      }
-                     DisplayUpdate::Resize(_) => return None,
+                     DisplayUpdate::ColorPointer(ptr) => {
+                         let Some(large) = encoder.pointer_needs_large_update(ptr.width, ptr.height) else {
+@@ -768,77 +840,42 @@
+                     }
+                     DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_) => return None,
                  },
 -                State::BitmapDiffs { diffs, bitmap, pos } => {
 -                    let Some(rect) = diffs.get(pos) else {
-+                State::BitmapEncoded {
-+                    mut updates,
-+                    bitmap,
-+                    diffs,
-+                } => {
-+                    let Some(update) = updates.next() else {
-                         encoder.bitmap_update_framebuffer(bitmap, &diffs);
-                         self.state = State::Ended;
-                         return None;
-                     };
+-                        encoder.bitmap_update_framebuffer(bitmap, &diffs);
+-                        self.state = State::Ended;
+-                        return None;
+-                    };
 -                    let Rect { x, y, width, height } = *rect;
 -
 -                    let x = match u16::try_from(x) {
@@ -865,8 +390,15 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 -                                "bitmap diff",
 -                                "invalid `x`: out of range integral conversion",
 -                            )));
--                        }
--                    };
++                State::BitmapDiffs { diffs, bitmap } => {
++                    let subs = match sub_bitmaps(&bitmap, &diffs) {
++                        Ok(Some(subs)) => subs,
++                        Ok(None) => {
++                            warn!("Failed to extract bitmap subregion");
++                            return None;
+                         }
++                        Err(error) => return Some(Err(error)),
+                     };
 -                    let y = match u16::try_from(y) {
 -                        Ok(y) => y,
 -                        Err(_) => {
@@ -874,8 +406,14 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 -                                "bitmap diff",
 -                                "invalid `y`: out of range integral conversion",
 -                            )));
--                        }
--                    };
++                    let updates = if subs.is_empty() {
++                        Vec::new()
++                    } else {
++                        match encoder.bitmaps(subs).await {
++                            Ok(updates) => updates,
++                            Err(error) => return Some(Err(error)),
+                         }
+                     };
 -                    let width = match u16::try_from(width) {
 -                        Ok(width) => match NonZeroU16::new(width) {
 -                            Some(width) => width,
@@ -909,12 +447,26 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 -                                "invalid `height`: out of range integral conversion",
 -                            )));
 -                        }
--                    };
++                    self.state = State::BitmapEncoded {
++                        updates: updates.into_iter(),
++                        bitmap,
++                        diffs,
+                     };
 -
 -                    let Some(sub) = bitmap.sub(x, y, width, height) else {
 -                        warn!("Failed to extract bitmap subregion");
--                        return None;
--                    };
++                    continue;
++                }
++                State::BitmapEncoded {
++                    mut updates,
++                    bitmap,
++                    diffs,
++                } => {
++                    let Some(update) = updates.next() else {
++                        encoder.bitmap_update_framebuffer(bitmap, &diffs);
++                        self.state = State::Ended;
+                         return None;
+                     };
 -                    self.state = State::BitmapDiffs {
 -                        diffs,
 -                        bitmap,
@@ -926,36 +478,16 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
                  }
                  State::Ended => return None,
              };
-@@ -624,7 +659,6 @@
- 
- #[derive(Debug)]
- enum BitmapUpdater {
--    None(NoneHandler),
-     Bitmap(BitmapHandler),
-     RemoteFx(RemoteFxHandler),
-     #[cfg(feature = "qoi")]
-@@ -638,7 +672,6 @@
- impl BitmapUpdater {
-     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-         match self {
--            Self::None(up) => up.handle(bitmap),
-             Self::Bitmap(up) => up.handle(bitmap),
-             Self::RemoteFx(up) => up.handle(bitmap),
-             #[cfg(feature = "qoi")]
-@@ -650,6 +683,20 @@
+@@ -899,6 +936,16 @@
          }
      }
  
-+    /// Warpgate: the update for each of `bitmaps`, in order. RemoteFX and RDP 6.0 bitmaps encode
-+    /// a rectangle from its pixels alone, so their rectangles are encoded side by side; the
-+    /// others keep state from one rectangle to the next and go one at a time.
++    /// Warpgate: the update for each of `bitmaps`, in order. RemoteFX encodes a rectangle from
++    /// its pixels alone, so its rectangles are encoded side by side; the others keep a buffer
++    /// or a stream from one rectangle to the next and go one at a time.
 +    fn handle_all(&mut self, bitmaps: &[BitmapUpdate]) -> ServerResult<Vec<UpdateFragmenter>> {
 +        match self {
-+            Self::RemoteFx(up) => {
-+                let up = &*up;
-+                encode_each(bitmaps, |bitmap| up.encode(bitmap))
-+            }
-+            Self::Bitmap(_) => encode_each(bitmaps, BitmapHandler::encode),
++            Self::RemoteFx(up) => up.encode_all(bitmaps),
 +            other => bitmaps.iter().map(|bitmap| other.handle(bitmap)).collect(),
 +        }
 +    }
@@ -963,21 +495,15 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
      fn set_desktop_size(&mut self, size: DesktopSize) {
          if let Self::RemoteFx(up) = self {
              up.set_desktop_size(size)
-@@ -657,64 +704,44 @@
+@@ -906,6 +953,26 @@
      }
  }
  
--trait BitmapUpdateHandler {
--    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
--}
--
--#[derive(Clone, Debug)]
--struct NoneHandler;
-+/// `encode` applied to each of `bitmaps`, in parallel when the `rayon` feature is on, the results
-+/// in the order of `bitmaps`.
++/// `encode` applied to each of `bitmaps` and its position, in parallel when the `rayon` feature
++/// is on, the results in the order of `bitmaps`.
 +fn encode_each<F>(bitmaps: &[BitmapUpdate], encode: F) -> ServerResult<Vec<UpdateFragmenter>>
 +where
-+    F: Fn(&BitmapUpdate) -> ServerResult<UpdateFragmenter> + Sync + Send,
++    F: Fn(usize, &BitmapUpdate) -> ServerResult<UpdateFragmenter> + Sync + Send,
 +{
 +    #[cfg(feature = "rayon")]
 +    use rayon::prelude::*;
@@ -986,117 +512,103 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +    let bitmaps = bitmaps.par_iter();
 +    #[cfg(not(feature = "rayon"))]
 +    let bitmaps = bitmaps.iter();
- 
--impl BitmapUpdateHandler for NoneHandler {
--    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
--        let stride = usize::from(bitmap.format.bytes_per_pixel()) * usize::from(bitmap.width.get());
--        let mut data = Vec::with_capacity(stride * usize::from(bitmap.height.get()));
--        for row in bitmap.data.chunks(bitmap.stride.get()).rev() {
--            data.extend_from_slice(&row[..stride]);
--        }
--        set_surface(bitmap, CodecId::None.as_u8(), &data)
--    }
-+    bitmaps.map(encode).collect()
- }
- 
--#[derive(Clone)]
--struct BitmapHandler {
--    bitmap: BitmapEncoder,
-+trait BitmapUpdateHandler {
-+    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
- }
- 
--impl fmt::Debug for BitmapHandler {
--    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
--        f.debug_struct("BitmapHandler").finish()
--    }
--}
-+/// Warpgate: lossless RDP 6.0 bitmap updates, in tiles of at most 64x64; see `bitmap`.
-+#[derive(Clone, Debug)]
-+struct BitmapHandler;
- 
- impl BitmapHandler {
--    fn new() -> Self {
--        Self {
--            bitmap: BitmapEncoder::new(),
--        }
-+    fn encode(bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-+        let data = bitmap::encode(bitmap).map_err(|error| match error {
-+            BitmapEncodeError::Encode(e) => ServerError::encode(e),
-+            BitmapEncodeError::Rle(e) => ServerError::custom("bitmap RLE encode error", e),
-+        })?;
-+        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, data))
-     }
- }
- 
- impl BitmapUpdateHandler for BitmapHandler {
-     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
--        let mut buffer = vec![0; bitmap.data.len() * 2]; // TODO: estimate bitmap encoded size
--        let len = loop {
--            match self.bitmap.encode(bitmap, buffer.as_mut_slice()) {
--                Err(err) => match err {
--                    BitmapEncodeError::Encode(e) => match e.kind() {
--                        ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
--                            buffer.resize(buffer.len() * 2, 0);
--                            debug!("encoder buffer resized to: {}", buffer.len() * 2);
--                        }
--                        _ => return Err(ServerError::encode(e)).with_context("bitmap encode error"),
--                    },
--                    BitmapEncodeError::Rle(e) => return Err(ServerError::custom("bitmap RLE encode error", e)),
--                },
--                Ok(len) => break len,
--            }
--        };
--
--        buffer.truncate(len);
--        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, buffer))
-+        Self::encode(bitmap)
-     }
- }
- 
-@@ -793,28 +820,23 @@
-     fn set_desktop_size(&mut self, size: DesktopSize) {
-         self.desktop_size = Some(size);
-     }
 +
-+    /// Warpgate: the message comes back from `RfxEncoder::encode` at its exact length, encoded
-+    /// once; there is no output buffer to size, zero or grow and refill. Takes `&self`, so the
-+    /// rectangles of an update are encoded side by side.
-+    fn encode(&self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-+        let message = self
-+            .remotefx
-+            .encode(bitmap, self.desktop_size)
-+            .map_err(ServerError::encode)
-+            .with_context("RemoteFX encode error")?;
-+        surface_bits(bitmap, self.codec_id, &message, self.command)
-+    }
++    bitmaps
++        .enumerate()
++        .map(|(position, bitmap)| encode(position, bitmap))
++        .collect()
++}
++
+ trait BitmapUpdateHandler {
+     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
+ }
+@@ -1014,7 +1081,6 @@
+     /// Whether the next frame starts a stream, which the encode headers begin.
+     headers_due: bool,
+     command: SurfaceBitsCommand,
+-    buffer: Vec<u8>,
  }
  
- impl BitmapUpdateHandler for RemoteFxHandler {
-     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
--        let mut buffer = vec![0; bitmap.data.len()];
+ impl RemoteFxHandler {
+@@ -1032,7 +1098,6 @@
+             headers_due: true,
+             codec_id,
+             command,
+-            buffer: Vec::new(),
+         }
+     }
+ 
+@@ -1040,15 +1105,13 @@
+         self.desktop_size = size;
+         self.headers_due = true;
+     }
+-}
+ 
+-impl BitmapUpdateHandler for RemoteFxHandler {
+-    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
+-        let tiles_x = usize::from(bitmap.width.get().div_ceil(64));
+-        let tiles_y = usize::from(bitmap.height.get().div_ceil(64));
+-        let min_len = tiles_x * tiles_y * (64 /* TileWidth */ * 64 /* TileHeight */ * 4/* BytesPerPixel */);
+-        if self.buffer.len() < min_len {
+-            self.buffer.resize(min_len, 0);
++    /// Warpgate: the message comes back from `RfxEncoder::encode` at its exact length, encoded
++    /// once; there is no output buffer to size, zero or grow and refill. The rectangles are
++    /// encoded side by side.
++    fn encode_all(&mut self, bitmaps: &[BitmapUpdate]) -> ServerResult<Vec<UpdateFragmenter>> {
++        if bitmaps.is_empty() {
++            return Ok(Vec::new());
+         }
+         // Per [3.1.8.3.1], image mode precedes every frame with the encode headers, and video mode sends them
+         // at the start of the stream; here video mode also sends them after a resize changes the channel's
+@@ -1057,22 +1120,32 @@
+         //
+         // [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+         // [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+-        let desktop_size = (self.headers_due || self.remotefx.is_image_mode()).then_some(self.desktop_size);
+-        self.headers_due = false;
 -        let len = loop {
--            match self
--                .remotefx
--                .encode(bitmap, buffer.as_mut_slice(), self.desktop_size.take())
--            {
+-            match self.remotefx.encode(bitmap, self.buffer.as_mut_slice(), desktop_size) {
 -                Err(e) => match e.kind() {
 -                    ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
--                        buffer.resize(buffer.len() * 2, 0);
--                        debug!("encoder buffer resized to: {}", buffer.len() * 2);
+-                        self.buffer.resize(self.buffer.len() * 2, 0);
+-                        debug!(len = self.buffer.len(), "Resized RemoteFX encoder buffer");
 -                    }
 -                    _ => return Err(ServerError::encode(e)).with_context("RemoteFX encode error"),
 -                },
 -                Ok(len) => break len,
 -            }
 -        };
--
--        surface_bits(bitmap, self.codec_id, &buffer[..len], self.command)
-+        self.encode(bitmap)
++        let image_mode = self.remotefx.is_image_mode();
++        let headers_due = core::mem::replace(&mut self.headers_due, false);
++        let first_index = self.remotefx.take_frame_indices(bitmaps.len());
++        let this = &*self;
++        encode_each(bitmaps, |position, bitmap| {
++            let desktop_size = (image_mode || (headers_due && position == 0)).then_some(this.desktop_size);
++            let frame_index = if image_mode {
++                0
++            } else {
++                first_index.wrapping_add(u32::try_from(position).unwrap_or(u32::MAX))
++            };
++            let message = this
++                .remotefx
++                .encode(bitmap, desktop_size, frame_index)
++                .map_err(ServerError::encode)
++                .with_context("RemoteFX encode error")?;
++            surface_bits(bitmap, this.codec_id, &message, this.command)
++        })
++    }
++}
+ 
+-        surface_bits(bitmap, self.codec_id, &self.buffer[..len], self.command)
++impl BitmapUpdateHandler for RemoteFxHandler {
++    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
++        self.encode_all(core::slice::from_ref(bitmap))?
++            .pop()
++            .ok_or_else(|| ServerError::reason("RemoteFX encode", "no update was encoded"))
      }
  }
  
-@@ -973,3 +995,379 @@
+@@ -1231,3 +1304,382 @@
          encode_vec(&cmd).map_err(ServerError::encode)?,
      ))
  }
@@ -1161,6 +673,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +            CmdFlags::empty(),
 +            UpdateEncoderCodecs::new(),
 +            8 * 1024 * 1024,
++            pointer_cache_size,
 +            pointer_cache_size,
 +            large_pointer_flags,
 +        )
@@ -1370,13 +883,15 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +    fn encoder(surface_flags: CmdFlags, remotefx: bool) -> UpdateEncoder {
 +        let mut codecs = UpdateEncoderCodecs::new();
 +        if remotefx {
-+            codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx)));
++            let remotefx = (EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx, OperatingMode::IMAGE_MODE);
++            codecs.set_remotefx_codec(Some(remotefx));
 +        }
 +        UpdateEncoder::new(
 +            DESKTOP,
 +            surface_flags,
 +            codecs,
 +            8 * 1024 * 1024,
++            25,
 +            25,
 +            LargePointerSupportFlags::empty(),
 +        )
@@ -1476,9 +991,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/ironrdp-server/src/enc
 +        assert_eq!(updates, [(UpdateCode::DefaultPointer, Vec::new())]);
 +    }
 +}
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/encoder/rfx.rs
---- ironrdp-server-1f4dee6b/src/encoder/rfx.rs	2026-12-11 18:15:02.416199100 +0400
-+++ base/ironrdp-server/src/encoder/rfx.rs	2026-12-11 18:15:13.614073500 +0400
+diff -ruN a/src/encoder/rfx.rs b/src/encoder/rfx.rs
+--- a/src/encoder/rfx.rs	2026-12-29 11:36:24.428728500 +0400
++++ b/src/encoder/rfx.rs	2026-12-29 11:36:24.831123000 +0400
 @@ -3,7 +3,6 @@
  use ironrdp_acceptor::DesktopSize;
  use ironrdp_core::{Encode as _, EncodeResult, cast_int, cast_length, other_err};
@@ -1507,18 +1022,25 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
  #[derive(Debug, Clone)]
  pub(crate) struct RfxEncoder {
      entropy_algorithm: rfx::EntropyAlgorithm,
-@@ -32,195 +41,270 @@
-         }
+@@ -52,199 +61,289 @@
+         self.mode.contains(OperatingMode::IMAGE_MODE)
      }
  
--    pub(crate) fn encode(
--        &mut self,
--        bitmap: &BitmapUpdate,
--        output: &mut [u8],
--        desktop_size: Option<DesktopSize>,
--    ) -> EncodeResult<usize> {
--        let mut cursor = WriteCursor::new(output);
-+    /// The RemoteFX message for `bitmap`, in a buffer of exactly its length.
++    /// Takes the indices of the next `frames` frames and returns the first. Image mode ignores
++    /// the index (2.2.2.3.1), so it stays 0 there.
++    ///
++    /// Warpgate: the rectangles of an update are encoded side by side, so their indices are
++    /// handed out before encoding rather than counted by it.
++    pub(crate) fn take_frame_indices(&mut self, frames: usize) -> u32 {
++        let first = self.frame_index;
++        if !self.is_image_mode() {
++            self.frame_index = first.wrapping_add(u32::try_from(frames).unwrap_or(u32::MAX));
++        }
++        first
++    }
++
++    /// The RemoteFX message for `bitmap`, in a buffer of exactly its length, as the frame at
++    /// `frame_index`.
 +    ///
 +    /// Warpgate: upstream encodes into a buffer the caller sizes and zeroes, and when that was too
 +    /// small, grows it and encodes every tile again; its tiles share one more zeroed buffer, three
@@ -1526,7 +1048,16 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +    /// and the message is then written once, into a buffer of exactly the size the tiles add up to.
 +    /// The message is laid out as upstream lays it out; its tiles differ, as `encode_tile_into`
 +    /// pads edge tiles with their edges and the quantization rounds (see `rfx_component`).
-+    pub(crate) fn encode(&self, bitmap: &BitmapUpdate, desktop_size: Option<DesktopSize>) -> EncodeResult<Vec<u8>> {
+     pub(crate) fn encode(
+-        &mut self,
++        &self,
+         bitmap: &BitmapUpdate,
+-        output: &mut [u8],
+         desktop_size: Option<DesktopSize>,
+-    ) -> EncodeResult<usize> {
+-        let mut cursor = WriteCursor::new(output);
++        frame_index: u32,
++    ) -> EncodeResult<Vec<u8>> {
          let entropy_algorithm = self.entropy_algorithm;
 +        let quant = self.quant.clone();
 +        quant.validate()?;
@@ -1544,7 +1075,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 -            let context = rfx::ContextPdu {
 +            blocks.push(Block::Sync(SyncPdu));
 +            blocks.push(Block::CodecChannel(CodecChannel::Context(rfx::ContextPdu {
-                 flags: OperatingMode::IMAGE_MODE,
+                 flags: self.mode,
                  entropy_algorithm,
 -            };
 -            Block::CodecChannel(CodecChannel::Context(context)).encode(&mut cursor)?;
@@ -1565,9 +1096,11 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
          }
  
          // data messages
+-        // Image mode ignores the index (2.2.2.3.1), so it stays 0 there.
 -        let frame_begin = FrameBeginPdu {
+-            index: self.frame_index,
 +        blocks.push(Block::CodecChannel(CodecChannel::FrameBegin(FrameBeginPdu {
-             index: 0,
++            index: frame_index,
              number_of_regions: 1,
 -        };
 -        Block::CodecChannel(CodecChannel::FrameBegin(frame_begin)).encode(&mut cursor)?;
@@ -1633,7 +1166,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +    cb_len: usize,
 +}
  
--        Ok(cursor.pos())
+-        if !self.is_image_mode() {
+-            self.frame_index = self.frame_index.wrapping_add(1);
 +impl EncodedTile {
 +    fn as_tile(&self) -> rfx::Tile<'_> {
 +        let (y_data, rest) = self.data.split_at(self.y_len);
@@ -1647,7 +1181,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +            y_data,
 +            cb_data,
 +            cr_data,
-+        }
+         }
+-        Ok(cursor.pos())
      }
  }
  
@@ -1939,7 +1474,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
      }
  }
  
-@@ -236,15 +320,216 @@
+@@ -260,15 +359,217 @@
          tile_x: usize,
          tile_y: usize,
      ) {
@@ -2081,8 +1616,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +                // The finest quantization only rounds; the default one, Windows', drops detail.
 +                // Rounding down, and padding edge tiles with grey, were off by twice as much.
 +                for (quant, bound) in [(FINEST, 12), (Quant::default(), 40)] {
-+                    let encoder = RfxEncoder::new(entropy_bits, quant);
-+                    let message = encoder.encode(&bitmap, Some(DESKTOP)).unwrap();
++                    let encoder = RfxEncoder::new(entropy_bits, quant, OperatingMode::IMAGE_MODE);
++                    let message = encoder.encode(&bitmap, Some(DESKTOP), 0).unwrap();
 +                    let worst = worst_error(&bitmap, &message);
 +                    assert!(
 +                        worst <= bound,
@@ -2090,7 +1625,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +                    );
 +
 +                    // Without the header blocks, the same message less them.
-+                    let bare = encoder.encode(&bitmap, None).unwrap();
++                    let bare = encoder.encode(&bitmap, None, 0).unwrap();
 +                    assert!(message.len() > bare.len() && message.ends_with(&bare));
 +                }
 +            }
@@ -2106,8 +1641,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +            for (width, height) in [(40, 17), (1, 1), (63, 64), (64, 5), (7, 33), (64, 64)] {
 +                let bitmap = bitmap(width, height, |_, _| colour);
 +                for quant in [FINEST, Quant::default()] {
-+                    let message = RfxEncoder::new(EntropyBits::Rlgr3, quant)
-+                        .encode(&bitmap, Some(DESKTOP))
++                    let message = RfxEncoder::new(EntropyBits::Rlgr3, quant, OperatingMode::IMAGE_MODE)
++                        .encode(&bitmap, Some(DESKTOP), 0)
 +                        .unwrap();
 +                    let worst = worst_error(&bitmap, &message);
 +                    assert!(worst <= 2, "{colour:?} {width}x{height}: off by {worst}");
@@ -2132,8 +1667,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +        }
 +
 +        // And the message that carries it decodes.
-+        let message = RfxEncoder::new(EntropyBits::Rlgr3, FINEST)
-+            .encode(&bitmap, Some(DESKTOP))
++        let message = RfxEncoder::new(EntropyBits::Rlgr3, FINEST, OperatingMode::IMAGE_MODE)
++            .encode(&bitmap, Some(DESKTOP), 0)
 +            .unwrap();
 +        let worst = worst_error(&bitmap, &message);
 +        assert!(worst <= 24, "noise off by {worst}");
@@ -2143,13 +1678,14 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +    #[test]
 +    fn every_tile_is_in_the_message_in_order() {
 +        let bitmap = bitmap(200, 150, desktop);
-+        let message = RfxEncoder::new(EntropyBits::Rlgr3, Quant::default())
++        let message = RfxEncoder::new(EntropyBits::Rlgr3, Quant::default(), OperatingMode::IMAGE_MODE)
 +            .encode(
 +                &bitmap,
 +                Some(DesktopSize {
 +                    width: 800,
 +                    height: 600,
 +                }),
++                0,
 +            )
 +            .unwrap();
 +        let parsed = MessageDecoder::new().parse(&message).unwrap();
@@ -2162,10 +1698,10 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx.rs base/ironrdp-server/src/enc
 +        assert_eq!(positions, expected);
      }
  }
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx_component.rs base/ironrdp-server/src/encoder/rfx_component.rs
---- ironrdp-server-1f4dee6b/src/encoder/rfx_component.rs	1970-01-01 04:00:00.000000000 +0400
-+++ base/ironrdp-server/src/encoder/rfx_component.rs	2026-12-11 18:15:13.620259500 +0400
-@@ -0,0 +1,622 @@
+diff -ruN a/src/encoder/rfx_component.rs b/src/encoder/rfx_component.rs
+--- a/src/encoder/rfx_component.rs	1970-01-01 04:00:00.000000000 +0400
++++ b/src/encoder/rfx_component.rs	2026-12-29 11:36:24.832583600 +0400
+@@ -0,0 +1,620 @@
 +//! Encoding of one 64x64 RemoteFX tile component: forward DWT, quantization, sub-band
 +//! reconstruction and RLGR entropy coding ([MS-RDPRFX] 3.1.8.1).
 +//!
@@ -2178,8 +1714,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx_component.rs base/ironrdp-serv
 +//! - RLGR output goes through a 64-bit bit accumulator that writes whole bytes, rather than
 +//!   a `bitvec` range fill or store per code, which was its main cost.
 +//!
-+//! Quantization rounds to the nearest step, where IronRDP's rounds down; see [`quantize`].
-+//! Sub-band reconstruction is IronRDP's own.
++//! Quantization rounds to the nearest step; see [`quantize`]. Sub-band reconstruction is
++//! IronRDP's own.
 +//!
 +//! [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/62495a4a-a495-46ea-b459-5cde04c44549
 +
@@ -2233,12 +1769,10 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx_component.rs base/ironrdp-serv
 +/// multiplies by the same power; it is one less than the value because, as in IronRDP, the
 +/// division also takes off the five fractional bits the colour conversion added.
 +///
-+/// Warpgate: IronRDP shifts right, which rounds down. A coefficient just below zero then goes
-+/// as a whole step below zero, one just above zero goes as zero, and every decoded coefficient
-+/// is below the one encoded, by up to a whole step rather than half of one. On a desktop that is
-+/// noise around text, blotchy gradients and coloured fringes, and darker tiles than the screen.
-+/// FreeRDP's encoder rounds, as here. Rounding changes which values are sent, not how they are
-+/// read.
++/// As `ironrdp_graphics` 0.12 and FreeRDP's encoder do. Shifting right without rounding sends
++/// a coefficient just below zero as a whole step below zero, and every decoded coefficient
++/// below the one encoded: on a desktop that is noise around text, blotchy gradients and
++/// coloured fringes.
 +fn quantize(buffer: &mut [i16; TILE_PIXELS], quant: &Quant) {
 +    for (start, len, value) in sub_bands(quant) {
 +        // A value of 1 or less leaves the sub-band as it is, as in IronRDP; the encoder only
@@ -2788,24 +2322,22 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/rfx_component.rs base/ironrdp-serv
 +        }
 +    }
 +}
-diff -ruN ironrdp-server-1f4dee6b/src/lib.rs base/ironrdp-server/src/lib.rs
---- ironrdp-server-1f4dee6b/src/lib.rs	2026-12-11 18:15:03.893206100 +0400
-+++ base/ironrdp-server/src/lib.rs	2026-12-11 18:15:13.593104200 +0400
-@@ -67,8 +67,8 @@
-     ConnectionInfo, ConnectionPolicy, ConnectionSource, CredentialDecision, CredentialValidationError,
-     CredentialValidator, Credentials, ErrorInfoDisconnectHandle, ExactMatchCredentialValidator, IncomingConnection,
-     NextConnection, PostConnectionAction, RdpServer, RdpServerOptions, RdpServerSecurity, ServerEvent,
--    ServerEventSender, ServerRedirectionHandle, SessionOutcome, StaticChannelFactory, TransportTls,
--    pick_remotefx_entropy_coder,
-+    ServerEventSender, ServerRedirectionHandle, SessionOutcome, StaticChannelFactory, TlsConfigSelector,
-+    TransportTls, pick_remotefx_entropy_coder,
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-29 11:36:24.412718100 +0400
++++ b/src/lib.rs	2026-12-29 11:36:24.853158500 +0400
+@@ -72,7 +72,7 @@
+     CredentialValidator, Credentials, DEFAULT_REDRAW_INTERVAL, DynamicChannelFactory, ErrorInfoDisconnectHandle,
+     ExactMatchCredentialValidator, IncomingConnection, NextConnection, PendingSession, PostConnectionAction, RdpServer,
+     RdpServerHandle, RdpServerOptions, RdpServerSecurity, ServerEvent, ServerEventSender, ServerRedirectionHandle,
+-    SessionOutcome, StaticChannelFactory, TransportTls, WindowingOrders, WindowingOrdersStatus,
++    SessionOutcome, StaticChannelFactory, TlsConfigSelector, TransportTls, WindowingOrders, WindowingOrdersStatus,
+     pick_remotefx_entropy_coder,
  };
- pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
- #[cfg(feature = "usb")]
-diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.rs
---- ironrdp-server-1f4dee6b/src/server.rs	2026-12-11 18:15:03.893206100 +0400
-+++ base/ironrdp-server/src/server.rs	2026-12-11 18:15:13.605895900 +0400
-@@ -55,14 +55,14 @@
+ #[cfg(feature = "__test")]
+diff -ruN a/src/server.rs b/src/server.rs
+--- a/src/server.rs	2026-12-29 11:36:24.404881100 +0400
++++ b/src/server.rs	2026-12-29 11:36:24.881838500 +0400
+@@ -60,14 +60,14 @@
  use tokio::net::{TcpSocket, TcpStream};
  use tokio::sync::{Mutex, mpsc, oneshot};
  use tokio::task;
@@ -2813,27 +2345,96 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
  use tracing::{debug, error, info, trace, warn};
  
- use crate::autodetect::{AutoDetectHandles, AutoDetectManager, AutoDetectOutcome};
+ use crate::autodetect::AutoDetectHandles;
  use crate::clipboard::CliprdrServerFactory;
  use crate::display::{DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates};
  use crate::echo::{EchoDvcBridge, EchoServerHandle, EchoServerMessage, build_echo_request};
--use crate::encoder::{RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
-+use crate::encoder::{DISPLAY_TARGET, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
+-use crate::encoder::{EncoderIter, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
++use crate::encoder::{DISPLAY_TARGET, EncoderIter, RemoteFxCodec, UpdateEncoder, UpdateEncoderCodecs};
  use crate::error::{ServerError, ServerErrorExt as _, ServerErrorKind, ServerResult};
  #[cfg(feature = "egfx")]
- use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle};
-@@ -736,6 +736,10 @@
-     /// multitransport is offered. `None` disables the feature entirely. Set
-     /// via [`RdpServerBuilder::with_udp_transport`](crate::RdpServerBuilder::with_udp_transport).
-     pub udp_bind_addr: Option<SocketAddr>,
-+    /// See [`RdpServerBuilder::with_max_static_channel_message_size`](crate::RdpServerBuilder::with_max_static_channel_message_size).
-+    pub max_static_channel_message_size: Option<usize>,
-+    /// See [`RdpServerBuilder::with_max_dynamic_channel_message_size`](crate::RdpServerBuilder::with_max_dynamic_channel_message_size).
-+    pub max_dynamic_channel_message_size: Option<usize>,
+ use crate::gfx::{EgfxServerMessage, GfxContext, GfxServerFactory};
+@@ -1113,6 +1113,79 @@
+     first
  }
  
- impl RdpServerOptions {
-@@ -848,10 +852,22 @@
++/// Warpgate: how many bytes of display updates go to the writer at once. Every write is flushed
++/// through TLS, so writing each fast-path PDU (at most 16 KB) on its own cost a flush per PDU.
++/// Kept small, because other PDUs queued meanwhile wait for the whole write.
++const DISPLAY_WRITE_BYTES: usize = 64 * 1024;
++
++async fn write_display(writer: &mut impl FramedWrite, data: &[u8]) -> ServerResult<()> {
++    writer
++        .write_all(data)
++        .await
++        .map_err(|e| ServerError::io("failed to write display update", e))
++}
++
++/// Warpgate: how the display updates of one connection fared, reported under
++/// [`DISPLAY_TARGET`]: each update at trace level, and a summary every
++/// [`DisplayStats::PERIOD`] at debug level. "Encode" is the diff against the last frame, the
++/// encoding, the framebuffer update and the queueing for the writer. A viewer or network that
++/// cannot keep up shows as the writer's own "Client write stalled" reports.
++#[derive(Default)]
++struct DisplayStats {
++    since: Option<Instant>,
++    bitmaps: u32,
++    others: u32,
++    bytes: u64,
++    encode: Duration,
++    encode_max: Duration,
++}
++
++impl DisplayStats {
++    const PERIOD: Duration = Duration::from_secs(10);
++
++    fn record(&mut self, bitmap: bool, encode: Duration, bytes: usize) {
++        let now = Instant::now();
++        let since = *self.since.get_or_insert(now);
++        if bitmap {
++            self.bitmaps += 1;
++        } else {
++            self.others += 1;
++        }
++        self.bytes += u64::try_from(bytes).unwrap_or(u64::MAX);
++        self.encode += encode;
++        self.encode_max = self.encode_max.max(encode);
++        let us = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
++        trace!(
++            target: DISPLAY_TARGET,
++            bitmap,
++            encode_us = us(encode),
++            bytes,
++            "Display update"
++        );
++
++        let elapsed = now.saturating_duration_since(since);
++        if elapsed < Self::PERIOD {
++            return;
++        }
++        let updates = self.bitmaps + self.others;
++        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
++        debug!(
++            target: DISPLAY_TARGET,
++            seconds = elapsed.as_secs(),
++            bitmap_updates = self.bitmaps,
++            other_updates = self.others,
++            kbit_per_s = self.bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64(),
++            encode_ms_avg = ms(self.encode) / f64::from(updates.max(1)),
++            encode_ms_max = ms(self.encode_max),
++            "Display updates"
++        );
++        *self = Self {
++            since: Some(now),
++            ..Self::default()
++        };
++    }
++}
++
+ /// The output size of the connection's graphics pipeline, once its capability exchange has finished so it can carry
+ /// frames and Reset Graphics PDUs; `None` before that or without a pipeline.
+ #[cfg(feature = "egfx")]
+@@ -1190,10 +1263,22 @@
      .find_map(|(codec, _)| pick(codec))
  }
  
@@ -2856,7 +2457,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
      /// Used for both hybrid + hybrid-ex.
      Hybrid((TlsAcceptor, Vec<u8>)),
  }
-@@ -860,7 +876,7 @@
+@@ -1202,7 +1287,7 @@
      pub fn flag(&self) -> nego::SecurityProtocol {
          match self {
              RdpServerSecurity::None => nego::SecurityProtocol::empty(),
@@ -2865,7 +2466,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
              RdpServerSecurity::Hybrid(_) => nego::SecurityProtocol::HYBRID | nego::SecurityProtocol::HYBRID_EX,
          }
      }
-@@ -874,7 +890,7 @@
+@@ -1216,7 +1301,7 @@
      /// anyway (Enhanced Security only).
      fn tls_acceptor(&self) -> Option<&TlsAcceptor> {
          match self {
@@ -2874,7 +2475,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
              RdpServerSecurity::Tls(acceptor) | RdpServerSecurity::Hybrid((acceptor, _)) => Some(acceptor),
          }
      }
-@@ -1696,12 +1712,24 @@
+@@ -2414,12 +2499,24 @@
                      // which is empty only for `None`, and `accept_begin` yields
                      // `ShouldUpgrade` only when the negotiated flags are non-empty
                      // -- `None` always yields `Continue` instead (the arm below).
@@ -2903,7 +2504,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
                          Ok(accept) => accept,
                          Err(e) => {
                              warn!("Failed to TLS accept: {}", e);
-@@ -1871,6 +1899,18 @@
+@@ -2729,6 +2826,18 @@
      }
  }
  
@@ -2922,8 +2523,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
  /// Advance a stream that is now past the security upgrade: mark the acceptor
  /// accordingly and, under [`RdpServerSecurity::Hybrid`], run the CredSSP
  /// exchange.
-@@ -1904,7 +1944,7 @@
-         ironrdp_acceptor::accept_credssp_with(
+@@ -2762,7 +2871,7 @@
+         let result = ironrdp_acceptor::accept_credssp_with(
              framed,
              acceptor,
 -            &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
@@ -2931,59 +2532,51 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
              client_name.into(),
              pub_key.clone(),
              None,
-@@ -2392,7 +2432,7 @@
-     fn supports_auto_reconnect(&self) -> bool {
-         matches!(
-             &self.opts.security,
--            RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
-+            RdpServerSecurity::Tls(_) | RdpServerSecurity::TlsPerClient(_) | RdpServerSecurity::Hybrid(_)
-         )
+@@ -3352,7 +3461,7 @@
+         self.connection_binder.is_none()
+             && matches!(
+                 &self.opts.security,
+-                RdpServerSecurity::Tls(_) | RdpServerSecurity::Hybrid(_)
++                RdpServerSecurity::Tls(_) | RdpServerSecurity::TlsPerClient(_) | RdpServerSecurity::Hybrid(_)
+             )
      }
  
-@@ -2763,6 +2803,10 @@
-             dvc
-         };
- 
-+        let dvc = match self.opts.max_dynamic_channel_message_size {
-+            Some(max_message_size) => dvc.with_max_message_size(max_message_size),
-+            None => dvc,
-+        };
-         acceptor.attach_static_channel(dvc);
- 
-         for factory in &self.static_channel_factories {
-@@ -3646,6 +3690,9 @@
-         Ok(RunState::Continue)
-     }
- 
-+    /// Warpgate: the fast-path PDUs of an update are gathered into writes of up to
-+    /// [`DISPLAY_WRITE_BYTES`], rather than written, and flushed through TLS, one PDU of at most
-+    /// 16 KB at a time; `stats` is told how long encoding and writing took.
-     async fn dispatch_display_update(
-         update: DisplayUpdate,
+@@ -4816,6 +4925,7 @@
          writer: &mut impl FramedWrite,
-@@ -3653,6 +3700,7 @@
-         io_channel_id: u16,
          buffer: &mut Vec<u8>,
          mut encoder: UpdateEncoder,
 +        stats: &mut DisplayStats,
-     ) -> ServerResult<(RunState, UpdateEncoder)> {
-         if let DisplayUpdate::Resize(desktop_size) = update {
-             debug!(?desktop_size, "Display resize");
-@@ -3661,6 +3709,13 @@
-             return Ok((RunState::DeactivationReactivation { desktop_size }, encoder));
+     ) -> ServerResult<(ControlFlow<LoopExit>, UpdateEncoder)> {
+         // The pipeline's output takes a new size only when its Reset Graphics PDU for that size is queued.
+         if let DisplayUpdate::GraphicsResize(desktop_size) = update
+@@ -4854,35 +4964,53 @@
+             return Ok((ControlFlow::Continue(()), encoder));
          }
  
+-        Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
 +        let bitmap = matches!(update, DisplayUpdate::Bitmap(_));
 +        let started = Instant::now();
-+        let mut writing = Duration::ZERO;
++        let written = Self::write_encoded_updates(writer, buffer, encoder.update(update)).await?;
++        stats.record(bitmap, started.elapsed(), written);
+ 
+         Ok((ControlFlow::Continue(()), encoder))
+     }
+ 
++    /// Warpgate: the fast-path PDUs of an update are gathered into writes of up to
++    /// [`DISPLAY_WRITE_BYTES`], rather than queued, written and flushed through TLS one PDU of
++    /// at most 16 KB at a time. Returns the number of bytes written.
+     async fn write_encoded_updates(
+         writer: &mut impl FramedWrite,
+         buffer: &mut Vec<u8>,
+         mut encoder_iter: EncoderIter<'_>,
+-    ) -> ServerResult<()> {
++    ) -> ServerResult<usize> {
 +        let mut written = 0;
 +        // The bytes at the start of `buffer` still to be written.
 +        let mut pending = 0;
-+
-         let mut encoder_iter = encoder.update(update);
          loop {
              let Some(fragmenter) = encoder_iter.next().await else {
-@@ -3668,18 +3723,28 @@
+                 break;
              };
  
              let mut fragmenter = fragmenter?;
@@ -3006,152 +2599,49 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +                };
 +                pending += len;
 +                if pending >= DISPLAY_WRITE_BYTES {
-+                    writing += write_display(writer, &buffer[..pending]).await?;
++                    write_display(writer, &buffer[..pending]).await?;
 +                    written += pending;
 +                    pending = 0;
 +                }
              }
          }
 +        if pending > 0 {
-+            writing += write_display(writer, &buffer[..pending]).await?;
++            write_display(writer, &buffer[..pending]).await?;
 +            written += pending;
 +        }
  
-+        stats.record(bitmap, started.elapsed().saturating_sub(writing), writing, written);
-         Ok((RunState::Continue, encoder))
+-        Ok(())
++        Ok(written)
      }
  
-@@ -4800,6 +4865,7 @@
+     /// Queues the clipboard PDUs for `message`.
+@@ -5882,6 +6010,7 @@
+         let ev_receiver = Arc::clone(&self.ev_receiver);
+         let mut ev_receiver = ev_receiver.lock().await;
+         let mut buffer = vec![0u8; 4096];
++        let mut display_stats = DisplayStats::default();
+         let mut events = Vec::with_capacity(100);
  
-         let dispatch_display = async move {
-             let mut buffer = vec![0u8; 4096];
-+            let mut stats = DisplayStats::default();
- 
-             loop {
-                 match display_updates.next_update().await {
-@@ -4811,6 +4877,7 @@
-                             io_channel_id,
-                             &mut buffer,
-                             encoder,
-+                            &mut stats,
-                         )
-                         .await?
-                         {
-@@ -5183,6 +5250,9 @@
-             server.set_client_frame_ack_limit(core_limit);
-         }
-         conn.static_channels = result.static_channels;
-+        if let Some(max_message_size) = self.opts.max_static_channel_message_size {
-+            conn.static_channels.set_max_message_size(max_message_size);
-+        }
-         conn.client_supports_heartbeat = result
-             .client_early_capability_flags
-             .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
-@@ -6088,6 +6158,93 @@
-     encode_vec(&X224(mcs_pdu)).map_err(ServerError::encode)
- }
- 
-+/// Warpgate: how many bytes of display updates go to the writer at once. Every write is flushed
-+/// through TLS, so writing each fast-path PDU (at most 16 KB) on its own cost a flush, a lock of
-+/// the shared writer and a wakeup of the transport per PDU. Kept small, because the writer stays
-+/// locked for a whole write: `dispatch_events` waits for it holding the connection lock, and
-+/// input waits for that.
-+const DISPLAY_WRITE_BYTES: usize = 64 * 1024;
-+
-+/// Write `data`, returning how long that took: the time the display path waited on the viewer's
-+/// connection.
-+async fn write_display(writer: &mut impl FramedWrite, data: &[u8]) -> ServerResult<Duration> {
-+    let started = Instant::now();
-+    writer
-+        .write_all(data)
-+        .await
-+        .map_err(|e| ServerError::io("failed to write display update", e))?;
-+    Ok(started.elapsed())
-+}
-+
-+/// Warpgate: how the display updates of one connection fared, reported under
-+/// [`DISPLAY_TARGET`]: each update at trace level, and a summary every
-+/// [`DisplayStats::PERIOD`] at debug level. "Encode" is everything but the writing: the diff
-+/// against the last frame, the encoding and the framebuffer update. "Write" is the time spent
-+/// waiting on the viewer's connection, which grows when the network or the viewer is the
-+/// bottleneck.
-+#[derive(Default)]
-+struct DisplayStats {
-+    since: Option<Instant>,
-+    bitmaps: u32,
-+    others: u32,
-+    bytes: u64,
-+    encode: Duration,
-+    encode_max: Duration,
-+    write: Duration,
-+    write_max: Duration,
-+}
-+
-+impl DisplayStats {
-+    const PERIOD: Duration = Duration::from_secs(10);
-+
-+    fn record(&mut self, bitmap: bool, encode: Duration, write: Duration, bytes: usize) {
-+        let now = Instant::now();
-+        let since = *self.since.get_or_insert(now);
-+        if bitmap {
-+            self.bitmaps += 1;
-+        } else {
-+            self.others += 1;
-+        }
-+        self.bytes += u64::try_from(bytes).unwrap_or(u64::MAX);
-+        self.encode += encode;
-+        self.encode_max = self.encode_max.max(encode);
-+        self.write += write;
-+        self.write_max = self.write_max.max(write);
-+        let us = |duration: Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-+        trace!(
-+            target: DISPLAY_TARGET,
-+            bitmap,
-+            encode_us = us(encode),
-+            write_us = us(write),
-+            bytes,
-+            "Display update"
-+        );
-+
-+        let elapsed = now.saturating_duration_since(since);
-+        if elapsed < Self::PERIOD {
-+            return;
-+        }
-+        let updates = self.bitmaps + self.others;
-+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-+        debug!(
-+            target: DISPLAY_TARGET,
-+            seconds = elapsed.as_secs(),
-+            bitmap_updates = self.bitmaps,
-+            other_updates = self.others,
-+            kbit_per_s = self.bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64(),
-+            encode_ms_avg = ms(self.encode) / f64::from(updates.max(1)),
-+            encode_ms_max = ms(self.encode_max),
-+            write_ms_avg = ms(self.write) / f64::from(updates.max(1)),
-+            write_ms_max = ms(self.write_max),
-+            "Display updates"
-+        );
-+        *self = Self {
-+            since: Some(now),
-+            ..Self::default()
-+        };
-+    }
-+}
-+
- async fn deactivate_all(io_channel_id: u16, user_channel_id: u16, writer: &mut impl FramedWrite) -> ServerResult<()> {
-     let pdu = ShareControlPdu::ServerDeactivateAll(ServerDeactivateAll);
-     let pdu = rdp::headers::ShareControlHeader {
-@@ -6303,6 +6460,8 @@
-                 remotefx_quant: Quant::default(),
-                 remotefx_entropy_coder: None,
-                 udp_bind_addr: None,
-+                max_static_channel_message_size: None,
-+                max_dynamic_channel_message_size: None,
-             },
-             creds: None,
-             display: Arc::new(Mutex::new(Box::new(NoDisplay))),
-@@ -7599,3 +7758,118 @@
-         assert!(writer.0.is_empty());
+         let mut cliprdr_interval = tokio::time::interval(CLIPRDR_DRIVE_TIMEOUTS_INTERVAL);
+@@ -5969,6 +6098,7 @@
+                                 &mut writer,
+                                 &mut buffer,
+                                 encoder,
++                                &mut display_stats,
+                             )
+                             .await?;
+                             encoder = enc;
+@@ -6716,7 +6846,7 @@
+                             encoder.mark_framebuffer_outdated();
+                         }
+                         if !has_surface && encoder.can_redraw() {
+-                            Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
++                            let _ = Self::write_encoded_updates(writer, &mut Vec::new(), encoder.redraw(&area)).await?;
+                             continue;
+                         }
+                         // What the display sends again mustn't be compared with the kept desktop and filtered out.
+@@ -9397,3 +9527,117 @@
+         assert!(conn.drive_cliprdr_timeouts().unwrap().is_none());
      }
  }
 +
@@ -3161,7 +2651,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +    use core::num::{NonZeroU16, NonZeroUsize};
 +
 +    use super::*;
-+    use crate::{BitmapUpdate, PixelFormat};
++    use crate::{BitmapUpdate, DesktopSize, PixelFormat};
 +
 +    /// Keeps each write apart.
 +    #[derive(Default)]
@@ -3191,6 +2681,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +            CmdFlags::SET_SURFACE_BITS,
 +            UpdateEncoderCodecs::new(),
 +            8 * 1024 * 1024,
++            25,
 +            25,
 +            LargePointerSupportFlags::empty(),
 +        )
@@ -3234,15 +2725,14 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +        pdus
 +    }
 +
-+    async fn dispatch(update: DisplayUpdate) -> (Vec<Vec<u8>>, DisplayStats) {
++    /// The writes `update` turns into, and the number of bytes reported for them.
++    async fn dispatch(update: DisplayUpdate) -> (Vec<Vec<u8>>, usize) {
 +        let mut writes = Writes::default();
-+        let mut stats = DisplayStats::default();
-+        let (state, _) =
-+            RdpServer::dispatch_display_update(update, &mut writes, 1007, 1003, &mut Vec::new(), encoder(), &mut stats)
-+                .await
-+                .unwrap();
-+        assert!(matches!(state, RunState::Continue));
-+        (writes.0, stats)
++        let mut encoder = encoder();
++        let written = RdpServer::write_encoded_updates(&mut writes, &mut Vec::new(), encoder.update(update))
++            .await
++            .unwrap();
++        (writes.0, written)
 +    }
 +
 +    #[tokio::test]
@@ -3250,22 +2740,21 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/ironrdp-server/src/server.r
 +        let expected = pdus(noise()).await;
 +        assert!(expected.len() > 3 * DISPLAY_WRITE_BYTES, "{} bytes", expected.len());
 +
-+        let (writes, stats) = dispatch(noise()).await;
++        let (writes, written) = dispatch(noise()).await;
 +        assert!(writes.concat() == expected, "the bytes written differ from the PDUs");
++        assert_eq!(written, expected.len());
 +        assert!(writes.len() <= expected.len().div_ceil(DISPLAY_WRITE_BYTES));
 +        let (last, rest) = writes.split_last().unwrap();
 +        assert!(!last.is_empty());
 +        for write in rest {
 +            assert!(write.len() >= DISPLAY_WRITE_BYTES, "a {} byte write", write.len());
 +        }
-+        assert_eq!((stats.bitmaps, stats.others), (1, 0));
 +    }
 +
 +    #[tokio::test]
 +    async fn a_small_update_is_one_write() {
 +        let expected = pdus(DisplayUpdate::DefaultPointer).await;
-+        let (writes, stats) = dispatch(DisplayUpdate::DefaultPointer).await;
++        let (writes, _) = dispatch(DisplayUpdate::DefaultPointer).await;
 +        assert_eq!(writes, [expected]);
-+        assert_eq!((stats.bitmaps, stats.others), (0, 1));
 +    }
 +}

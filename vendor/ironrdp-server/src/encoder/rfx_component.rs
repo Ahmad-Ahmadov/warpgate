@@ -10,8 +10,8 @@
 //! - RLGR output goes through a 64-bit bit accumulator that writes whole bytes, rather than
 //!   a `bitvec` range fill or store per code, which was its main cost.
 //!
-//! Quantization rounds to the nearest step, where IronRDP's rounds down; see [`quantize`].
-//! Sub-band reconstruction is IronRDP's own.
+//! Quantization rounds to the nearest step; see [`quantize`]. Sub-band reconstruction is
+//! IronRDP's own.
 //!
 //! [MS-RDPRFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/62495a4a-a495-46ea-b459-5cde04c44549
 
@@ -65,12 +65,10 @@ fn sub_bands(quant: &Quant) -> [(usize, usize, u8); 10] {
 /// multiplies by the same power; it is one less than the value because, as in IronRDP, the
 /// division also takes off the five fractional bits the colour conversion added.
 ///
-/// Warpgate: IronRDP shifts right, which rounds down. A coefficient just below zero then goes
-/// as a whole step below zero, one just above zero goes as zero, and every decoded coefficient
-/// is below the one encoded, by up to a whole step rather than half of one. On a desktop that is
-/// noise around text, blotchy gradients and coloured fringes, and darker tiles than the screen.
-/// FreeRDP's encoder rounds, as here. Rounding changes which values are sent, not how they are
-/// read.
+/// As `ironrdp_graphics` 0.12 and FreeRDP's encoder do. Shifting right without rounding sends
+/// a coefficient just below zero as a whole step below zero, and every decoded coefficient
+/// below the one encoded: on a desktop that is noise around text, blotchy gradients and
+/// coloured fringes.
 fn quantize(buffer: &mut [i16; TILE_PIXELS], quant: &Quant) {
     for (start, len, value) in sub_bands(quant) {
         // A value of 1 or less leaves the sub-band as it is, as in IronRDP; the encoder only

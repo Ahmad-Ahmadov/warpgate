@@ -3,18 +3,20 @@ use core::num::NonZeroU16;
 
 use ironrdp_acceptor::DesktopSize;
 use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
-use ironrdp_pdu::codecs::rfx::Quant;
+use ironrdp_pdu::codecs::rfx::{OperatingMode, Quant};
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     CachedPointerAttribute, ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute,
     PointerPositionAttribute,
 };
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+use ironrdp_server_session::UpdateFragmenter;
 use tracing::{debug, info, warn};
 
+use self::bitmap::BitmapEncoder;
 use self::rfx::RfxEncoder;
 use super::BitmapUpdate;
 use crate::error::{ServerError, ServerErrorExt as _, ServerResult, ServerResultExt as _};
@@ -22,14 +24,12 @@ use crate::macros::time_warn;
 use crate::{ColorPointer, DisplayUpdate, Framebuffer, LargePointer, RGBAPointer};
 
 mod bitmap;
-mod fast_path;
 mod pointer_mask;
 #[cfg(feature = "qoiz")]
 pub(crate) mod qoiz;
 pub(crate) mod rfx;
 mod rfx_component;
 
-pub(crate) use fast_path::*;
 use ironrdp_graphics::rdp6::BitmapEncodeError;
 
 /// Warpgate: the tracing target of the display path's own reports, the graphics a viewer
@@ -39,7 +39,7 @@ pub(crate) const DISPLAY_TARGET: &str = "ironrdp_server::graphics";
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
 #[derive(Debug)]
 pub(crate) struct UpdateEncoderCodecs {
-    remotefx: Option<(EntropyBits, u8, RemoteFxCodec)>,
+    remotefx: Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)>,
     /// Quantization values for the RemoteFX encoder. Independent of
     /// `remotefx` (entropy coder + codec id, negotiated from the client's
     /// capabilities) because this is server-chosen, not client-negotiated:
@@ -69,9 +69,9 @@ impl UpdateEncoderCodecs {
         }
     }
 
-    /// Selects the RemoteFX codec the client listed, with its entropy coder and codec id.
+    /// Selects the RemoteFX codec the client listed, with its entropy coder, codec id and operational mode.
     #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
-    pub(crate) fn set_remotefx_codec(&mut self, remotefx: Option<(EntropyBits, u8, RemoteFxCodec)>) {
+    pub(crate) fn set_remotefx_codec(&mut self, remotefx: Option<(EntropyBits, u8, RemoteFxCodec, OperatingMode)>) {
         self.remotefx = remotefx
     }
 
@@ -85,13 +85,13 @@ impl UpdateEncoderCodecs {
     }
 
     #[cfg(feature = "qoi")]
-    #[cfg_attr(feature = "__bench", visibility::make(pub))]
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
     pub(crate) fn set_qoi(&mut self, qoi: Option<u8>) {
         self.qoi = qoi
     }
 
     #[cfg(feature = "qoiz")]
-    #[cfg_attr(feature = "__bench", visibility::make(pub))]
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
     pub(crate) fn set_qoiz(&mut self, qoiz: Option<u8>) {
         self.qoiz = qoiz
     }
@@ -99,7 +99,7 @@ impl UpdateEncoderCodecs {
     /// Record the negotiated NsCodec codec id and color-loss level so the
     /// encoder selection path can build an `NsCodecHandler` for this session.
     #[cfg(feature = "nscodec")]
-    #[cfg_attr(feature = "__bench", visibility::make(pub))]
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
     pub(crate) fn set_nscodec(&mut self, nscodec: Option<(u8, u8)>) {
         self.nscodec = nscodec
     }
@@ -115,6 +115,8 @@ impl Default for UpdateEncoderCodecs {
 pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
+    /// Whether the client may show something newer than `framebuffer`, drawn by another path.
+    framebuffer_outdated: bool,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
@@ -124,8 +126,12 @@ pub(crate) struct UpdateEncoder {
     /// `pointerCacheSize`). Zero means the client did not advertise support for the
     /// New Pointer Update; a pointer shape then goes as the default pointer and
     /// `CachedPointer` is skipped, rather than sending a PDU the client did not agree to
-    /// accept.
+    /// accept. It is also the number of cache entries a New, Large or Cached Pointer Update
+    /// can use.
     pointer_cache_size: u16,
+    /// Client's advertised Color Pointer Update cache size (MS-RDPBCGR 2.2.7.1.5
+    /// `colorPointerCacheSize`): the number of cache entries a Color Pointer Update can use.
+    color_pointer_cache_size: u16,
     /// Client's advertised Large Pointer Capability Set flags (MS-RDPBCGR 2.2.7.2.7).
     /// Empty when the client didn't send this capability set at all. Governs both the
     /// pointer size ceiling for `RGBAPointer` (32x32 with no flags, 96x96 with
@@ -150,6 +156,7 @@ impl UpdateEncoder {
         codecs: UpdateEncoderCodecs,
         max_request_size: u32,
         pointer_cache_size: u16,
+        color_pointer_cache_size: u16,
         large_pointer_flags: LargePointerSupportFlags,
     ) -> ServerResult<Self> {
         let (bitmap_updater, graphics) = if surface_flags.contains(CmdFlags::SET_SURFACE_BITS) {
@@ -161,7 +168,7 @@ impl UpdateEncoder {
                 #[cfg(feature = "qoi")]
                 UpdateEncoderCodecs { qoi: Some(id), .. } => (BitmapUpdater::Qoi(QoiHandler::new(id)), "QOI".to_owned()),
                 UpdateEncoderCodecs {
-                    remotefx: Some((algo, id, codec)),
+                    remotefx: Some((algo, id, codec, mode)),
                     remotefx_quant,
                     ..
                 } => {
@@ -170,10 +177,8 @@ impl UpdateEncoder {
                         "{codec:?} ({algo:?}) in {command:?} Surface Bits, quantization {}",
                         quant_values(&remotefx_quant)
                     );
-                    (
-                        BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, command)),
-                        graphics,
-                    )
+                    let handler = RemoteFxHandler::new(algo, remotefx_quant, id, desktop_size, mode, command);
+                    (BitmapUpdater::RemoteFx(handler), graphics)
                 }
                 // NSCodec is the lowest-priority codec because it predates
                 // RemoteFX and produces larger output. It's relevant mainly
@@ -186,16 +191,18 @@ impl UpdateEncoder {
                     nscodec: Some((id, cll)),
                     ..
                 } => (BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)), "NSCodec".to_owned()),
-                // Warpgate: lossless RDP 6.0 bitmaps rather than raw surface bits, a fraction of
-                // the bytes. See `bitmap`.
+                // No shared codec: send RDP 6.0 compressed bitmap updates,
+                // which every client decodes and which are lossless, rather
+                // than uncompressed surface bits (~25x the bytes on a moving
+                // 1080p window).
                 _ => (
-                    BitmapUpdater::Bitmap(BitmapHandler),
+                    BitmapUpdater::Bitmap(BitmapHandler::new()),
                     "RDP 6.0 bitmaps (lossless, no codec in common)".to_owned(),
                 ),
             }
         } else {
             (
-                BitmapUpdater::Bitmap(BitmapHandler),
+                BitmapUpdater::Bitmap(BitmapHandler::new()),
                 "RDP 6.0 bitmaps (lossless, no surface commands)".to_owned(),
             )
         };
@@ -212,10 +219,12 @@ impl UpdateEncoder {
         Ok(Self {
             desktop_size,
             framebuffer: None,
+            framebuffer_outdated: false,
             bitmap_updater: Some(bitmap_updater),
             max_request_size: usize::try_from(max_request_size)
                 .map_err(|e| ServerError::custom("max_request_size", e))?,
             pointer_cache_size,
+            color_pointer_cache_size,
             large_pointer_flags,
         })
     }
@@ -227,15 +236,46 @@ impl UpdateEncoder {
     /// ceiling applies to both), 32x32 otherwise. Shapes above this ceiling need the
     /// dedicated Large Pointer Update instead (see `large_pointer_update_supported`).
     fn color_or_new_pointer_size_ok(&self, width: u16, height: u16) -> bool {
-        let max = if self
+        let max = self.color_or_new_pointer_ceiling();
+        width <= max && height <= max
+    }
+
+    fn color_or_new_pointer_ceiling(&self) -> u16 {
+        if self
             .large_pointer_flags
             .contains(LargePointerSupportFlags::UP_TO_96X96_PIXELS)
         {
             96
         } else {
             32
-        };
-        width <= max && height <= max
+        }
+    }
+
+    /// The largest pointer width and height this encoder sends as a [`ColorPointer`]: 384 when the client takes the
+    /// Fast-Path Large Pointer Update (`LARGE_POINTER_FLAG_384x384` and a nonzero `pointerCacheSize`), otherwise the
+    /// Color/New Pointer Update ceiling, 96 with `LARGE_POINTER_FLAG_96x96` and 32 without. An [`RGBAPointer`] gets
+    /// the same limit while `pointerCacheSize` is nonzero, and is dropped at any size while it is 0.
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
+    pub(crate) fn max_pointer_size(&self) -> u16 {
+        if self.pointer_cache_size != 0 && self.large_pointer_update_supported() {
+            384
+        } else {
+            self.color_or_new_pointer_ceiling()
+        }
+    }
+
+    /// Whether `cache_index` is a cache entry the client has (MS-RDPBCGR 2.2.9.1.1.4.4: the number
+    /// of cache entries is given by the Pointer Capability Set). mstsc ends the session when a
+    /// pointer update names an entry past its cache, and FreeRDP drops the connection.
+    fn cache_index_ok(update: &str, cache_index: u16, cache_size: u16) -> bool {
+        if cache_index < cache_size {
+            return true;
+        }
+        warn!(
+            cache_index,
+            cache_size, "Dropping {update} update: cache index is not in the client's pointer cache"
+        );
+        false
     }
 
     /// Whether the client negotiated the dedicated Fast-Path Large Pointer Update
@@ -247,6 +287,30 @@ impl UpdateEncoder {
             .contains(LargePointerSupportFlags::UP_TO_384X384_PIXELS)
     }
 
+    /// Whether a `width`x`height` pointer shape fits the negotiated pointer size ceiling,
+    /// and whether it must be promoted to a Fast-Path Large Pointer Update (`Some(true)`),
+    /// sent as a regular Color/New Pointer Update (`Some(false)`), or dropped (`None`).
+    ///
+    /// Uses [2.2.7.1.5] Pointer Capability Set (`pointerCacheSize`), [2.2.7.2.7] Large Pointer
+    /// Capability Set (`largePointerSupportFlags`), [2.2.9.1.1.4.4] Color Pointer Update, and
+    /// [2.2.9.1.2.1.11] Fast-Path Large Pointer Update.
+    ///
+    /// [2.2.7.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/92fd4b15-c3c1-4435-8f5b-fb0101e0f105
+    /// [2.2.7.2.7]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4ef45f93-42a2-4989-9308-9e1fd5eedd3e
+    /// [2.2.9.1.1.4.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/09cb545c-6947-4090-a7bd-9a9ab4c2a225
+    /// [2.2.9.1.2.1.11]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f2bfd2bc-cb5f-416a-8c80-acbf14a6f4fd
+    fn pointer_needs_large_update(&self, width: u16, height: u16) -> Option<bool> {
+        let max = self.max_pointer_size();
+        if self.color_or_new_pointer_size_ok(width, height) {
+            Some(false)
+        } else if width <= max && height <= max {
+            // Above the Color/New Pointer Update ceiling, `max` is 384 only when the Large Pointer Update is usable.
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
     pub(crate) fn update(&mut self, update: DisplayUpdate) -> EncoderIter<'_> {
         EncoderIter {
@@ -255,6 +319,74 @@ impl UpdateEncoder {
         }
     }
 
+    /// Encodes `area` again from the desktop this encoder keeps, as the client was last sent it.
+    ///
+    /// The encoder keeps the desktop from the latest bitmap update that covers all of it, with every later update
+    /// applied.
+    /// Before such an update it holds no pixels, and the iterator yields nothing.
+    /// It also yields nothing from [`Self::mark_framebuffer_outdated`] until another such update.
+    pub(crate) fn redraw(&mut self, area: &InclusiveRectangle) -> EncoderIter<'_> {
+        let state = match self
+            .framebuffer
+            .as_ref()
+            .filter(|_| !self.framebuffer_outdated)
+            .and_then(|framebuffer| framebuffer.copy_area(area))
+        {
+            // The area comes from the kept desktop, so comparing it with that would leave nothing to send.
+            Some(bitmap) => State::BitmapDiffs {
+                diffs: self.split_diff(Rect {
+                    x: 0,
+                    y: 0,
+                    width: bitmap.width.get().into(),
+                    height: bitmap.height.get().into(),
+                }),
+                bitmap,
+            },
+            None => State::Ended,
+        };
+        EncoderIter { encoder: self, state }
+    }
+
+    /// Records that the client may show something newer than the desktop this encoder keeps.
+    ///
+    /// Updates are still compared with that desktop.
+    pub(crate) fn mark_framebuffer_outdated(&mut self) {
+        self.framebuffer_outdated = true;
+    }
+
+    /// Whether [`Self::redraw`] has a desktop to encode from.
+    pub(crate) fn can_redraw(&self) -> bool {
+        self.framebuffer.is_some() && !self.framebuffer_outdated
+    }
+
+    /// Drops the desktop this encoder keeps.
+    ///
+    /// Until an update covers the whole desktop again, updates are sent as they are instead of compared with it.
+    pub(crate) fn discard_framebuffer(&mut self) {
+        self.framebuffer = None;
+    }
+
+    /// Sends bitmap updates without their Compressed Data Header, for a client whose General Capability Set has
+    /// `NO_BITMAP_COMPRESSION_HDR` (MS-RDPBCGR 2.2.7.1.1).
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
+    pub(crate) fn omit_bitmap_compression_header(&mut self) {
+        if let Some(BitmapUpdater::Bitmap(handler)) = self.bitmap_updater.as_mut() {
+            handler.bitmap.omit_compression_header();
+        }
+    }
+
+    /// Sets the desktop size of the next updates.
+    ///
+    /// In RemoteFX video mode, the next frame carries the encode headers again with the new channel size, which
+    /// [2.2.2.2.4] TS_RFX_CONTEXT allows anywhere in a video-mode stream.
+    ///
+    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier bitmap encode was dropped before it completed, which leaves the
+    /// encoder without its bitmap updater.
+    #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn set_desktop_size(&mut self, size: DesktopSize) {
         self.desktop_size = size;
         self.bitmap_updater
@@ -267,41 +399,35 @@ impl UpdateEncoder {
     /// a `LargePointer`: a New Pointer Update if the client takes one that size, otherwise a
     /// Large Pointer Update if the client takes those, otherwise the client's default pointer.
     /// Upstream drops a shape the client cannot take, which leaves the client showing the
-    /// shape before it, one the application has already moved away from.
-    fn pointer_shape(&self, ptr: RGBAPointer) -> ServerResult<UpdateFragmenter> {
-        /// MS-RDPBCGR 2.2.9.1.2.1.11.
-        const LARGE_POINTER_MAX: u16 = 384;
-
+    /// shape before it, one the application has already moved away from. `None` only for a
+    /// cache entry the client does not have.
+    fn pointer_shape(&self, ptr: RGBAPointer) -> Option<ServerResult<UpdateFragmenter>> {
         if self.pointer_cache_size == 0 {
             debug!("Client did not advertise New Pointer Update support, sending the default pointer");
-            return Self::default_pointer();
+            return Some(Self::default_pointer());
         }
-        if self.color_or_new_pointer_size_ok(ptr.width, ptr.height) {
-            return Self::rgba_pointer(ptr);
+        let Some(large) = self.pointer_needs_large_update(ptr.width, ptr.height) else {
+            debug!(
+                "{}x{} pointer is larger than the client negotiated, sending the default pointer",
+                ptr.width, ptr.height,
+            );
+            return Some(Self::default_pointer());
+        };
+        if !Self::cache_index_ok("pointer", ptr.cache_index, self.pointer_cache_size) {
+            return None;
         }
-        if self.large_pointer_update_supported() && ptr.width <= LARGE_POINTER_MAX && ptr.height <= LARGE_POINTER_MAX {
-            let RGBAPointer {
-                cache_index,
-                width,
-                height,
-                hot_x,
-                hot_y,
-                data,
-            } = ptr;
-            return Self::large_pointer(LargePointer {
-                cache_index,
-                width,
-                height,
-                hot_x,
-                hot_y,
-                data,
-            });
-        }
-        debug!(
-            "{}x{} pointer is larger than the client negotiated, sending the default pointer",
-            ptr.width, ptr.height,
-        );
-        Self::default_pointer()
+        Some(if large {
+            Self::large_pointer(LargePointer {
+                cache_index: ptr.cache_index,
+                width: ptr.width,
+                height: ptr.height,
+                hot_x: ptr.hot_x,
+                hot_y: ptr.hot_y,
+                data: ptr.data,
+            })
+        } else {
+            Self::rgba_pointer(ptr)
+        })
     }
 
     fn rgba_pointer(ptr: RGBAPointer) -> ServerResult<UpdateFragmenter> {
@@ -353,23 +479,37 @@ impl UpdateEncoder {
         ))
     }
 
-    fn color_pointer(ptr: ColorPointer) -> ServerResult<UpdateFragmenter> {
+    fn color_pointer(ptr: ColorPointer, large: bool) -> ServerResult<UpdateFragmenter> {
         let hot_spot = Point16 {
             x: ptr.hot_x,
             y: ptr.hot_y,
         };
-        let ptr = ColorPointerAttribute {
-            cache_index: ptr.cache_index,
-            hot_spot,
-            width: ptr.width,
-            height: ptr.height,
-            xor_mask: &ptr.xor_mask,
-            and_mask: &ptr.and_mask,
+        let (code, data) = if large {
+            // MS-RDPBCGR 2.2.9.1.1.4.4 defines TS_COLORPOINTERATTRIBUTE's xorMaskData
+            // as 24 bpp, and MS-RDPBCGR 2.2.9.1.2.1.11 carries that bit depth in
+            // TS_FP_LARGEPOINTERATTRIBUTE::xorBpp.
+            let ptr = LargePointerAttribute {
+                xor_bpp: 24,
+                cache_index: ptr.cache_index,
+                hot_spot,
+                width: ptr.width,
+                height: ptr.height,
+                xor_mask: &ptr.xor_mask,
+                and_mask: &ptr.and_mask,
+            };
+            (UpdateCode::LargePointer, encode_vec(&ptr).map_err(ServerError::encode)?)
+        } else {
+            let ptr = ColorPointerAttribute {
+                cache_index: ptr.cache_index,
+                hot_spot,
+                width: ptr.width,
+                height: ptr.height,
+                xor_mask: &ptr.xor_mask,
+                and_mask: &ptr.and_mask,
+            };
+            (UpdateCode::ColorPointer, encode_vec(&ptr).map_err(ServerError::encode)?)
         };
-        Ok(UpdateFragmenter::new(
-            UpdateCode::ColorPointer,
-            encode_vec(&ptr).map_err(ServerError::encode)?,
-        ))
+        Ok(UpdateFragmenter::new(code, data))
     }
 
     fn cached_pointer(cache_index: u16) -> ServerResult<UpdateFragmenter> {
@@ -432,7 +572,7 @@ impl UpdateEncoder {
         // MultifragmentUpdate reassembly buffer.
         let mut tiled = Vec::with_capacity(diffs.len());
         for rect in diffs {
-            if rect.width * rect.height * 4 <= self.max_request_size {
+            if self.tile_bytes(rect.width, rect.height) <= self.max_tile_bytes() {
                 tiled.push(rect);
             } else {
                 let rects = self.split_diff(rect);
@@ -442,19 +582,49 @@ impl UpdateEncoder {
         tiled
     }
 
-    /// Split a rect into tiles that fit within `max_request_size`.
+    /// Uncompressed size a tile may have so that its encoded update fits `max_request_size`.
+    ///
+    /// A tile is sized before it is encoded and cannot be re-encoded smaller afterwards
+    /// (RemoteFX and QOIZ keep state across updates), so room is held back for what encoding
+    /// adds: the update and bitmap headers (tens of bytes; raw and QOI output is otherwise
+    /// no larger than the pixels, and the other codecs compress).
+    fn max_tile_bytes(&self) -> usize {
+        self.max_request_size - self.max_request_size / 64
+    }
+
+    /// The grid, in pixels, a tile's encoding covers. RemoteFX encodes whole 64x64 tiles
+    /// ([2.2.2.3.4.1] TS_RFX_TILE), padding the ones at a rect's right and bottom edges, so a
+    /// one-row strip costs as much as 64 rows. Other tiles keep widths in multiples of 4, which
+    /// the legacy bitmap encoder requires.
+    ///
+    /// [2.2.2.3.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/89e669ed-b6dd-4591-a267-73a72bc6d84e
+    fn tile_grid(&self) -> (usize, usize) {
+        match self.bitmap_updater {
+            Some(BitmapUpdater::RemoteFx(_)) => (64, 64),
+            _ => (4, 1),
+        }
+    }
+
+    /// Uncompressed size of a tile once its encoding is padded to [`Self::tile_grid`].
+    fn tile_bytes(&self, width: usize, height: usize) -> usize {
+        let (grid_width, grid_height) = self.tile_grid();
+        width.next_multiple_of(grid_width) * height.next_multiple_of(grid_height) * 4
+    }
+
+    /// Split a rect into tiles that fit within `max_tile_bytes`, on the codec's tile grid.
     /// Splits by height first, then by width within each horizontal strip.
     fn split_diff(&self, rect: Rect) -> Vec<Rect> {
         let mut rects = Vec::new();
+        let (grid_width, grid_height) = self.tile_grid();
 
-        let max_height = (self.max_request_size / (rect.width * 4)).max(1);
+        let max_height = (self.max_tile_bytes() / self.tile_bytes(rect.width, grid_height)).max(1) * grid_height;
         let mut y = rect.y;
         let y_end = rect.y + rect.height;
         while y < y_end {
             let h = (y_end - y).min(max_height);
             // Width splitting is unlikely in practice (would require
             // max_request_size < ~256 KB), but ensures correctness.
-            let max_width = (self.max_request_size / (h * 4)).max(1);
+            let max_width = (self.max_tile_bytes() / self.tile_bytes(grid_width, h)).max(1) * grid_width;
             let mut x = rect.x;
             let x_end = rect.x + rect.width;
             while x < x_end {
@@ -480,7 +650,10 @@ impl UpdateEncoder {
             && bitmap.height.get() == self.desktop_size.height
         {
             match bitmap.try_into() {
-                Ok(framebuffer) => self.framebuffer = Some(framebuffer),
+                Ok(framebuffer) => {
+                    self.framebuffer = Some(framebuffer);
+                    self.framebuffer_outdated = false;
+                }
                 Err(err) => warn!("Failed to convert bitmap to framebuffer: {}", err),
             }
         } else if let Some(fb) = self.framebuffer.as_mut() {
@@ -542,9 +715,14 @@ fn quant_values(quant: &Quant) -> String {
     .join(",")
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 enum State {
     Start(DisplayUpdate),
+    /// The changed rectangles of `bitmap`, still to be encoded.
+    BitmapDiffs {
+        diffs: Vec<Rect>,
+        bitmap: BitmapUpdate,
+    },
     /// Warpgate: every changed rectangle of `bitmap` encoded, the updates for them left to hand
     /// out; `diffs` goes into the framebuffer once they have all been.
     BitmapEncoded {
@@ -567,6 +745,18 @@ impl EncoderIter<'_> {
     pub(crate) async fn next(&mut self) -> Option<ServerResult<UpdateFragmenter>> {
         loop {
             let state = core::mem::take(&mut self.state);
+            let pointer = matches!(
+                state,
+                State::Start(
+                    DisplayUpdate::PointerPosition(_)
+                        | DisplayUpdate::RGBAPointer(_)
+                        | DisplayUpdate::LargePointer(_)
+                        | DisplayUpdate::ColorPointer(_)
+                        | DisplayUpdate::HidePointer
+                        | DisplayUpdate::DefaultPointer
+                        | DisplayUpdate::CachedPointer(_)
+                )
+            );
             let encoder = &mut self.encoder;
 
             let res = match state {
@@ -582,31 +772,16 @@ impl EncoderIter<'_> {
                             continue;
                         }
                         let diffs = encoder.bitmap_diffs(&bitmap);
-                        let subs = match sub_bitmaps(&bitmap, &diffs) {
-                            Ok(Some(subs)) => subs,
-                            Ok(None) => {
-                                warn!("Failed to extract bitmap subregion");
-                                return None;
-                            }
-                            Err(error) => return Some(Err(error)),
-                        };
-                        let updates = if subs.is_empty() {
-                            Vec::new()
-                        } else {
-                            match encoder.bitmaps(subs).await {
-                                Ok(updates) => updates,
-                                Err(error) => return Some(Err(error)),
-                            }
-                        };
-                        self.state = State::BitmapEncoded {
-                            updates: updates.into_iter(),
-                            bitmap,
-                            diffs,
-                        };
+                        self.state = State::BitmapDiffs { diffs, bitmap };
                         continue;
                     }
                     DisplayUpdate::PointerPosition(pos) => UpdateEncoder::pointer_position(pos),
-                    DisplayUpdate::RGBAPointer(ptr) => encoder.pointer_shape(ptr),
+                    DisplayUpdate::RGBAPointer(ptr) => {
+                        let Some(update) = encoder.pointer_shape(ptr) else {
+                            continue;
+                        };
+                        update
+                    }
                     DisplayUpdate::LargePointer(LargePointer {
                         cache_index,
                         width,
@@ -614,15 +789,39 @@ impl EncoderIter<'_> {
                         hot_x,
                         hot_y,
                         data,
-                    }) => encoder.pointer_shape(RGBAPointer {
-                        cache_index,
-                        width,
-                        height,
-                        hot_x,
-                        hot_y,
-                        data,
-                    }),
-                    DisplayUpdate::ColorPointer(ptr) => UpdateEncoder::color_pointer(ptr),
+                    }) => {
+                        let shape = RGBAPointer {
+                            cache_index,
+                            width,
+                            height,
+                            hot_x,
+                            hot_y,
+                            data,
+                        };
+                        let Some(update) = encoder.pointer_shape(shape) else {
+                            continue;
+                        };
+                        update
+                    }
+                    DisplayUpdate::ColorPointer(ptr) => {
+                        let Some(large) = encoder.pointer_needs_large_update(ptr.width, ptr.height) else {
+                            debug!(
+                                width = ptr.width,
+                                height = ptr.height,
+                                "Dropping ColorPointer update exceeding the negotiated pointer size"
+                            );
+                            continue;
+                        };
+                        let cache_size = if large {
+                            encoder.pointer_cache_size
+                        } else {
+                            encoder.color_pointer_cache_size
+                        };
+                        if !UpdateEncoder::cache_index_ok("ColorPointer", ptr.cache_index, cache_size) {
+                            continue;
+                        }
+                        UpdateEncoder::color_pointer(ptr, large)
+                    }
                     DisplayUpdate::HidePointer => UpdateEncoder::hide_pointer(),
                     DisplayUpdate::DefaultPointer => UpdateEncoder::default_pointer(),
                     DisplayUpdate::CachedPointer(idx) => {
@@ -632,10 +831,39 @@ impl EncoderIter<'_> {
                             );
                             continue;
                         }
+                        // The entry was filled by a Color or a New Pointer Update.
+                        let cache_size = encoder.pointer_cache_size.max(encoder.color_pointer_cache_size);
+                        if !UpdateEncoder::cache_index_ok("CachedPointer", idx, cache_size) {
+                            continue;
+                        }
                         UpdateEncoder::cached_pointer(idx)
                     }
-                    DisplayUpdate::Resize(_) => return None,
+                    DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_) => return None,
                 },
+                State::BitmapDiffs { diffs, bitmap } => {
+                    let subs = match sub_bitmaps(&bitmap, &diffs) {
+                        Ok(Some(subs)) => subs,
+                        Ok(None) => {
+                            warn!("Failed to extract bitmap subregion");
+                            return None;
+                        }
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let updates = if subs.is_empty() {
+                        Vec::new()
+                    } else {
+                        match encoder.bitmaps(subs).await {
+                            Ok(updates) => updates,
+                            Err(error) => return Some(Err(error)),
+                        }
+                    };
+                    self.state = State::BitmapEncoded {
+                        updates: updates.into_iter(),
+                        bitmap,
+                        diffs,
+                    };
+                    continue;
+                }
                 State::BitmapEncoded {
                     mut updates,
                     bitmap,
@@ -652,7 +880,32 @@ impl EncoderIter<'_> {
                 State::Ended => return None,
             };
 
-            return Some(res);
+            // The tiling allowance is an estimate, not a bound for every codec or
+            // pointer shape. Never send a fragmented update that could overflow the
+            // client's negotiated reassembly buffer, even if encoding expands it.
+            let update = match res {
+                Ok(update) if encoder.max_request_size < update.data_len() => update,
+                res => return Some(res),
+            };
+            // A pointer update is dropped, like one over the negotiated pointer size: the
+            // client keeps its current pointer. Leaving out part of a bitmap would leave the
+            // client's screen wrong, so that ends the update stream instead.
+            if pointer {
+                debug!(
+                    len = update.data_len(),
+                    max_request_size = encoder.max_request_size,
+                    "Dropping pointer update: encoded update exceeds negotiated maximum"
+                );
+                continue;
+            }
+            return Some(Err(ServerError::reason(
+                "fast-path update",
+                format!(
+                    "encoded update of {} bytes exceeds negotiated maximum of {} bytes",
+                    update.data_len(),
+                    encoder.max_request_size
+                ),
+            )));
         }
     }
 }
@@ -683,16 +936,12 @@ impl BitmapUpdater {
         }
     }
 
-    /// Warpgate: the update for each of `bitmaps`, in order. RemoteFX and RDP 6.0 bitmaps encode
-    /// a rectangle from its pixels alone, so their rectangles are encoded side by side; the
-    /// others keep state from one rectangle to the next and go one at a time.
+    /// Warpgate: the update for each of `bitmaps`, in order. RemoteFX encodes a rectangle from
+    /// its pixels alone, so its rectangles are encoded side by side; the others keep a buffer
+    /// or a stream from one rectangle to the next and go one at a time.
     fn handle_all(&mut self, bitmaps: &[BitmapUpdate]) -> ServerResult<Vec<UpdateFragmenter>> {
         match self {
-            Self::RemoteFx(up) => {
-                let up = &*up;
-                encode_each(bitmaps, |bitmap| up.encode(bitmap))
-            }
-            Self::Bitmap(_) => encode_each(bitmaps, BitmapHandler::encode),
+            Self::RemoteFx(up) => up.encode_all(bitmaps),
             other => bitmaps.iter().map(|bitmap| other.handle(bitmap)).collect(),
         }
     }
@@ -704,11 +953,11 @@ impl BitmapUpdater {
     }
 }
 
-/// `encode` applied to each of `bitmaps`, in parallel when the `rayon` feature is on, the results
-/// in the order of `bitmaps`.
+/// `encode` applied to each of `bitmaps` and its position, in parallel when the `rayon` feature
+/// is on, the results in the order of `bitmaps`.
 fn encode_each<F>(bitmaps: &[BitmapUpdate], encode: F) -> ServerResult<Vec<UpdateFragmenter>>
 where
-    F: Fn(&BitmapUpdate) -> ServerResult<UpdateFragmenter> + Sync + Send,
+    F: Fn(usize, &BitmapUpdate) -> ServerResult<UpdateFragmenter> + Sync + Send,
 {
     #[cfg(feature = "rayon")]
     use rayon::prelude::*;
@@ -718,30 +967,61 @@ where
     #[cfg(not(feature = "rayon"))]
     let bitmaps = bitmaps.iter();
 
-    bitmaps.map(encode).collect()
+    bitmaps
+        .enumerate()
+        .map(|(position, bitmap)| encode(position, bitmap))
+        .collect()
 }
 
 trait BitmapUpdateHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
 }
 
-/// Warpgate: lossless RDP 6.0 bitmap updates, in tiles of at most 64x64; see `bitmap`.
-#[derive(Clone, Debug)]
-struct BitmapHandler;
+struct BitmapHandler {
+    bitmap: BitmapEncoder,
+    buffer: Vec<u8>,
+}
+
+impl fmt::Debug for BitmapHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitmapHandler").finish()
+    }
+}
 
 impl BitmapHandler {
-    fn encode(bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let data = bitmap::encode(bitmap).map_err(|error| match error {
-            BitmapEncodeError::Encode(e) => ServerError::encode(e),
-            BitmapEncodeError::Rle(e) => ServerError::custom("bitmap RLE encode error", e),
-        })?;
-        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, data))
+    fn new() -> Self {
+        Self {
+            bitmap: BitmapEncoder::new(),
+            buffer: Vec::new(),
+        }
     }
 }
 
 impl BitmapUpdateHandler for BitmapHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        Self::encode(bitmap)
+        let min_len = bitmap.data.len() * 2; // TODO: estimate bitmap encoded size
+        if self.buffer.len() < min_len {
+            self.buffer.resize(min_len, 0);
+        }
+        let len = loop {
+            match self.bitmap.encode(bitmap, self.buffer.as_mut_slice()) {
+                Err(err) => match err {
+                    BitmapEncodeError::Encode(e) => match e.kind() {
+                        ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
+                            self.buffer.resize(self.buffer.len() * 2, 0);
+                            debug!(len = self.buffer.len(), "Resized bitmap encoder buffer");
+                        }
+                        _ => return Err(ServerError::encode(e)).with_context("bitmap encode error"),
+                    },
+                    BitmapEncodeError::Rle(e) => return Err(ServerError::custom("bitmap RLE encode error", e)),
+                },
+                Ok(len) => break len,
+            }
+        };
+
+        // INVARIANT: The encoder writes every byte up to `len`, so what an earlier, larger update left past it is never
+        // sent.
+        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, self.buffer[..len].to_vec()))
     }
 }
 
@@ -797,7 +1077,9 @@ enum SurfaceBitsCommand {
 struct RemoteFxHandler {
     remotefx: RfxEncoder,
     codec_id: u8,
-    desktop_size: Option<DesktopSize>,
+    desktop_size: DesktopSize,
+    /// Whether the next frame starts a stream, which the encode headers begin.
+    headers_due: bool,
     command: SurfaceBitsCommand,
 }
 
@@ -807,36 +1089,63 @@ impl RemoteFxHandler {
         quant: Quant,
         codec_id: u8,
         desktop_size: DesktopSize,
+        mode: OperatingMode,
         command: SurfaceBitsCommand,
     ) -> Self {
         Self {
-            remotefx: RfxEncoder::new(algo, quant),
-            desktop_size: Some(desktop_size),
+            remotefx: RfxEncoder::new(algo, quant, mode),
+            desktop_size,
+            headers_due: true,
             codec_id,
             command,
         }
     }
 
     fn set_desktop_size(&mut self, size: DesktopSize) {
-        self.desktop_size = Some(size);
+        self.desktop_size = size;
+        self.headers_due = true;
     }
 
     /// Warpgate: the message comes back from `RfxEncoder::encode` at its exact length, encoded
-    /// once; there is no output buffer to size, zero or grow and refill. Takes `&self`, so the
-    /// rectangles of an update are encoded side by side.
-    fn encode(&self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let message = self
-            .remotefx
-            .encode(bitmap, self.desktop_size)
-            .map_err(ServerError::encode)
-            .with_context("RemoteFX encode error")?;
-        surface_bits(bitmap, self.codec_id, &message, self.command)
+    /// once; there is no output buffer to size, zero or grow and refill. The rectangles are
+    /// encoded side by side.
+    fn encode_all(&mut self, bitmaps: &[BitmapUpdate]) -> ServerResult<Vec<UpdateFragmenter>> {
+        if bitmaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Per [3.1.8.3.1], image mode precedes every frame with the encode headers, and video mode sends them
+        // at the start of the stream; here video mode also sends them after a resize changes the channel's
+        // size, as [2.2.2.2.4] lets them appear elsewhere in the stream. The frame index keeps counting,
+        // since the FrameIndex of MS-RDPRFX 3.1.1 counts frames over the encoding session.
+        //
+        // [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+        // [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+        let image_mode = self.remotefx.is_image_mode();
+        let headers_due = core::mem::replace(&mut self.headers_due, false);
+        let first_index = self.remotefx.take_frame_indices(bitmaps.len());
+        let this = &*self;
+        encode_each(bitmaps, |position, bitmap| {
+            let desktop_size = (image_mode || (headers_due && position == 0)).then_some(this.desktop_size);
+            let frame_index = if image_mode {
+                0
+            } else {
+                first_index.wrapping_add(u32::try_from(position).unwrap_or(u32::MAX))
+            };
+            let message = this
+                .remotefx
+                .encode(bitmap, desktop_size, frame_index)
+                .map_err(ServerError::encode)
+                .with_context("RemoteFX encode error")?;
+            surface_bits(bitmap, this.codec_id, &message, this.command)
+        })
     }
 }
 
 impl BitmapUpdateHandler for RemoteFxHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        self.encode(bitmap)
+        self.encode_all(core::slice::from_ref(bitmap))?
+            .pop()
+            .ok_or_else(|| ServerError::reason("RemoteFX encode", "no update was encoded"))
     }
 }
 
@@ -1057,6 +1366,7 @@ mod pointer_tests {
             UpdateEncoderCodecs::new(),
             8 * 1024 * 1024,
             pointer_cache_size,
+            pointer_cache_size,
             large_pointer_flags,
         )
         .unwrap()
@@ -1265,13 +1575,15 @@ mod update_tests {
     fn encoder(surface_flags: CmdFlags, remotefx: bool) -> UpdateEncoder {
         let mut codecs = UpdateEncoderCodecs::new();
         if remotefx {
-            codecs.set_remotefx_codec(Some((EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx)));
+            let remotefx = (EntropyBits::Rlgr3, 3, RemoteFxCodec::RemoteFx, OperatingMode::IMAGE_MODE);
+            codecs.set_remotefx_codec(Some(remotefx));
         }
         UpdateEncoder::new(
             DESKTOP,
             surface_flags,
             codecs,
             8 * 1024 * 1024,
+            25,
             25,
             LargePointerSupportFlags::empty(),
         )

@@ -21,7 +21,7 @@ use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationState,
 };
-use ironrdp_connector::credssp::KerberosConfig;
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence, KerberosConfig};
 use ironrdp_connector::{self as connector, ConnectionResult, Credentials, Sequence};
 use ironrdp_core::{MonotonicInstant, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
@@ -38,6 +38,7 @@ use ironrdp_pdu::rdp::capability_sets::{
     MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
 };
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
@@ -1058,6 +1059,7 @@ fn build_config(
                 lossy_compression: false,
                 color_depth: 32,
                 codecs,
+                drawing_orders: false,
             }),
         client_build: 0,
         client_name: "warpgate".to_owned(),
@@ -1074,7 +1076,12 @@ fn build_config(
         // server has nothing to log the session on with and shows its sign-in screen.
         autologon: !sign_in_as.interactive,
         credssp_credentialless: sign_in_as.interactive,
+        #[expect(deprecated)]
         enable_audio_playback: false,
+        audio_playback_mode: None,
+        redirect_multiple_audio_devices: false,
+        dynamic_time_zone: None,
+        rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
         // The default, which smooths fonts, with composition for the target's full visual
         // style. Window dragging and menu animations stay off: they add traffic and delay
         // without making the picture any better.
@@ -1149,7 +1156,7 @@ async fn connect(
         .kdc_url
         .clone()
         .filter(|url| !url.is_empty())
-        .map(|url| KerberosConfig::new(Some(url), config.client_name.clone()))
+        .map(|url| KerberosConfig::new_with_kdc_url(Some(url), config.client_name.clone()))
         .transpose()
         .map_err(|error| connector_error("kerberos_config", error))?;
 
@@ -1197,12 +1204,11 @@ async fn connect(
     .await
     .map_err(DesktopConnectionError::Tls)?;
 
-    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut upgraded_framed = TokioFramed::new(upgraded_stream);
 
     let mut network_client = KdcClient::new(options.crypto_level.unwrap_or_default());
-    let connection_result = ironrdp_tokio::connect_finalize(
-        upgraded,
+    let connection_result = finalize_connection(
         connector,
         &mut upgraded_framed,
         &mut network_client,
@@ -1223,6 +1229,53 @@ async fn connect(
     )?;
 
     Ok((connection_result, upgraded_framed))
+}
+
+/// `ironrdp_tokio::connect_finalize` without multitransport, which the client never advertises:
+/// the future of the upstream function goes through an async closure and can't be proven `Send`.
+async fn finalize_connection(
+    mut connector: connector::ClientConnector,
+    framed: &mut Framed,
+    network_client: &mut KdcClient,
+    server_name: connector::ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<KerberosConfig>,
+) -> connector::ConnectorResult<connector::ConnectionOutcome> {
+    let mut buf = WriteBuf::new();
+    if connector.should_perform_credssp() {
+        let (sequence, request) = CredsspSequence::init_for_connector(
+            &connector,
+            server_name,
+            server_public_key,
+            kerberos_config.map_or(CredsspAuth::Ntlm, |config| {
+                CredsspAuth::Negotiate(Some(config))
+            }),
+        )?;
+        let sequence = ironrdp_tokio::perform_credssp_with_context(
+            framed,
+            network_client,
+            &mut buf,
+            sequence,
+            request,
+        )
+        .await?;
+        connector.complete_credssp(sequence)?;
+    }
+    loop {
+        if connector.should_perform_multitransport() {
+            ironrdp_tokio::complete_multitransport(
+                &mut connector,
+                framed,
+                connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT),
+            )
+            .await?;
+            continue;
+        }
+        ironrdp_tokio::single_sequence_step(framed, &mut connector, &mut buf).await?;
+        if let Some(outcome) = connector.state.take_outcome() {
+            return Ok(outcome);
+        }
+    }
 }
 
 fn connector_error(step: &'static str, error: connector::ConnectorError) -> DesktopConnectionError {
