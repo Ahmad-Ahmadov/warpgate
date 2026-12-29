@@ -1063,12 +1063,16 @@ fn preferred_algos(level: SshCryptoLevel) -> Preferred {
         .collect();
     kex.extend(classical);
 
-    // The only key exchange some FIPS-mode servers offer. Listed
-    // last, so it is picked only when nothing else matches.
+    // The only key exchanges some hardened or FIPS-mode servers offer. Listed
+    // last, so they are picked only when nothing else matches.
     kex.extend([
         kex::ECDH_SHA2_NISTP256,
         kex::ECDH_SHA2_NISTP384,
         kex::ECDH_SHA2_NISTP521,
+        kex::DH_G18_SHA512,
+        kex::DH_G17_SHA512,
+        kex::DH_G16_SHA512,
+        kex::DH_G15_SHA512,
     ]);
     let mut algos = Preferred {
         kex: kex.into(),
@@ -1100,14 +1104,12 @@ fn preferred_algos(level: SshCryptoLevel) -> Preferred {
 impl Connector {
     async fn build_ssh_config(&self, ssh_options: &TargetSSHOptions) -> Arc<russh::client::Config> {
         let ssh_config = { self.services.config.lock().await.store.ssh.clone() };
-        let mut config = russh::client::Config {
-            preferred: preferred_algos(ssh_options.crypto_level),
-            nodelay: true,
-            // Extra time for the "closing due to inactivity" message to be sent
-            inactivity_timeout: Some(ssh_config.inactivity_timeout + Duration::from_secs(10)),
-            keepalive_interval: ssh_config.keepalive_interval,
-            ..Default::default()
-        };
+        let mut config = russh::client::Config::default();
+        config.preferred = preferred_algos(ssh_options.crypto_level);
+        config.nodelay = true;
+        // Extra time for the "closing due to inactivity" message to be sent
+        config.inactivity_timeout = Some(ssh_config.inactivity_timeout + Duration::from_secs(10));
+        config.keepalive_interval = ssh_config.keepalive_interval;
         if ssh_options.crypto_level == SshCryptoLevel::AllowLegacy
             && let Ok(gex) = russh::client::GexParams::new(2048, 2048, 8192)
         {
