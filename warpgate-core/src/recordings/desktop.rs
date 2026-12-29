@@ -28,7 +28,7 @@ const MIN_RECORD_FRAME_INTERVAL: f32 = 1.0 / 30.0;
 /// A rectangle as serialised in the recording stream. Matches the shape of the
 /// `rect` field in the web-desktop WebSocket `ServerMessage`, so the browser can
 /// reuse one canvas renderer for both live sessions and recording playback.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordingRect {
     pub x: u16,
     pub y: u16,
@@ -51,7 +51,8 @@ impl From<DesktopRect> for RecordingRect {
 ///
 /// The JSON shape (tag + fields, minus `time`) intentionally mirrors the
 /// web-desktop `ServerMessage` so the same browser-side canvas-apply function
-/// drives both live viewing and playback.
+/// drives both live viewing and playback. The pointer is not part of the
+/// picture: the player draws it, from the shapes and positions recorded here.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DesktopRecordingItem {
@@ -89,11 +90,27 @@ pub enum DesktopRecordingItem {
         src_x: u16,
         src_y: u16,
     },
+    /// The target changed the pointer's shape: BGRA pixels, with the hotspot as
+    /// the rect's origin.
     Cursor {
         time: f32,
         rect: RecordingRect,
         #[serde(with = "warpgate_common::helpers::serde_base64")]
         data: Bytes,
+    },
+    /// The target's pointer went back to the plain arrow.
+    CursorDefault {
+        time: f32,
+    },
+    /// The target hid the pointer.
+    CursorHidden {
+        time: f32,
+    },
+    /// Where the viewer's pointer was, said again at a seek anchor. Not an input.
+    CursorPosition {
+        time: f32,
+        x: u16,
+        y: u16,
     },
     /// A viewer key press/release (client -> server), captured for audit.
     KeyInput {
@@ -157,6 +174,55 @@ enum IndexEntry {
     End { time: f32 },
 }
 
+/// The target's pointer shape, as last announced.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PointerShape {
+    #[default]
+    Default,
+    Hidden,
+    Image {
+        rect: RecordingRect,
+        data: Bytes,
+    },
+}
+
+impl PointerShape {
+    /// The shape `event` announces, or `None` if it says nothing about the pointer.
+    fn announced_by(event: &DesktopEvent) -> Option<Self> {
+        match event {
+            DesktopEvent::Cursor { rect, data } => {
+                let pixels = usize::from(rect.width) * usize::from(rect.height);
+                if pixels == 0 {
+                    // How a target hides the pointer without saying so
+                    Some(Self::Hidden)
+                } else if data.len() == pixels * 4 {
+                    Some(Self::Image {
+                        rect: (*rect).into(),
+                        data: data.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            DesktopEvent::CursorDefault => Some(Self::Default),
+            DesktopEvent::CursorHidden => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+
+    fn item(&self, time: f32) -> DesktopRecordingItem {
+        match self {
+            Self::Default => DesktopRecordingItem::CursorDefault { time },
+            Self::Hidden => DesktopRecordingItem::CursorHidden { time },
+            Self::Image { rect, data } => DesktopRecordingItem::Cursor {
+                time,
+                rect: *rect,
+                data: data.clone(),
+            },
+        }
+    }
+}
+
 /// Mutable recorder state, guarded by one mutex so event/input writes stay ordered and byte
 /// offsets always match the file.
 #[derive(Default)]
@@ -172,6 +238,9 @@ struct RecorderState {
     dirty: Option<Rect>,
     /// Time of the last encoded delta frame; gates the frame-rate cap.
     last_frame_time: f32,
+    /// What a player needs to draw the pointer, repeated at every seek anchor
+    pointer_shape: PointerShape,
+    pointer_at: Option<(u16, u16)>,
     // reusable scratch buffers (cleared + refilled, never reallocated per frame)
     rgba_scratch: Vec<u8>,
     png_out: Vec<u8>,
@@ -431,12 +500,22 @@ impl DesktopRecorder {
                 };
                 self.write_data_item(&mut st, &item).await?;
             }
-            // Cursor isn't composited into the framebuffer (server renders the pointer into
-            // it); non-visual events carry no pixels.
+            // The pointer is not composited into the framebuffer: its shape is recorded
+            // beside the picture, and the player draws it.
             DesktopEvent::Cursor { .. }
             | DesktopEvent::CursorDefault
-            | DesktopEvent::CursorHidden
-            | DesktopEvent::State(_)
+            | DesktopEvent::CursorHidden => {
+                if let Some(shape) = PointerShape::announced_by(event)
+                    && shape != st.pointer_shape
+                {
+                    let item = shape.item(time);
+                    st.pointer_shape = shape;
+                    self.write_data_item(&mut st, &item).await?;
+                }
+                return Ok(());
+            }
+            // Non-visual events carry no pixels.
+            DesktopEvent::State(_)
             | DesktopEvent::Clipboard(_)
             | DesktopEvent::Bell
             | DesktopEvent::Error(_) => return Ok(()),
@@ -548,6 +627,14 @@ impl DesktopRecorder {
         st.last_frame_time = time;
         self.write_index_item(&IndexEntry::Keyframe { time, offset })
             .await?;
+
+        // A player that starts here has not seen how the pointer looks or where it is
+        let shape = st.pointer_shape.item(time);
+        self.write_data_item(st, &shape).await?;
+        if let Some((x, y)) = st.pointer_at {
+            self.write_data_item(st, &DesktopRecordingItem::CursorPosition { time, x, y })
+                .await?;
+        }
         Ok(())
     }
 
@@ -610,6 +697,11 @@ impl DesktopRecorder {
         };
         let mut st = self.state.lock().await;
         st.duration = st.duration.max(time);
+        if let DesktopRecordingItem::PointerInput { x, y, .. }
+        | DesktopRecordingItem::WheelInput { x, y, .. } = item
+        {
+            st.pointer_at = Some((x, y));
+        }
         self.write_data_item(&mut st, &item).await?;
         self.write_index_item(&IndexEntry::Input { time }).await?;
         Ok(())
@@ -700,5 +792,42 @@ mod tests {
         assert_eq!(value["time"], 1.5);
         assert_eq!(value["rect"]["width"], 3);
         assert!(value["data"].is_string()); // base64
+    }
+
+    #[test]
+    fn pointer_events_are_recorded_as_shapes_the_player_knows() {
+        let rect = DesktopRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let kind = |event: &DesktopEvent| {
+            PointerShape::announced_by(event).map(|shape| {
+                serde_json::to_value(shape.item(1.0)).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+        };
+        let image = |rect, data: &'static [u8]| DesktopEvent::Cursor {
+            rect,
+            data: Bytes::from_static(data),
+        };
+
+        assert_eq!(kind(&image(rect, &[1, 2, 3, 4])).as_deref(), Some("cursor"));
+        assert_eq!(
+            kind(&DesktopEvent::CursorDefault).as_deref(),
+            Some("cursor_default")
+        );
+        assert_eq!(
+            kind(&DesktopEvent::CursorHidden).as_deref(),
+            Some("cursor_hidden")
+        );
+        let empty = DesktopRect { width: 0, ..rect };
+        assert_eq!(kind(&image(empty, &[])).as_deref(), Some("cursor_hidden"));
+        // Pixels that do not fill the rect are not a shape
+        assert_eq!(kind(&image(rect, &[1])), None);
+        assert_eq!(kind(&DesktopEvent::Bell), None);
     }
 }

@@ -5,6 +5,8 @@
         type DesktopFrame,
         ensureCanvasSize,
         isDesktopFrameType,
+        pointerImageUrl,
+        type Rect,
     } from 'common/desktopCanvas'
     import {
         type Click,
@@ -47,7 +49,25 @@
               y: number
               buttons: number
           }
-        | { type: 'wheel_input' | 'clipboard_input'; time: number }
+        | { type: 'wheel_input'; time: number; x: number; y: number }
+        | { type: 'clipboard_input'; time: number }
+    // The target's pointer: its shape, and after a seek anchor its position again
+    type PointerItem =
+        | { type: 'cursor'; time: number; rect: Rect; data: string }
+        | { type: 'cursor_default' | 'cursor_hidden'; time: number }
+        | { type: 'cursor_position'; time: number; x: number; y: number }
+    type Item = Frame | InputItem | PointerItem
+    // An image of the target's own pointer, the plain arrow, or nothing
+    type PointerShape =
+        | 'arrow'
+        | 'hidden'
+        | {
+              url: string
+              width: number
+              height: number
+              hotX: number
+              hotY: number
+          }
     // Lines of the append-only `index.ndjson`: seek anchors, size changes, input
     // timestamps (heatmap only) and a final duration marker. Overlay input comes from the
     // data stream, not here.
@@ -68,9 +88,20 @@
     let keyPresses: KeyPress[] = []
     let clicks: Click[] = []
     let prevButtons = 0
-    // Intrinsic framebuffer size, for positioning click rings as a % of the canvas.
+    // Intrinsic framebuffer size, for positioning overlays as a % of the canvas.
     let canvasW = 0
     let canvasH = 0
+    // Where the canvas is drawn within the stage, which overlays must cover exactly.
+    let box = { left: 0, top: 0, width: 0, height: 0 }
+    let resizeObserver: ResizeObserver | null = null
+
+    // The viewer's pointer. It is not part of the recorded picture
+    let pointer: { x: number; y: number } | null = null
+    let pointerShape: PointerShape = 'arrow'
+    // Encoding an image is not free, and seeking replays the same shapes
+    const shapeUrls = new Map<string, string | null>()
+    // The plain arrow grows with large desktops, as the target's own shapes do
+    $: arrowScale = Math.max(1, canvasW / 1600)
 
     // Derived purely from `timestamp`, so overlays stay correct across seek/scrub.
     $: activeKeys = keyPresses.filter(
@@ -82,10 +113,20 @@
     let seekInputValue = 0
     let loading = true
 
-    // Apply one item: framebuffer frames to the canvas, viewer input to the overlay.
-    async function applyItem(item: Frame | InputItem) {
+    // Apply one item: framebuffer frames to the canvas, viewer input and the pointer
+    // to the overlays.
+    async function applyItem(item: Item) {
+        if (
+            item.type === 'cursor' ||
+            item.type === 'cursor_default' ||
+            item.type === 'cursor_hidden' ||
+            item.type === 'cursor_position'
+        ) {
+            applyPointer(item as PointerItem)
+            return
+        }
         if (!isDesktopFrameType(item.type)) {
-            recordInput(item)
+            recordInput(item as InputItem)
             return
         }
         if (!ctx) {
@@ -96,7 +137,42 @@
         canvasH = canvas.height
     }
 
-    const player = new PlaybackController<Frame | InputItem>(
+    function applyPointer(item: PointerItem) {
+        switch (item.type) {
+            case 'cursor_position':
+                pointer = { x: item.x, y: item.y }
+                break
+            case 'cursor_default':
+                pointerShape = 'arrow'
+                break
+            case 'cursor_hidden':
+                pointerShape = 'hidden'
+                break
+            case 'cursor': {
+                const { x: hotX, y: hotY, width, height } = item.rect
+                let url = shapeUrls.get(item.data)
+                if (url === undefined) {
+                    url = pointerImageUrl(item.data, width, height)
+                    shapeUrls.set(item.data, url)
+                }
+                pointerShape = url
+                    ? { url, width, height, hotX, hotY }
+                    : 'arrow'
+                break
+            }
+        }
+    }
+
+    function measureCanvas() {
+        box = {
+            left: canvas.offsetLeft,
+            top: canvas.offsetTop,
+            width: canvas.offsetWidth,
+            height: canvas.offsetHeight,
+        }
+    }
+
+    const player = new PlaybackController<Item>(
         { data: DATA_URL, stream: STREAM_URL },
         {
             // The overlay is rebuilt from the stream as we pump forward; reset it so a
@@ -105,6 +181,8 @@
                 keyPresses = []
                 clicks = []
                 prevButtons = 0
+                pointer = null
+                pointerShape = 'arrow'
             },
             apply: applyItem,
             // Only items past the snapshot edge reach here, so input is recorded exactly
@@ -116,13 +194,22 @@
     const { mode, timestamp, duration, seekPercent, sessionIsLive } = player
     $: seekInputValue = $seekPercent
 
-    onDestroy(() => player.destroy())
+    onDestroy(() => {
+        resizeObserver?.disconnect()
+        player.destroy()
+    })
 
     onMount(async () => {
         if (recording.kind !== 'Desktop') {
             throw new Error('Invalid recording type')
         }
         ctx = canvas.getContext('2d')
+        // The canvas changes size, and the stage around it moves it
+        resizeObserver = new ResizeObserver(measureCanvas)
+        resizeObserver.observe(canvas)
+        if (canvas.parentElement) {
+            resizeObserver.observe(canvas.parentElement)
+        }
 
         // Parse the whole (small) index once: seek anchors, input timestamps for the
         // heatmap, and the first resize so we can size the canvas at t=0.
@@ -163,7 +250,7 @@
 
     // Extract a viewer-input item into the overlay arrays. Ignores framebuffer items.
     // Clicks are button-press transitions.
-    function recordInput(item: InputItem | Frame) {
+    function recordInput(item: InputItem) {
         switch (item.type) {
             case 'key_input':
                 if (item.down) {
@@ -184,7 +271,11 @@
                     ]
                 }
                 break
+            case 'wheel_input':
+                pointer = { x: item.x, y: item.y }
+                break
             case 'pointer_input': {
+                pointer = { x: item.x, y: item.y }
                 const pressed = item.buttons & ~prevButtons
                 prevButtons = item.buttons
                 if (pressed) {
@@ -242,7 +333,38 @@
                 role="img"
             ></canvas>
 
-            <div class="click-layer">
+            <div
+                class="click-layer"
+                style="left: {box.left}px; top: {box.top}px;
+                       width: {box.width}px; height: {box.height}px;"
+            >
+                {#if pointer && pointerShape !== 'hidden' && canvasW && canvasH}
+                    {#if pointerShape === 'arrow'}
+                        <svg
+                            class="pointer"
+                            viewBox="0 0 12 19"
+                            style="left: {(100 * pointer.x) / canvasW}%;
+                                   top: {(100 * pointer.y) / canvasH}%;
+                                   width: {(100 * 12 * arrowScale) / canvasW}%;"
+                            aria-hidden="true"
+                        >
+                            <path
+                                d="M0.5 0.5V16l3.6-3.4 2.6 5.9 2.9-1.3-2.6-5.7h4.6z"
+                                fill="#fff"
+                                stroke="#000"
+                            />
+                        </svg>
+                    {:else}
+                        <img
+                            class="pointer"
+                            src={pointerShape.url}
+                            alt=""
+                            style="left: {(100 * (pointer.x - pointerShape.hotX)) / canvasW}%;
+                                   top: {(100 * (pointer.y - pointerShape.hotY)) / canvasH}%;
+                                   width: {(100 * pointerShape.width) / canvasW}%;"
+                        />
+                    {/if}
+                {/if}
                 {#each activeClicks as click (click)}
                     {@const progress = ($timestamp - click.time) / CLICK_ANIM_S}
                     <span
@@ -334,8 +456,11 @@
         pointer-events: none;
     }
 
-    .click-layer {
-        inset: 0;
+    .pointer {
+        position: absolute;
+        height: auto;
+        overflow: visible;
+        filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
     }
 
     .click-ring {

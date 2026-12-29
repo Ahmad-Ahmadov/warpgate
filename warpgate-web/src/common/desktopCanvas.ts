@@ -96,6 +96,37 @@ export function ensureCanvasSize(
     }
 }
 
+/**
+ * A pointer shape's BGRA pixels as an image URL, keeping their transparency.
+ * `null` if the pixels do not fill a `width` x `height` image.
+ */
+export function pointerImageUrl(
+    data: string,
+    width: number,
+    height: number,
+): string | null {
+    const bgra = base64ToBytes(data)
+    if (!width || !height || bgra.length !== width * height * 4) {
+        return null
+    }
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+        return null
+    }
+    const rgba = new Uint8ClampedArray(bgra.length)
+    for (let s = 0; s < bgra.length; s += 4) {
+        rgba[s] = bgra[s + 2] ?? 0
+        rgba[s + 1] = bgra[s + 1] ?? 0
+        rgba[s + 2] = bgra[s] ?? 0
+        rgba[s + 3] = bgra[s + 3] ?? 0
+    }
+    ctx.putImageData(new ImageData(rgba, width, height), 0, 0)
+    return canvas.toDataURL()
+}
+
 function ensureForRect(canvas: HTMLCanvasElement, rect: Rect): void {
     ensureCanvasSize(
         canvas,
