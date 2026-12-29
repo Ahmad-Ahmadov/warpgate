@@ -1886,11 +1886,16 @@
           "width": {
             "type": "integer",
             "format": "uint16",
-            "description": "Initial desktop resolution to request from the target, measured by the browser.\nBoth must be present to take effect; otherwise a default is used."
+            "description": "The browser's desktop area in CSS pixels, from which the initial desktop resolution\nrequested from the target follows. Both must be present to take effect; otherwise a\ndefault is used."
           },
           "height": {
             "type": "integer",
             "format": "uint16"
+          },
+          "scale": {
+            "type": "integer",
+            "format": "uint16",
+            "description": "Screen pixels per CSS pixel, in percent. 100 if not given."
           }
         }
       },

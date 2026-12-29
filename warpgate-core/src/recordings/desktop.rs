@@ -478,6 +478,37 @@ impl DesktopRecorder {
         self.maybe_keyframe(&mut st, time).await
     }
 
+    /// [`Self::write_jpeg_with_raw`] for a tile the gateway re-encoded losslessly.
+    pub async fn write_png_with_raw(
+        &self,
+        rect: DesktopRect,
+        png: &Bytes,
+        raw_bgra: &[u8],
+    ) -> Result<()> {
+        let time = self.get_time();
+        let mut st = self.state.lock().await;
+        st.duration = st.duration.max(time);
+
+        // Ordered before this PNG in the stream: flush any pending raw pixels.
+        self.flush_delta(&mut st, time).await?;
+        let rect: RecordingRect = rect.into();
+        st.fb.blit_bgra(
+            u32::from(rect.x),
+            u32::from(rect.y),
+            u32::from(rect.width),
+            u32::from(rect.height),
+            raw_bgra,
+        );
+        let item = DesktopRecordingItem::PngImage {
+            time,
+            rect,
+            keyframe: false,
+            data: png.clone(),
+        };
+        self.write_data_item(&mut st, &item).await?;
+        self.maybe_keyframe(&mut st, time).await
+    }
+
     /// Inject a full-frame keyframe between packets when enough has changed, and flush the
     /// index (keyframes are its only seek anchors, so flushing here bounds crash tail-loss).
     async fn maybe_keyframe(&self, st: &mut RecorderState, time: f32) -> Result<()> {

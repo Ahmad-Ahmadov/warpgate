@@ -48,7 +48,7 @@ use warpgate_common::{RdpTargetCompression, SecretResolver, TargetRdpOptions, Wa
 use warpgate_core::rdp_account::{StoredCredential, TargetCredentials};
 use warpgate_core::{
     DESKTOP_CONNECT_TIMEOUT, DESKTOP_HANDSHAKE_TIMEOUT, DesktopConnectionError, DesktopEvent,
-    DesktopInput, DesktopRect, DesktopState, check_desktop_size, within_deadline,
+    DesktopInput, DesktopRect, DesktopState, DesktopViewport, check_desktop_size, within_deadline,
 };
 
 use self::damage::Damage;
@@ -91,7 +91,7 @@ impl ClipboardSink for ClientClipboardSink {
 #[expect(clippy::too_many_arguments)]
 pub async fn run(
     options: TargetRdpOptions,
-    (width, height): (u16, u16),
+    viewport: DesktopViewport,
     keyboard_layout: u32,
     event_tx: Sender<DesktopEvent>,
     input_rx: Receiver<DesktopInput>,
@@ -106,11 +106,7 @@ pub async fn run(
         .await
         .ok();
 
-    // The viewer-supplied size is untrusted; bound it the same way the native viewer's is,
-    // then make it a size the layout PDU accepts (even width), as the resize path does.
-    let (width, height) = bound_desktop_size(width, height);
-    let (width, height) =
-        MonitorLayoutEntry::adjust_display_size(u32::from(width), u32::from(height));
+    let viewport = sane_viewport(viewport);
     // Who the target is signed in to as: an account and its stored (or vaulted) password, or
     // an account the user may use (their own directory account, or one assigned to them)
     // with the password they typed, which is dropped, and wiped, right after. Either way the
@@ -126,8 +122,7 @@ pub async fn run(
                     password: password.expose_secret(),
                     interactive: options.interactive_logon,
                 },
-                width as u16,
-                height as u16,
+                viewport,
                 keyboard_layout,
             )
         }
@@ -143,8 +138,7 @@ pub async fn run(
                     // be typed, is not shown.
                     interactive: false,
                 },
-                width as u16,
-                height as u16,
+                viewport,
                 keyboard_layout,
             )
         }
@@ -182,6 +176,7 @@ pub async fn run(
         connection_result,
         framed,
         &mut image,
+        viewport.scale,
         input_rx,
         &event_tx,
         &mut abort_rx,
@@ -203,6 +198,8 @@ async fn active_loop(
     connection_result: ConnectionResult,
     mut framed: Framed,
     image: &mut DecodedImage,
+    // The UI scaling the target was connected with.
+    scale: u16,
     mut input_rx: Receiver<DesktopInput>,
     event_tx: &Sender<DesktopEvent>,
     abort_rx: &mut UnboundedReceiver<()>,
@@ -235,11 +232,15 @@ async fn active_loop(
     // sent its capabilities, which happens after the connection is already active. A
     // resize requested before then (notably the viewer's initial size) is held here and
     // retried each iteration until `encode_resize` accepts it.
-    let mut pending_resize: Option<(u32, u32)> = None;
-    // The size the target was last asked for, starting with the one it connected at. Asking
-    // for it again is dropped: the target would still answer with a reactivation or a
-    // graphics reset, and the viewer re-sends its size right after connecting.
-    let mut requested_size = (u32::from(image.width()), u32::from(image.height()));
+    let mut pending_resize: Option<DesktopViewport> = None;
+    // What the target was last asked for, starting with what it connected at. Asking for
+    // it again is dropped: the target would still answer with a reactivation or a graphics
+    // reset, and the viewer re-sends its size right after connecting.
+    let mut requested = DesktopViewport {
+        width: image.width(),
+        height: image.height(),
+        scale,
+    };
     let mut input_hold = InputHold::new(clipboard.acks(), CLIPBOARD_ACK_TIMEOUT);
     let mut backlog = ViewerBacklog::default();
     let mut deferred = DeferredFrames::new();
@@ -252,10 +253,10 @@ async fn active_loop(
     }
 
     loop {
-        if let Some((width, height)) = pending_resize
-            && send_resize(&mut framed, &mut active_stage, width, height).await?
+        if let Some(viewport) = pending_resize
+            && send_resize(&mut framed, &mut active_stage, viewport).await?
         {
-            requested_size = (width, height);
+            requested = viewport;
             pending_resize = None;
         }
 
@@ -285,7 +286,7 @@ async fn active_loop(
                     .chain(std::iter::from_fn(|| input_rx.try_recv().ok()))
                 {
                     match input {
-                        DesktopInput::Resize { width, height } => resize = Some((width, height)),
+                        DesktopInput::Resize(viewport) => resize = Some(viewport),
                         DesktopInput::Clipboard(text) => clipboard.offer(text),
                         other => input::translate(&other, &mut ops),
                     }
@@ -300,14 +301,9 @@ async fn active_loop(
                         return Ok(());
                     }
                 }
-                if let Some((width, height)) = resize {
-                    // The layout PDU rejects odd widths and sizes outside 200..=8192.
-                    let (width, height) = bound_desktop_size(width, height);
-                    let size = MonitorLayoutEntry::adjust_display_size(
-                        u32::from(width),
-                        u32::from(height),
-                    );
-                    pending_resize = (size != requested_size).then_some(size);
+                if let Some(viewport) = resize {
+                    let viewport = sane_viewport(viewport);
+                    pending_resize = (viewport != requested).then_some(viewport);
                 }
                 if ops.is_empty() {
                     continue;
@@ -451,10 +447,14 @@ async fn active_loop(
 async fn send_resize(
     framed: &mut Framed,
     active_stage: &mut ActiveStage,
-    width: u32,
-    height: u32,
+    viewport: DesktopViewport,
 ) -> Result<bool> {
-    match active_stage.encode_resize(width, height, None, None) {
+    match active_stage.encode_resize(
+        u32::from(viewport.width),
+        u32::from(viewport.height),
+        Some(u32::from(viewport.scale)),
+        None,
+    ) {
         Some(frame) => {
             let frame = frame.context("encoding resize request")?;
             framed
@@ -971,8 +971,7 @@ pub(crate) fn test_connector_config(username: &str, password: &str) -> connector
             password,
             interactive: false,
         },
-        1024,
-        768,
+        DesktopViewport::unscaled(1024, 768),
         0,
     );
     config.enable_credssp = false;
@@ -999,11 +998,25 @@ struct SignInAs<'a> {
     interactive: bool,
 }
 
+/// The viewer's viewport is untrusted: bound its size the way the native viewer's is, make
+/// it one the layout PDU takes (even width, 200..=8192), and keep the scaling in range.
+fn sane_viewport(viewport: DesktopViewport) -> DesktopViewport {
+    let (width, height) = bound_desktop_size(viewport.width, viewport.height);
+    let (even_width, even_height) =
+        MonitorLayoutEntry::adjust_display_size(u32::from(width), u32::from(height));
+    DesktopViewport {
+        width: u16::try_from(even_width).unwrap_or(width),
+        height: u16::try_from(even_height).unwrap_or(height),
+        scale: viewport
+            .scale
+            .clamp(DesktopViewport::MIN_SCALE, DesktopViewport::MAX_SCALE),
+    }
+}
+
 fn build_config(
     options: &TargetRdpOptions,
     sign_in_as: SignInAs<'_>,
-    width: u16,
-    height: u16,
+    viewport: DesktopViewport,
     keyboard_layout: u32,
 ) -> connector::Config {
     let codec_overrides: &[&str] = match options.compression {
@@ -1026,7 +1039,10 @@ fn build_config(
         keyboard_functional_keys_count: 12,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
-        desktop_size: connector::DesktopSize { width, height },
+        desktop_size: connector::DesktopSize {
+            width: viewport.width,
+            height: viewport.height,
+        },
         // The bitmap codec advertisement covers the legacy bitmap path: the default set
         // includes RemoteFX, while a `lossless` target advertises no codecs so it sends
         // losslessly-compressed 32bpp bitmap updates instead. A server that accepts the
@@ -1059,7 +1075,11 @@ fn build_config(
         autologon: !sign_in_as.interactive,
         credssp_credentialless: sign_in_as.interactive,
         enable_audio_playback: false,
-        performance_flags: PerformanceFlags::default(),
+        // The default, which smooths fonts, with composition for the target's full visual
+        // style. Window dragging and menu animations stay off: they add traffic and delay
+        // without making the picture any better.
+        performance_flags: PerformanceFlags::default()
+            | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         compression_type: None,
@@ -1068,7 +1088,7 @@ fn build_config(
         // own, and into recordings.
         enable_server_pointer: true,
         pointer_software_rendering: false,
-        desktop_scale_factor: 0,
+        desktop_scale_factor: u32::from(viewport.scale),
         desktop_physical_size: None,
         desktop_orientation: None,
         device_scale_factor: None,

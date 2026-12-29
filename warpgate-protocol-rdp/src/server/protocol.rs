@@ -90,7 +90,8 @@ pub enum Event {
     },
     /// The viewer requested a dynamic desktop resize over the Display Control channel.
     /// This is distinct from [`Self::Size`]: it is a request to resize the target, not a
-    /// signal that Warpgate should start painting at the new size.
+    /// signal that Warpgate should start painting at the new size. A change of the
+    /// viewer's UI scaling alone is one too, at an unchanged size.
     ResizeRequest {
         width: u16,
         height: u16,

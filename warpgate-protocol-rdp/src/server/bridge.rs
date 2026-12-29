@@ -11,7 +11,7 @@ use warpgate_core::rdp_account::AuthorizedSignIn;
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{
     AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, DesktopState,
-    Services,
+    DesktopViewport, Services,
 };
 
 use super::BackendBridge;
@@ -118,12 +118,14 @@ pub(super) async fn connect_backend(
     server_in_tx: &Sender<ServerInput>,
     admitted: AdmittedTarget<TargetRdpOptions>,
     screen: warpgate_desktop_ui::Screen,
+    scale: u16,
     keyboard_layout: u32,
     sign_in: AuthorizedSignIn,
 ) -> Result<BackendBridge> {
     info!(
         target = %admitted.target().name,
         keyboard_layout = %format!("{keyboard_layout:#010x}"),
+        scale,
         "Authorized"
     );
 
@@ -138,7 +140,11 @@ pub(super) async fn connect_backend(
         logon_state,
     } = crate::connect_with_keyboard_layout(
         admitted,
-        (screen.width, screen.height),
+        DesktopViewport {
+            width: screen.width,
+            height: screen.height,
+            scale,
+        },
         services.secret_backends.clone(),
         keyboard_layout,
         sign_in,

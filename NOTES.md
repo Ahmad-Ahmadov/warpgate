@@ -3845,3 +3845,45 @@ cleanup line. CI's `build.yml` does not run unit tests for `warpgate-protocol-ht
 cargo test --all-features -p warpgate-common-http -p warpgate-protocol-http -p warpgate-sso
 cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_http_proxy_logging.py
 ```
+
+## RDP picture quality (2026-12-29)
+
+Asked for: "make highest connection quality as much as you can". Nothing here has been
+compiled as a whole or run against a target.
+
+### Changed
+
+- **Browser viewer, scaled screens.** The desktop is now asked for in screen pixels rather
+  than CSS pixels, with the screen's scaling sent to the target (`scale` in the
+  create-session body and the resize message), and shown one to one. Before, a screen at
+  125% or 150% stretched a smaller picture.
+- **Browser viewer, encoding.** A tile that is mostly flat colour (text, window chrome) goes
+  as PNG, exact at once. Others go as JPEG at quality 95 (was 90) and are sent again
+  losslessly after 1 second of quiet (was 5).
+- **Dropped frames.** A viewer that fell behind now gets a lossless resend once things calm
+  down (server side), or asks for a new base image (browser side).
+- **Target connection.** `lossless` is the default compression for new targets and for
+  configurations that do not set it. Existing targets keep their stored value: change it
+  under the target's Quality setting. Desktop composition is requested.
+- **mstsc.** The scaling it announces in its monitor layout is passed to the target.
+
+### Costs and limits
+
+- More pixels on scaled screens (2.25 times at 150%), so more bandwidth and Warpgate CPU.
+- `lossless` needs a fast link between Warpgate and the RDP server.
+- A target that ignores the scale factor (xrdp) shows a small interface on a scaled screen.
+- mstsc's scaling is known only once it sends a monitor layout; until then the target runs
+  at 100%. Reading it from the handshake needs `ironrdp-acceptor` vendored.
+- Still not done: H.264 and audio.
+
+### To run on the build server
+
+```sh
+cargo test -p warpgate-core -p warpgate-common -p warpgate-web-desktop
+cargo test -p warpgate-web-clients-common -p warpgate-protocol-rdp
+cargo cranky -p warpgate-core -p warpgate-web-desktop -p warpgate-protocol-rdp --all-features
+```
+
+Then by hand: open an RDP target in the browser on a screen at 150% and check that text is
+sharp and normal in size, that resizing the window and moving it between screens follows,
+and that a video still plays; then the same target with mstsc.

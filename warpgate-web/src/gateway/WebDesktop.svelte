@@ -21,7 +21,12 @@
     import Callout from 'ui/Callout.svelte'
     import Input from 'ui/Input.svelte'
     import Select from 'ui/Select.svelte'
-    import { api, ResponseError, type WebClientSessionInfo } from './lib/api'
+    import {
+        api,
+        ResponseError,
+        TargetKind,
+        type WebClientSessionInfo,
+    } from './lib/api'
     import {
         ReconnectingWebSocket,
         SocketState,
@@ -95,6 +100,8 @@
     // this cap we drop the oldest incremental frames to stay near the live edge.
     const MAX_PENDING_FRAMES = 360
     let pendingFrames: PreparedFrame[] = []
+    // A frame was dropped since the last complete picture, so part of it may be stale.
+    let missedFrames = false
     // Exactly one drain runs at a time, so `pendingFrames` is a true backlog rather than
     // an unbounded pile of in-flight decodes.
     let draining = false
@@ -129,7 +136,15 @@
         (key, down) => send({ type: 'key_event', ...key, down }),
     )
 
-    function viewportSize(): { width: number; height: number } | null {
+    interface ViewportSize {
+        /** The desktop area, in CSS pixels. */
+        width: number
+        height: number
+        /** Screen pixels per CSS pixel, in percent: 150 on a screen scaled to 150%. */
+        scale: number
+    }
+
+    function viewportSize(): ViewportSize | null {
         const width = Math.floor(canvasArea?.clientWidth ?? window.innerWidth)
         const height = Math.floor(
             canvasArea?.clientHeight ?? window.innerHeight,
@@ -137,13 +152,44 @@
         if (width < 1 || height < 1) {
             return null
         }
-        return { width, height }
+        const scale = Math.round((window.devicePixelRatio || 1) * 100)
+        return { width, height, scale }
     }
 
-    interface ViewportSize {
-        width: number
-        height: number
+    // An RDP desktop is asked for in screen pixels, so it is shown one canvas pixel to
+    // one screen pixel, however the screen is scaled: stretching it would blur text.
+    function fitCanvas() {
+        if (!canvas || sessionInfo?.targetKind !== TargetKind.Rdp) {
+            return
+        }
+        const ratio = window.devicePixelRatio || 1
+        // Both limits, so that a desktop larger than the area keeps its shape.
+        canvas.style.maxWidth = `min(100%, ${canvas.width / ratio}px)`
+        canvas.style.maxHeight = `min(100%, ${canvas.height / ratio}px)`
+        // Smooth, should it have to be shrunk; `pixelated` would drop whole lines.
+        canvas.style.imageRendering = 'auto'
     }
+
+    // Moving the window to a screen with another scaling, or zooming the page, changes
+    // the pixels per CSS pixel, and need not resize the area.
+    let scaleQuery: MediaQueryList | undefined
+    function watchScreenScale() {
+        scaleQuery = window.matchMedia(
+            `(resolution: ${window.devicePixelRatio}dppx)`,
+        )
+        scaleQuery.addEventListener('change', onScreenScaleChange, {
+            once: true,
+        })
+    }
+    function onScreenScaleChange() {
+        fitCanvas()
+        const size = viewportSize()
+        if (size) {
+            resizeRequests.next(size)
+        }
+        watchScreenScale()
+    }
+
     // Debounce since every resize is an RDP reactivation
     const resizeRequests = new Subject<ViewportSize>()
 
@@ -158,7 +204,10 @@
         .pipe(
             debounceTime(300),
             distinctUntilChanged(
-                (a, b) => a.width === b.width && a.height === b.height,
+                (a, b) =>
+                    a.width === b.width &&
+                    a.height === b.height &&
+                    a.scale === b.scale,
             ),
         )
         .subscribe(sendResize)
@@ -252,6 +301,7 @@
         if (pendingFrames.length > MAX_PENDING_FRAMES) {
             const idx = pendingFrames.findIndex(isIncrementalFrame)
             const [dropped] = pendingFrames.splice(idx === -1 ? 0 : idx, 1)
+            missedFrames = true
             // Its decode is already running; nothing else will free the bitmap.
             void dropped?.bitmap?.then(bitmap => bitmap?.close())
         }
@@ -265,6 +315,7 @@
             return
         }
         draining = true
+        const waiting = pendingFrames.length
         try {
             // Only what had arrived when this drain started: whatever lands mid-drain is
             // the next frame's work, so a backgrounded tab (no rAF) backs up and sheds
@@ -284,6 +335,16 @@
                 ) {
                     painted = true
                 }
+            }
+            // A frame may have resized the desktop.
+            if (waiting > 0) {
+                fitCanvas()
+            }
+            // Caught up after dropping frames, as a tab in the background does: ask
+            // for the picture as it is now, in place of what was missed.
+            if (missedFrames && pendingFrames.length === 0) {
+                missedFrames = false
+                send({ type: 'refresh' })
             }
         } finally {
             draining = false
@@ -491,6 +552,7 @@
                 targetId,
                 width: size?.width,
                 height: size?.height,
+                scale: size?.scale,
             },
         })
         sessionId = id
@@ -550,6 +612,7 @@
             })
             resizeObserver.observe(canvasArea)
         }
+        watchScreenScale()
         rafHandle = requestAnimationFrame(tick)
         if (!sessionId && params.targetId) {
             opening = true
@@ -583,6 +646,7 @@
         ws?.close()
         resizeObserver?.disconnect()
         resizeSubscription.unsubscribe()
+        scaleQuery?.removeEventListener('change', onScreenScaleChange)
         if (rafHandle !== null) {
             cancelAnimationFrame(rafHandle)
         }

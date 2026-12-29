@@ -46,8 +46,8 @@ use warpgate_core::rdp_account::{
 };
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{
-    AdmittedTarget, DesktopInput, Services, State, TargetAuthorization, UserSessionStateInit,
-    WarpgateServerHandle,
+    AdmittedTarget, DesktopInput, DesktopViewport, Services, State, TargetAuthorization,
+    UserSessionStateInit, WarpgateServerHandle,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_desktop_ui::{AccountKind, DEFAULT_SCREEN_H, DEFAULT_SCREEN_W};
@@ -237,6 +237,8 @@ async fn handle_connection(
     // The viewer's keyboard layout, set once its session is activated, which is before the
     // capability exchange reports the size the target is dialed at.
     let keyboard_layout = Arc::new(AtomicU32::new(0));
+    // The viewer's UI scaling, set when it announces its monitor layout.
+    let scale = Arc::new(AtomicU32::new(0));
     let rdp_done = rdp::run_on_thread(
         server_side,
         tls,
@@ -244,6 +246,7 @@ async fn handle_connection(
         server_out_tx,
         server_in_rx,
         Arc::clone(&keyboard_layout),
+        Arc::clone(&scale),
     );
 
     drive_session(
@@ -254,6 +257,7 @@ async fn handle_connection(
             server_out_rx,
             server_in_tx,
             keyboard_layout,
+            scale,
         ),
         rdp_done,
         relay(viewer, relay_side),
@@ -353,6 +357,7 @@ async fn control_loop(
     mut events: UnboundedReceiver<ServerEvent>,
     server_in_tx: Sender<ServerInput>,
     keyboard_layout: Arc<AtomicU32>,
+    scale: Arc<AtomicU32>,
 ) -> Result<()> {
     let viewer = Viewer {
         services: &services,
@@ -360,6 +365,7 @@ async fn control_loop(
         server_in_tx: &server_in_tx,
         remote_address,
         keyboard_layout: &keyboard_layout,
+        scale: &scale,
     };
     let mut backend: Option<BackendBridge> = None;
     // Authorized target awaiting the first `Size` event before we dial it. The RDP
@@ -454,7 +460,7 @@ async fn control_loop(
                     && dialed_at != screen
                     && backend
                         .input_tx
-                        .send(DesktopInput::Resize { width, height })
+                        .send(DesktopInput::Resize(viewer.viewport(width, height)))
                         .await
                         .is_err()
                 {
@@ -469,7 +475,7 @@ async fn control_loop(
                     backend.dialed_at = None;
                     if backend
                         .input_tx
-                        .send(DesktopInput::Resize { width, height })
+                        .send(DesktopInput::Resize(viewer.viewport(width, height)))
                         .await
                         .is_err()
                     {
@@ -537,9 +543,27 @@ struct Viewer<'a> {
     /// The keyboard layout the viewer announced, for the target. `0`, the target's own
     /// default, until the viewer's session is activated.
     keyboard_layout: &'a AtomicU32,
+    /// The viewer's UI scaling in percent, or `0` while it has announced none.
+    scale: &'a AtomicU32,
 }
 
 impl Viewer<'_> {
+    /// The viewer's UI scaling in percent, for the target.
+    fn scale(&self) -> u16 {
+        u16::try_from(self.scale.load(Ordering::Relaxed))
+            .unwrap_or(DesktopViewport::MIN_SCALE)
+            .clamp(DesktopViewport::MIN_SCALE, DesktopViewport::MAX_SCALE)
+    }
+
+    /// The desktop to ask the target for at the viewer's size.
+    fn viewport(&self, width: u16, height: u16) -> DesktopViewport {
+        DesktopViewport {
+            width,
+            height,
+            scale: self.scale(),
+        }
+    }
+
     /// End the viewer's session, telling it why.
     async fn refuse(&self, refusal: Refusal) {
         let _ = self
@@ -939,6 +963,7 @@ async fn dial_if_pending(
             viewer.server_in_tx,
             admitted,
             *screen,
+            viewer.scale(),
             viewer.keyboard_layout.load(Ordering::Relaxed),
             sign_in,
         )
@@ -1473,6 +1498,7 @@ mod rejection_tests {
             out_tx,
             in_rx,
             Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
         );
         let control = tokio::spawn(async move {
             let mut asked = 0;
@@ -1584,6 +1610,7 @@ mod rejection_tests {
             (1024, 768),
             out_tx,
             in_rx,
+            Arc::new(AtomicU32::new(0)),
             Arc::new(AtomicU32::new(0)),
         );
         let control = tokio::spawn(async move {

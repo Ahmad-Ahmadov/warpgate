@@ -755,7 +755,7 @@
         },
         "compression": {
           "$ref": "#/$defs/RdpTargetCompression",
-          "default": "remotefx"
+          "default": "lossless"
         },
         "crypto_level": {
           "anyOf": [

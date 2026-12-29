@@ -53,7 +53,10 @@
     // Graphics pipeline is upstream #2621 (RDPEGFX). Upstream labels it
     // experimental; kept as upstream has it rather than judged here.
     const COMPRESSION = [
-        { value: RdpTargetCompression.Lossless, label: 'Lossless' },
+        {
+            value: RdpTargetCompression.Lossless,
+            label: 'Lossless (best picture)',
+        },
         { value: RdpTargetCompression.Remotefx, label: 'RemoteFX' },
         {
             value: RdpTargetCompression.GraphicsPipeline,
@@ -173,7 +176,7 @@
     label="Compression between Warpgate and target"
     options={COMPRESSION}
     bind:value={options.compression}
-    hint="If Warpgate and the RDP server share a network, lossless significantly improves image quality even for a remote client. GNOME Remote Desktop and KDE KRDP require the graphics pipeline."
+    hint="Lossless keeps the picture exact, even for a remote client. Choose RemoteFX if the network between Warpgate and the RDP server is slow. GNOME Remote Desktop and KDE KRDP require the graphics pipeline."
 />
 
 <style>

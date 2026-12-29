@@ -15,8 +15,8 @@ use warpgate_core::rdp_account::{
 };
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
-    AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, Services,
-    TargetAuthorization,
+    AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, DesktopViewport,
+    Services, TargetAuthorization,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
@@ -61,7 +61,7 @@ impl WebDesktopClientManager {
         services: &Services,
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
-        size: Option<(u16, u16)>,
+        viewport: Option<DesktopViewport>,
         sign_in: Option<SignInPlan>,
     ) -> Result<UserSessionId, WarpgateError> {
         let user_id = authorization.user_info().id;
@@ -99,7 +99,7 @@ impl WebDesktopClientManager {
                 session,
                 authorization,
                 remote_address,
-                size,
+                viewport,
                 sign_in,
                 self.0.clone(),
                 services.clone(),
@@ -117,7 +117,7 @@ async fn run_session(
     session: Arc<WebDesktopSession>,
     authorization: TargetAuthorization,
     remote_address: Option<SocketAddr>,
-    size: Option<(u16, u16)>,
+    viewport: Option<DesktopViewport>,
     sign_in: Option<SignInPlan>,
     registry: ClientManager<WebDesktopSession>,
     services: Services,
@@ -143,7 +143,7 @@ async fn run_session(
                 }),
             };
             let (handles, recorder, encode_jpeg) =
-                connect(session_ref, services_ref, admitted, size, sign_in)
+                connect(session_ref, services_ref, admitted, viewport, sign_in)
                     .await
                     .map_err(|e| Arc::new(DesktopConnectionError::from(e)))?;
             relay_events(session_ref, handles, recorder, encode_jpeg).await
@@ -244,7 +244,7 @@ async fn connect(
     session: &WebDesktopSession,
     services: &Services,
     admitted: AdmittedTarget,
-    size: Option<(u16, u16)>,
+    viewport: Option<DesktopViewport>,
     sign_in: Option<AuthorizedSignIn>,
 ) -> Result<(DesktopClientHandles, Option<Arc<DesktopRecorder>>, bool), WarpgateError> {
     let target_session_id = admitted.id();
@@ -264,9 +264,10 @@ async fn connect(
         TargetKind::Rdp => {
             // Connect at the viewer's measured size when known, so the desktop fits the
             // browser from the first frame; the DVC resize path handles later changes.
+            let (width, height) = warpgate_protocol_rdp::DEFAULT_SIZE;
             let handles = warpgate_protocol_rdp::connect(
                 admitted.narrow()?,
-                size.unwrap_or(warpgate_protocol_rdp::DEFAULT_SIZE),
+                viewport.unwrap_or(DesktopViewport::unscaled(width, height)),
                 services.secret_backends.clone(),
                 sign_in.ok_or(WarpgateError::InconsistentState(
                     "an RDP session without a decided sign-in".into(),
@@ -320,6 +321,9 @@ async fn emit(
         let result = match (&event, raw) {
             (DesktopEvent::JpegImage { rect, data }, Some(raw)) => {
                 recorder.write_jpeg_with_raw(*rect, data, raw).await
+            }
+            (DesktopEvent::PngImage { rect, data }, Some(raw)) => {
+                recorder.write_png_with_raw(*rect, data, raw).await
             }
             _ => recorder.write_event(&event).await,
         };
@@ -375,7 +379,7 @@ async fn relay_events(
         ..
     } = handles;
     session.forward_cancellation(abort_tx);
-    // Only the JPEG path loses detail, so only it has anything to refine.
+    // Only the re-encoding path loses detail, so only it has anything to refine.
     let mut dirty = DirtyTracker::new();
     // Events between receipt and emission. Composited immediately, JPEG-encoded
     // concurrently, emitted strictly in arrival order.
@@ -422,6 +426,9 @@ async fn relay_events(
                 if let Err(err) = emit(session, recorder.as_deref(), event, raw.as_ref()).await {
                     final_result = Err(err);
                 }
+                if encode_jpeg && session.take_shed().await {
+                    dirty.touch_all(Instant::now());
+                }
             }
             // Gated on an empty pipeline: a refinement snapshots the composited
             // surface, which is ahead of anything still awaiting emission — sent
@@ -436,6 +443,9 @@ async fn relay_events(
                     } else {
                         debug!(?rect, "Settled region no longer refinable");
                     }
+                }
+                if encode_jpeg && session.take_shed().await {
+                    dirty.touch_all(Instant::now());
                 }
             }
         }

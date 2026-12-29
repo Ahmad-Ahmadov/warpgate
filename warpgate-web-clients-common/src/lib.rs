@@ -112,6 +112,8 @@ struct Outbox<M> {
     phase: SessionPhase,
     /// The latest phase is still in `buffer`, not yet delivered
     phase_queued: bool,
+    /// A message has been shed since [`Self::take_shed`] was last asked.
+    shed: bool,
 }
 
 impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
@@ -121,6 +123,7 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
             shed_cap,
             phase: SessionPhase::Connecting,
             phase_queued: false,
+            shed: false,
         }
     }
 
@@ -135,8 +138,13 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
                     break;
                 };
                 self.buffer.remove(idx);
+                self.shed = true;
             }
         }
+    }
+
+    const fn take_shed(&mut self) -> bool {
+        std::mem::replace(&mut self.shed, false)
     }
 
     fn transition(&mut self, phase: SessionPhase) {
@@ -211,6 +219,12 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     pub async fn push(&self, msg: M) {
         self.outbox.lock().await.enqueue(msg);
         self.output_notify.notify_waiters();
+    }
+
+    /// Whether a message has been shed since this was last asked, so that a client which
+    /// fell behind can be sent what it missed.
+    pub async fn take_shed(&self) -> bool {
+        self.outbox.lock().await.take_shed()
     }
 
     pub async fn set_phase(&self, phase: LiveSessionPhase) {
@@ -557,6 +571,31 @@ mod tests {
 
     fn outbox() -> Outbox<TestMessage> {
         Outbox::new(0, 16)
+    }
+
+    struct Droppable;
+
+    impl From<SessionPhase> for Droppable {
+        fn from(_: SessionPhase) -> Self {
+            Self
+        }
+    }
+
+    impl Sheddable for Droppable {
+        fn is_droppable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn shedding_is_reported_once() {
+        let mut outbox = Outbox::<Droppable>::new(0, 1);
+        outbox.enqueue(Droppable);
+        assert!(!outbox.take_shed());
+
+        outbox.enqueue(Droppable);
+        assert!(outbox.take_shed());
+        assert!(!outbox.take_shed());
     }
 
     #[test]

@@ -124,7 +124,7 @@
                     verifyTls: false,
                     interactiveLogon: false,
                     tlsSecurity: RdpTlsSecurity.Tls12,
-                    compression: RdpTargetCompression.Remotefx,
+                    compression: RdpTargetCompression.Lossless,
                 },
             }[params.kind]
             if (!options) {
