@@ -668,7 +668,8 @@
 />
 
 <div class="desktop-web-client d-flex flex-column" bind:this={rootElement}>
-    <div class="toolbar d-flex align-items-center gap-2 p-2">
+    <!-- Black in every theme, so it takes the dark palette. -->
+    <div class="toolbar wg-ink d-flex align-items-center gap-2 p-2">
         <span class="me-auto text-muted small"
             >{sessionInfo?.targetName ?? ''}</span
         >
