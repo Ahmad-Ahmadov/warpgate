@@ -2,6 +2,7 @@ mod certificate;
 mod channel_direct_tcpip;
 mod channel_session;
 mod console;
+mod console_cd;
 mod error;
 mod handler;
 mod output_budget;

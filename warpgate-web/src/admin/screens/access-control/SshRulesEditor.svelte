@@ -27,6 +27,7 @@
     let denied = $state(listToLines(rules.exec.denied))
     let deniedPrograms = $state(listToLines(rules.exec.deniedPrograms))
     let env = $state(listToLines(rules.env))
+    let directories = $state(listToLines(rules.consoleDirectories))
     let sftpPaths = $state(listToLines(rules.sftpPaths))
     let sftpDenied = $state(listToLines(rules.sftpDeniedPaths))
 
@@ -49,6 +50,8 @@
             rules.exec.sudo = false
         }
         rules.env = linesToList(env)
+        // Only the restricted shell has a `cd` to limit.
+        rules.consoleDirectories = rules.console ? linesToList(directories) : []
     })
 
     // Limits are only saved while there is file transfer to hold to them.
@@ -180,21 +183,28 @@
             <code>ssh host command</code>.
             {#if rules.exec.denied?.length || rules.exec.deniedPrograms?.length}
                 What you deny below can still be typed in the shell. To check
-                what is typed, switch the shell off and turn on the restricted
-                console.
+                what is typed, switch this off and turn on the restricted shell.
             {/if}
         </Callout>
     {:else}
         <Toggle
-            label="Restricted console"
+            label="Restricted shell"
             checked={rules.console ?? false}
             onchange={value => (rules.console = value)}
-            hint="Offered in place of a shell, also in the web terminal: a prompt that runs the commands allowed below, one at a time."
+            hint="Offered in place of a shell, also in the web terminal. Warpgate shows the prompt, checks each line against the commands below and runs it on its own. help and Tab show people what is allowed, so keep passwords out of the commands listed."
         />
-        {#if !rules.console}
+        {#if rules.console}
+            <Textarea
+                label="Directories cd may move into"
+                rows={2}
+                bind:value={directories}
+                placeholder={'/var/log\n/srv/app'}
+                hint="One absolute path per line, with everything under it; / is anywhere. Leave empty to keep every command in the home directory. Relative paths in allowed commands then apply in these too. Needs “POSIX shell” on the target."
+            />
+        {:else}
             <p class="hint">
-                Without a shell or a console, the people covered cannot use the
-                web terminal.
+                Without a shell of either kind, the people covered cannot use
+                the web terminal.
             </p>
         {/if}
     {/if}

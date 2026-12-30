@@ -621,10 +621,10 @@ impl ControlPoliciesApi {
             }
         };
         let controls = control_policy::connection_controls(db, subject).await?;
-        // A shell that is refused may still be answered, with the restricted console.
+        // A shell that is refused may still be answered, with the restricted one.
         let console = matches!(request, SshRequest::Shell) && controls.console_instead_of_shell();
         let message = if console {
-            Some("No shell: the restricted console is offered instead.".into())
+            Some("No full shell: the restricted shell is offered instead.".into())
         } else {
             controls.check(&request).err().map(|refusal| refusal.0)
         };

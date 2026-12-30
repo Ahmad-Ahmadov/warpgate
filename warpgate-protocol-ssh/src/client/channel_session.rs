@@ -13,6 +13,7 @@ use warpgate_common::{SshRequest, UserSessionId};
 use warpgate_core::control_policy::ConnectionControls;
 
 use super::console::{Action, Console};
+use super::console_cd::{Move, Place, command_in, parse_cd, resolved_directory, resolving_command};
 use super::error::SshClientError;
 use super::handler::ClientHandler;
 use super::output_budget::{Ending, OutputBudget, clip_exit_text};
@@ -22,11 +23,27 @@ use crate::{ChannelOperation, RCEvent};
 
 /// The most environment variables kept to give the console's commands.
 const MAX_CONSOLE_ENV: usize = 64;
+/// The most kept of what a `cd` prints: its last line says where it got to.
+const MAX_MOVE_OUTPUT: usize = 8 * 1024;
 
 /// What a restricted console needs to run commands with.
 pub struct ConsoleHost {
     pub session: Arc<Handle<ClientHandler>>,
     pub controls: ConnectionControls,
+}
+
+/// What the restricted console has running on the target.
+struct Job {
+    channel: Channel<Msg>,
+    /// For a `cd`: what it has printed, which is where it got to.
+    moving: Option<Vec<u8>>,
+}
+
+/// How a console line was taken up.
+enum Started {
+    Job(Job),
+    /// A `cd` that needed nothing from the target.
+    Moved,
 }
 
 pub struct SessionChannel {
@@ -45,6 +62,8 @@ pub struct SessionChannel {
     console: Option<ConsoleHost>,
     /// The client asked for a terminal.
     terminal: bool,
+    /// How wide that terminal is, for the console's line editing.
+    columns: u16,
     /// Environment variables the client set, for the console's commands.
     env: Vec<(String, String)>,
 }
@@ -73,6 +92,7 @@ impl SessionChannel {
             files,
             console,
             terminal: false,
+            columns: 80,
             env: Vec::new(),
         }
     }
@@ -99,6 +119,7 @@ impl SessionChannel {
                         }
                         Some(ChannelOperation::RequestPty(request)) => {
                             self.terminal = true;
+                            self.columns = request.screen_size().0;
                             let request = match &mut self.files {
                                 Some(files) => files.request_pty(request),
                                 None => Some(request),
@@ -108,6 +129,7 @@ impl SessionChannel {
                             }
                         }
                         Some(ChannelOperation::ResizePty(request)) => {
+                            self.columns = request.screen_size().0;
                             let request = match &mut self.files {
                                 Some(files) => files.resize_pty(request),
                                 None => Some(request),
@@ -228,21 +250,35 @@ impl SessionChannel {
     /// Stands in for the shell the policies refuse: reads lines, and runs each one they
     /// allow on a channel of its own. Returns when the console is over.
     async fn run_console(&mut self, host: ConsoleHost) -> Result<(), SshClientError> {
-        let mut console = Console::new(&host.controls.connected_to(), self.terminal);
-        let mut running: Option<Channel<Msg>> = None;
+        let mut console = Console::new(&host.controls.connected_to(), self.terminal)
+            .with_guide(&host.controls.console_guide());
+        console.resize(self.columns);
+        let mut place = Place::default();
+        let mut running: Option<Job> = None;
         // Of the command that is running.
         let mut status = 255;
-        let mut last_byte = 0;
+        let mut last_byte = b'\n';
         let mut actions = VecDeque::from(console.start());
         loop {
             while let Some(action) = actions.pop_front() {
                 match action {
                     Action::Show(bytes) => self.output(bytes.into()).await?,
                     Action::Say(message) => self.say(&message).await?,
-                    Action::Run(line) => match self.run_line(&host, line).await {
-                        Ok(channel) => {
-                            running = Some(channel);
+                    Action::Help(lines) => {
+                        for line in lines {
+                            self.say(&line).await?;
+                        }
+                        actions.extend(console.finished(0));
+                    }
+                    Action::Run(line) => match self.run_line(&host, &mut place, line).await {
+                        Ok(Started::Job(job)) => {
+                            running = Some(job);
                             status = 255;
+                            last_byte = b'\n';
+                        }
+                        Ok(Started::Moved) => {
+                            console.set_directory(place.current());
+                            actions.extend(console.finished(0));
                         }
                         Err((why, code)) => {
                             self.say(&why).await?;
@@ -250,8 +286,8 @@ impl SessionChannel {
                         }
                     },
                     Action::Interrupt => {
-                        if let Some(channel) = running.take() {
-                            stop(channel).await;
+                        if let Some(job) = running.take() {
+                            stop(job.channel).await;
                             if self.terminal {
                                 self.say("^C").await?;
                             }
@@ -259,8 +295,8 @@ impl SessionChannel {
                         }
                     }
                     Action::Exit(code) => {
-                        if let Some(channel) = running.take() {
-                            stop(channel).await;
+                        if let Some(job) = running.take() {
+                            stop(job.channel).await;
                         }
                         self.send_event(RCEvent::ExitStatus(self.channel_id, code))
                             .await?;
@@ -275,13 +311,23 @@ impl SessionChannel {
                     Some(ChannelOperation::Data(data)) => actions.extend(console.input(&data)),
                     Some(ChannelOperation::Eof) => actions.extend(console.eof()),
                     Some(ChannelOperation::Signal(Sig::INT)) => actions.push_back(Action::Interrupt),
+                    Some(ChannelOperation::ResizePty(request)) => {
+                        console.resize(request.screen_size().0);
+                    }
                     Some(ChannelOperation::Close) | None => break,
                     // Nothing else starts or changes anything here.
                     Some(_) => {}
                 },
                 message = next_message(&mut running) => match message {
                     Some(ChannelMsg::Data { data }) => {
-                        self.command_output(&data, None, &mut last_byte).await?;
+                        match running.as_mut().and_then(|job| job.moving.as_mut()) {
+                            Some(printed) => {
+                                printed.extend_from_slice(&data);
+                                let excess = printed.len().saturating_sub(MAX_MOVE_OUTPUT);
+                                printed.drain(..excess);
+                            }
+                            None => self.command_output(&data, None, &mut last_byte).await?,
+                        }
                     }
                     Some(ChannelMsg::ExtendedData { data, ext }) => {
                         self.command_output(&data, Some(ext), &mut last_byte).await?;
@@ -293,7 +339,14 @@ impl SessionChannel {
                         actions.extend(console.finished(126));
                     }
                     Some(ChannelMsg::Close) | None => {
-                        running = None;
+                        let printed = running.take().and_then(|job| job.moving);
+                        self.end_line(&mut last_byte).await?;
+                        if let Some(printed) = printed
+                            && status == 0
+                        {
+                            status = self.arrive(&host, &mut place, &printed).await?;
+                            console.set_directory(place.current());
+                        }
                         actions.extend(console.finished(status));
                     }
                     Some(_) => {}
@@ -306,19 +359,25 @@ impl SessionChannel {
                 }
             }
         }
-        if let Some(channel) = running.take() {
-            stop(channel).await;
+        if let Some(job) = running.take() {
+            stop(job.channel).await;
         }
         Ok(())
     }
 
-    /// Checks a console line as a command and starts it. `Err` is what to say, and the exit
-    /// status. The line is never logged.
+    /// Takes up a console line: a `cd`, or else a command to check and start. `Err` is what
+    /// to say, and the exit status. The line is never logged.
     async fn run_line(
         &mut self,
         host: &ConsoleHost,
+        place: &mut Place,
         line: String,
-    ) -> Result<Channel<Msg>, (String, u32)> {
+    ) -> Result<Started, (String, u32)> {
+        match parse_cd(&line) {
+            Some(Ok(to)) => return self.change_directory(host, place, to).await,
+            Some(Err(why)) => return Err((why.into(), 1)),
+            None => {}
+        }
         let decided = host.controls.admit(
             self.session_id.0,
             Some(self.channel_id),
@@ -326,15 +385,95 @@ impl SessionChannel {
         );
         let command = match decided {
             Ok(rewritten) => rewritten.unwrap_or(line),
-            Err(refusal) => return Err((refusal.to_string(), 126)),
+            Err(refusal) => {
+                let why = format!("{refusal} Type `help` to see what is allowed.");
+                return Err((why, 126));
+            }
         };
+        // The command is checked as typed; where it runs is Warpgate's to add.
+        let command = match place.current() {
+            Some(directory) => command_in(directory, &command),
+            None => command,
+        };
+        self.start_job(host, command, None).await
+    }
+
+    /// `cd`: asks the target where the path leads. [`Self::arrive`] takes it from there.
+    async fn change_directory(
+        &mut self,
+        host: &ConsoleHost,
+        place: &mut Place,
+        to: Move,
+    ) -> Result<Started, (String, u32)> {
+        let to = match to {
+            Move::Back => place
+                .back()
+                .ok_or_else(|| ("cd: there is nowhere to go back to".to_owned(), 1_u32))?,
+            to => to,
+        };
+        let Move::To(to) = to else {
+            // Home is where every command starts anyway.
+            place.go(None);
+            return Ok(Started::Moved);
+        };
+        // Not even looked up when no policy lets `cd` move.
+        host.controls
+            .admit_directory(self.session_id.0, self.channel_id, None)
+            .map_err(|refusal| (refusal.to_string(), 126_u32))?;
+        let command = resolving_command(place.current(), &to);
+        self.start_job(host, command, Some(Vec::new())).await
+    }
+
+    /// Goes where a `cd` got to, if the policies allow being there. Returns its exit status.
+    async fn arrive(
+        &mut self,
+        host: &ConsoleHost,
+        place: &mut Place,
+        printed: &[u8],
+    ) -> Result<u32, SshClientError> {
+        let Some(directory) = resolved_directory(printed) else {
+            self.say("cd: the target did not say where that leads")
+                .await?;
+            return Ok(1);
+        };
+        let admitted =
+            host.controls
+                .admit_directory(self.session_id.0, self.channel_id, Some(&directory));
+        match admitted {
+            Ok(()) => {
+                place.go(Some(directory));
+                Ok(0)
+            }
+            Err(refusal) => {
+                self.say(&refusal.to_string()).await?;
+                Ok(126)
+            }
+        }
+    }
+
+    async fn start_job(
+        &mut self,
+        host: &ConsoleHost,
+        command: String,
+        moving: Option<Vec<u8>>,
+    ) -> Result<Started, (String, u32)> {
         match start_command(&host.session, self.env.clone(), command).await {
-            Ok(channel) => Ok(channel),
+            Ok(channel) => Ok(Started::Job(Job { channel, moving })),
             Err(error) => {
                 warn!(channel=%self.channel_id, %error, "Could not run a console command");
                 Err(("the target did not run the command".into(), 255))
             }
         }
+    }
+
+    /// Starts a new line on the terminal if what a command wrote did not end one, so the
+    /// prompt starts at the left.
+    async fn end_line(&mut self, last_byte: &mut u8) -> Result<(), SshClientError> {
+        if self.terminal && *last_byte != b'\n' {
+            *last_byte = b'\n';
+            self.output(Bytes::from_static(b"\r\n")).await?;
+        }
+        Ok(())
     }
 
     /// Passes on what a console command wrote. A terminal gets its line ends as one would
@@ -477,9 +616,9 @@ async fn stop(channel: Channel<Msg>) {
 }
 
 /// The next message of the running command; never, when none is running.
-async fn next_message(running: &mut Option<Channel<Msg>>) -> Option<ChannelMsg> {
+async fn next_message(running: &mut Option<Job>) -> Option<ChannelMsg> {
     match running {
-        Some(channel) => channel.wait().await,
+        Some(job) => job.channel.wait().await,
         None => std::future::pending().await,
     }
 }

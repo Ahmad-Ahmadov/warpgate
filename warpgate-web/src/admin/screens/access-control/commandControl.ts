@@ -102,6 +102,7 @@ export function defaultSshRules(): SshControlRules {
         version: 1,
         shell: false,
         console: false,
+        consoleDirectories: [],
         exec: {
             mode: SshExecMode.None,
             commands: [],
@@ -142,6 +143,7 @@ export function cloneSshRules(rules: SshControlRules): SshControlRules {
             patterns: [...(rules.exec.patterns ?? [])],
             deniedPrograms: [...(rules.exec.deniedPrograms ?? [])],
         },
+        consoleDirectories: [...(rules.consoleDirectories ?? [])],
         sftpPaths: [...(rules.sftpPaths ?? [])],
         sftpDeniedPaths: [...(rules.sftpDeniedPaths ?? [])],
         forwarding: { ...defaults.forwarding, ...rules.forwarding },
@@ -297,6 +299,12 @@ export function posixShellNeed(
     }
     if (exec.mode !== SshExecMode.Any && scp) {
         return { refused: 'legacy scp', otherwise: 'switch legacy scp off' }
+    }
+    if (rules.console && rules.consoleDirectories?.length) {
+        return {
+            refused: 'cd in the restricted shell',
+            otherwise: 'remove the directories cd may move into',
+        }
     }
     return undefined
 }

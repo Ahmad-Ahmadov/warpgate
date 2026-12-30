@@ -3951,3 +3951,37 @@ cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_http_proxy_logging.
 Then by hand: record an RDP session and check the pointer in playback; open an HTTP target
 that redirects twice and check that the browser stays on Warpgate; watch its activity record
 while clicking through it.
+
+## SSH restricted shell (2026-12-30)
+
+The restricted console that a control policy can offer instead of a shell is now a usable
+interactive shell. It is still Warpgate's own prompt: the target never gets a PTY or a shell
+that reads what is typed, each line is checked as a command and run on a channel of its own,
+and commands get no input. Filtering a real shell cannot be guaranteed, so that was not tried.
+
+- Line editing (arrows, Home, End, Delete, Ctrl-A/E/K/U/W/L), history on up and down, Tab
+  completion from the allowed commands and patterns, `help` listing them.
+- `cd`, only into the directories a policy lists (`console_directories`, new in the SSH
+  rules; no migration, rules without it read as before). Warpgate asks the target where a
+  path leads (`cd -P && pwd -P`), checks that place against every policy that refuses a full
+  shell, and starts each later command there only if it still resolves to the same place.
+  Refusals are audited as `cd` with the path. Needs the target marked "POSIX shell".
+- The UI calls it "Restricted shell"; the rule field is still `console`.
+
+Things to know:
+
+- `help` and Tab show the allowed commands to the people covered, and they end up in the
+  session recording: keep passwords out of listed commands.
+- A directory opened for `cd` also changes what relative paths in allowed commands mean, and
+  programs that read settings from the current directory (git, make) read them from there.
+- Ctrl-C closes the command's channel and sends INT; without a PTY a silent program may keep
+  running on the target (as before).
+- Wide (CJK) characters misplace the cursor while a line containing them is edited.
+
+Not compiled when written: no Rust build is possible on the workstation. On the build server:
+
+```sh
+cargo test -p warpgate-common -p warpgate-core -p warpgate-protocol-ssh
+cargo cranky --workspace --all-features
+cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_control_policies.py
+```
