@@ -3917,7 +3917,18 @@ made-up data, not against a server.
   or is terminated.
 - Bodies, query strings and headers are not recorded. Paths are kept as sent, so an
   application that puts a token in the path will show it.
-- Links and JavaScript redirects inside page bodies are not rewritten.
+- Page bodies are not rewritten. A script, link or form that heads for the application's own
+  address is caught in the browser instead (2026-12-30, `embed/keepOnWarpgate.ts`): the
+  gateway writes the addresses into each HTML page, and the embedded script sends the browser
+  to the same path on Warpgate. The embedded script is therefore added to every HTML page,
+  also when the session menu and the banner are off.
+  - Seen on a real target: a portal whose tiles do `window.location.href = <URL from its
+    database>`. No redirect reaches Warpgate, so there is nothing to see in the log.
+  - A script is only caught where the browser has the Navigation API (tried in Chromium).
+  - `form.submit()` called by a script, to a POST, is not caught. Neither is another host
+    that is not listed under "Other addresses of this application".
+  - It is a convenience, not a control: the user can type the real address. For a complete
+    record the application must be reachable only through Warpgate.
 - A page that sends a POST on a timer adds an info line each time.
 - If requests arrive faster than the record can be written, what pages load by themselves is
   left out first, and the record gets a line saying how many are missing. Nothing is held up

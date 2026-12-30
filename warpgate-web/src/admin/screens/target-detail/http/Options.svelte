@@ -92,7 +92,7 @@
 <TokenInput
     label="Other addresses of this application"
     placeholder="app.example.com"
-    hint="A redirect to one of these stays on Warpgate. Add the public hostname the application sends users to, as host or host:port."
+    hint="Redirects and links to one of these stay on Warpgate, as they do for the target's own address. Add any other hostname the application sends users to, as host or host:port."
     validate={notAnAddress}
     bind:tokens={
         () => options.redirectHosts ?? [],
