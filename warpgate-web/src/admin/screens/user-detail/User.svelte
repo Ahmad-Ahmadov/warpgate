@@ -835,7 +835,8 @@
     .danger-zone {
         margin-top: var(--wg-space-3xl);
         padding: var(--wg-space-lg);
-        border: var(--wg-border-width) solid var(--wg-error);
+        border: var(--wg-border-width) solid
+            color-mix(in srgb, var(--wg-error) 45%, transparent);
         border-radius: var(--wg-radius-panel);
         background: var(--wg-surface-container);
     }

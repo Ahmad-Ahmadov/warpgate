@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use anyhow::Result;
-use russh::server::ChannelOpenHandle;
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -18,6 +17,7 @@ use warpgate_common::{TargetSSHOptions, TargetSessionId, WarpgateError};
 use warpgate_core::recordings::{ConnectionRecorder, SessionRecordings, TrafficRecorder};
 use warpgate_core::{AdmittedTarget, AuthorizedIdentity, TargetAuthorization};
 
+use super::russh_handler::ClientOpenRequest;
 use super::session::{TrafficRecorderKey, TrafficRecording};
 use crate::{ChannelOperation, ServerChannelId, SshRecordingMetadata};
 
@@ -82,7 +82,7 @@ pub struct Parked {
     /// made while an approval is pending
     pub recordings: Vec<(Uuid, SshRecordingMetadata)>,
     /// Port-forward opens. They stay unanswered, so the client cannot send
-    /// data that would go unrecorded. Dropping a handle rejects its open
+    /// data that would go unrecorded. Dropping a request rejects its open
     pub direct_opens: Vec<PendingDirectOpen>,
 }
 
@@ -90,7 +90,7 @@ pub struct PendingDirectOpen {
     pub channel: ServerChannelId,
     pub operation: ChannelOperation,
     pub recording: TrafficRecording,
-    pub open_handle: ChannelOpenHandle,
+    pub request: ClientOpenRequest,
 }
 
 struct StampedTargetSession {

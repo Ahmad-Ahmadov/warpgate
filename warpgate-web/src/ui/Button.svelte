@@ -201,17 +201,15 @@
 
     /* Primary */
     .wg-btn-primary {
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
     }
     .wg-btn-primary:hover:not(:disabled) {
-        background: var(--wg-primary-container);
-        color: var(--wg-on-primary-container);
-        box-shadow: 0 0 0 3px var(--wg-primary-tint);
+        background: var(--wg-action-hover);
+        box-shadow: 0 0 0 3px var(--wg-primary-tint-strong);
     }
     .wg-btn-primary:active:not(:disabled) {
-        background: var(--wg-inverse-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action-active);
     }
 
     /* Secondary — the default */
@@ -229,9 +227,9 @@
     }
 
     /*
-     * Destructive. The solid fill is error-container, which measures 1.98:1
-     * against the canvas on its own — invisible as a shape. The 1px error
-     * hairline carries the boundary at 7.37:1 and satisfies 1.4.11.
+     * Destructive. The fill is error-container, too near the canvas to be seen
+     * as a shape on its own; the 1px error hairline carries the boundary and
+     * satisfies 1.4.11.
      */
     .wg-btn-destructive {
         background: var(--wg-error-container);

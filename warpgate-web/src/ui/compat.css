@@ -602,7 +602,7 @@ textarea.form-control {
     width: 1rem;
     height: 1rem;
     margin: 0;
-    accent-color: var(--wg-primary);
+    accent-color: var(--wg-action);
     cursor: pointer;
 }
 
@@ -646,12 +646,12 @@ textarea.form-control {
 }
 
 .form-switch .form-check-input:checked {
-    background: var(--wg-primary);
+    background: var(--wg-action);
     border-color: transparent;
 }
 
 .form-switch .form-check-input:checked::after {
-    background: var(--wg-on-primary);
+    background: var(--wg-on-action);
     transform: translate(0.8125rem, -50%);
 }
 
@@ -694,13 +694,12 @@ textarea.form-control {
 }
 
 .btn-primary {
-    background: var(--wg-primary);
+    background: var(--wg-action);
     border-color: transparent;
-    color: var(--wg-on-primary);
+    color: var(--wg-on-action);
 }
 .btn-primary:hover:not(:disabled) {
-    background: var(--wg-primary);
-    filter: brightness(1.08);
+    background: var(--wg-action-hover);
 }
 
 /* Stated rather than left to inherit from .btn, so it does not depend on

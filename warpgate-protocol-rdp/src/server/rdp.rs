@@ -29,7 +29,7 @@ use ironrdp_server::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{Instrument as _, Span, debug, info, warn};
-use warpgate_core::{DesktopInput, Scancode};
+use warpgate_core::{DesktopInput, DesktopViewport, Scancode};
 #[cfg(test)]
 use warpgate_desktop_ui::DEFAULT_SIZE;
 use warpgate_tls::PostQuantumPreferringServerConfig;
@@ -101,6 +101,7 @@ pub fn run_on_thread<S>(
     out_tx: mpsc::UnboundedSender<Event>,
     in_rx: mpsc::Receiver<Input>,
     keyboard_layout: Arc<AtomicU32>,
+    scale: Arc<AtomicU32>,
 ) -> oneshot::Receiver<Result<()>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -120,8 +121,9 @@ where
                 return;
             }
         };
-        let result = runtime
-            .block_on(run(stream, tls, size, out_tx, in_rx, keyboard_layout).instrument(span));
+        let result = runtime.block_on(
+            run(stream, tls, size, out_tx, in_rx, keyboard_layout, scale).instrument(span),
+        );
         let _ = done_tx.send(result);
     });
     done_rx
@@ -135,6 +137,7 @@ async fn run<S>(
     out_tx: mpsc::UnboundedSender<Event>,
     in_rx: mpsc::Receiver<Input>,
     keyboard_layout: Arc<AtomicU32>,
+    scale: Arc<AtomicU32>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -155,6 +158,7 @@ where
         updates: Arc::new(Mutex::new(frame_rx)),
         target_connected: Arc::clone(&target_connected),
         out: out_tx.clone(),
+        scale,
     };
     let input = InputHandler {
         out: out_tx.clone(),
@@ -497,6 +501,15 @@ fn primary_monitor_size(layout: &DisplayControlMonitorLayout) -> Option<DesktopS
     }))
 }
 
+/// The primary monitor's UI scaling in percent, if the viewer announces a valid one.
+fn primary_monitor_scale(layout: &DisplayControlMonitorLayout) -> Option<u32> {
+    layout
+        .monitors()
+        .iter()
+        .find(|monitor| monitor.is_primary())?
+        .desktop_scale_factor()
+}
+
 /// Display backend: hands the IronRDP server a receiver of framebuffer updates fed by
 /// Warpgate.
 struct DisplayHandler {
@@ -518,6 +531,9 @@ struct DisplayHandler {
     /// drive has to carry on while the viewer is minimised.
     target_connected: Arc<AtomicBool>,
     out: mpsc::UnboundedSender<Event>,
+    /// The UI scaling in percent the viewer's screen last announced, or `0` while it has
+    /// announced none. The target is given it along with the size.
+    scale: Arc<AtomicU32>,
 }
 
 #[async_trait::async_trait]
@@ -575,12 +591,18 @@ impl RdpServerDisplay for DisplayHandler {
         let Some(size) = primary_monitor_size(&layout) else {
             return;
         };
+        let scale = primary_monitor_scale(&layout);
+        let rescaled = scale.is_some_and(|scale| {
+            let previous = self.scale.swap(scale, Ordering::Relaxed);
+            // 100 percent is what an unannounced scaling amounts to.
+            previous.max(u32::from(DesktopViewport::MIN_SCALE)) != scale
+        });
         // ironrdp-server calls this from `spawn_blocking`, never on the runtime thread, which
         // is what makes blocking on the lock legal here.
-        if *self.size.blocking_lock() == size {
+        if *self.size.blocking_lock() == size && !rescaled {
             return;
         }
-        debug!(requested = ?size, "viewer requested a dynamic resize");
+        debug!(requested = ?size, ?scale, "viewer requested a dynamic resize");
         let _ = self.out.send(Event::ResizeRequest {
             width: size.width,
             height: size.height,
@@ -748,10 +770,10 @@ impl InputHandler {
 impl RdpServerInputHandler for InputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         match event {
-            KeyboardEvent::Pressed { code, extended } => {
+            KeyboardEvent::Pressed { code, extended, .. } => {
                 self.send_key(None, Some(Scancode { code, extended }), true);
             }
-            KeyboardEvent::Released { code, extended } => {
+            KeyboardEvent::Released { code, extended, .. } => {
                 self.send_key(None, Some(Scancode { code, extended }), false);
             }
             KeyboardEvent::UnicodePressed(unit) => {
@@ -861,6 +883,7 @@ fn clamp_to_i16(value: i32) -> i16 {
 #[cfg(test)]
 mod desktop_size_tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use ironrdp_displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
     use tokio::sync::{Mutex, mpsc};
@@ -938,6 +961,7 @@ mod desktop_size_tests {
             updates: Arc::new(Mutex::new(rx)),
             target_connected: Arc::default(),
             out,
+            scale: Arc::default(),
         };
         (display, events)
     }
@@ -958,6 +982,36 @@ mod desktop_size_tests {
                 height: 768,
             })
         ));
+    }
+
+    /// A change of scaling alone, as when the viewer's window moves to another screen, has
+    /// to reach the target too.
+    #[test]
+    fn a_new_scaling_is_forwarded_at_an_unchanged_size() {
+        let (mut display, mut events) = display_handler(size(800, 600), true);
+        let layout = |scale| {
+            DisplayControlMonitorLayout::new(&[MonitorLayoutEntry::new_primary(800, 600)
+                .unwrap()
+                .with_desktop_scale_factor(scale)
+                .unwrap()])
+            .unwrap()
+        };
+
+        display.request_layout(layout(100));
+        assert!(events.try_recv().is_err());
+
+        display.request_layout(layout(150));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::ResizeRequest {
+                width: 800,
+                height: 600,
+            })
+        ));
+        assert_eq!(display.scale.load(Ordering::Relaxed), 150);
+
+        display.request_layout(layout(150));
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1360,6 +1414,7 @@ mod tls_tests {
             out_tx,
             in_rx,
             std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            std::sync::Arc::default(),
         );
 
         // X.224 Connection Request asking for TLS; the Connection Confirm that

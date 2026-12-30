@@ -8,7 +8,7 @@ use poem_openapi::payload::{Html, Json, Response};
 use poem_openapi::{ApiResponse, Enum, Object, OpenApi};
 use serde::Deserialize;
 use tokio::sync::Mutex;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use url::form_urlencoded;
 use uuid::Uuid;
 use warpgate_admin::api::admin_permission_set;
@@ -110,8 +110,15 @@ enum GetSsoKubernetesConfigsResponse {
     Forbidden,
 }
 
+/// The provider sent the browser back to a sign-in this session never started
+const NO_SSO_CONTEXT: &str = "Not in an active SSO process";
+
 fn make_redirect_url(err: &str) -> String {
-    error!("SSO error: {err}");
+    let hint = (err == NO_SSO_CONTEXT).then_some(
+        "the sign-in cookie did not come back: check that external_host matches the address in \
+         the browser",
+    );
+    warn!(stage = "sso", reason = %err, hint, "SSO sign-in failed");
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("login_error", err)
         .finish();
@@ -264,7 +271,7 @@ impl Api {
         let services = ctx.services();
         let client_ip = get_client_ip_addr(req, services).await;
         let Some(context) = session.get::<SsoContext>(SSO_CONTEXT_SESSION_KEY) else {
-            return Ok(Err("Not in an active SSO process".to_string()));
+            return Ok(Err(NO_SSO_CONTEXT.to_string()));
         };
 
         let Some(code) = code else {
@@ -312,12 +319,10 @@ impl Api {
         let identity = match SsoIdentity::from_sso_response(provider_config.match_by, &response) {
             Ok(identity) => identity,
             Err(SsoIdentityError::EmailNotVerified) => {
-                error!(
-                    "SSO login attempt with an unverified email: {:?}",
-                    response.email
-                );
-                error!(
-                    "The SSO provider did provide an email_verified claim, and it is false. Since the provider provides this claim, Warpgate requires the email to be verified."
+                warn!(
+                    email = ?response.email,
+                    "SSO login attempt with an unverified email. The provider sends an \
+                     email_verified claim and it is false, so Warpgate requires a verified email"
                 );
                 return Ok(Err("The SSO account's e-mail is not verified".to_string()));
             }

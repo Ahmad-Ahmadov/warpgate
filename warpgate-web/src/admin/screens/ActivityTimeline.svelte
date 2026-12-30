@@ -204,6 +204,9 @@
                     {/each}
 
                     <div class="spans">
+                        {#each Array.from({ length: lane.rows }, (_, i) => i) as row (row)}
+                            <span class="cable" style:--row={row}></span>
+                        {/each}
                         {#each lane.spans as span, i (span.key)}
                             <a
                                 class="span"
@@ -309,9 +312,50 @@
     }
 
     .track {
+        margin-right: 5px;
         position: relative;
         height: calc(var(--rows) * 1rem + 1.25rem);
         border-top: var(--wg-border-width) solid var(--wg-border);
+    }
+
+    /*
+     * The gate at "now". Each lane's cable runs into it, the picture the
+     * sign-in page draws; a connection is the solid stretch of a cable.
+     */
+    .track::after {
+        content: "";
+        position: absolute;
+        top: -1px;
+        bottom: 0;
+        left: 100%;
+        width: 5px;
+        background: var(--wg-on-surface);
+    }
+
+    .lane:first-child .track::after {
+        border-radius: 3px 3px 0 0;
+    }
+
+    .lane:nth-last-child(2) .track::after {
+        border-radius: 0 0 3px 3px;
+    }
+
+    .lane:only-of-type .track::after,
+    .lane:first-child:nth-last-child(2) .track::after {
+        border-radius: 3px;
+    }
+
+    .cable {
+        position: absolute;
+        top: calc(var(--row) * 1rem + 0.5rem - 1px);
+        right: 0;
+        left: 0;
+        height: 2px;
+        background: linear-gradient(
+            to right,
+            transparent,
+            color-mix(in srgb, var(--proto) 55%, transparent)
+        );
     }
 
     .gridline {
@@ -411,6 +455,7 @@
     }
 
     .scale {
+        margin-right: 5px;
         position: relative;
         height: 1.5rem;
         border-top: var(--wg-border-width) solid var(--wg-border-strong);

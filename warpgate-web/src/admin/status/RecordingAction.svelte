@@ -80,7 +80,11 @@
             if (status.recording.kind === RecordingKind.Traffic) {
                 return captureUrl ? 'Download' : 'Capture'
             }
-            return 'View log'
+            // An HTTP session's log fills in while the user works
+            return status.recording.kind === RecordingKind.Http &&
+                status.recording.state === RecordingState.Live
+                ? 'Watch live'
+                : 'View log'
         }
         return ''
     })
@@ -116,7 +120,10 @@
               : status.kind === 'other' &&
                   status.recording.kind === RecordingKind.Traffic
                 ? 'Open the traffic capture'
-                : 'Read the API log',
+                : status.kind === 'other' &&
+                    status.recording.kind === RecordingKind.Http
+                  ? 'Read what the user did on this target'
+                  : 'Read the API log',
     )
 
     function keepToItself(event: Event) {
@@ -212,14 +219,13 @@
 
     .action-primary {
         border-color: transparent;
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
         font-weight: 600;
     }
 
     .action-primary:hover {
-        background: var(--wg-primary-container);
-        color: var(--wg-on-primary-container);
+        background: var(--wg-action-hover);
     }
 
     .action:focus-visible {
@@ -233,7 +239,7 @@
         height: 7px;
         border-radius: var(--wg-radius-full);
         background: var(--wg-secondary);
-        box-shadow: 0 0 0 2px var(--wg-on-primary);
+        box-shadow: 0 0 0 2px var(--wg-on-action);
         animation: live-pulse 1.6s var(--wg-easing) infinite;
     }
 

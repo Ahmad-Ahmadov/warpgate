@@ -88,8 +88,10 @@ fn report_of(ctx: SendDataIndicationCtx<'_>) -> Option<LogonReport> {
         ShareDataPdu::SaveSessionInfo(info) => Some(match info.info_data {
             InfoData::LogonInfoV1(LogonInfoVersion1 { logon_info })
             | InfoData::LogonInfoV2(LogonInfoVersion2 { logon_info }) => LogonReport::Named {
-                domain: clean(&logon_info.domain_name),
-                username: clean(&logon_info.user_name),
+                // A name that is not valid UTF-16 gets replacement characters, so it matches
+                // no account a user may use.
+                domain: clean(&logon_info.domain_name.to_native_lossy()),
+                username: clean(&logon_info.user_name.to_native_lossy()),
                 session_id: logon_info.session_id,
             },
             InfoData::PlainNotify => LogonReport::Unnamed,

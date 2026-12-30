@@ -434,6 +434,7 @@ mod tests {
                 tls: Tls::default(),
                 headers: Default::default(),
                 external_host: None,
+                redirect_hosts: None,
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,

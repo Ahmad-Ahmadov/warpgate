@@ -3,19 +3,19 @@
 //! channel only becomes writable ([`ChannelState::Open`]) through
 //! [`ChannelRegistry::accept_client_open`] or
 //! [`ChannelRegistry::confirm_server_open`], which return the events deferred
-//! while the open was in flight. The backing map and the client's open handle
+//! while the open was in flight. The backing map and the client's open request
 //! are private to this module, so session code cannot create half-registered
 //! channels or confirm an open to the client without making the channel
 //! writable
 
 use std::collections::HashMap;
 
-use russh::ChannelOpenFailure;
-use russh::server::ChannelOpenHandle;
-use tokio::sync::OwnedSemaphorePermit;
+use russh::server::Msg;
+use russh::{ChannelOpenFailure, ChannelWriteHalf};
 use uuid::Uuid;
 use warpgate_core::recordings::ConnectionRecorder;
 
+use super::russh_handler::ClientOpenRequest;
 use super::session::TrafficRecording;
 use crate::RCEvent;
 use crate::channel_audit::ChannelAudit;
@@ -31,11 +31,11 @@ enum ChannelState {
     /// Server-initiated channels (forwarded-tcpip, forwarded-streamlocal) also
     /// accumulate resources here while the client's confirmation is in flight.
     ///
-    /// Each event keeps its outbound slot. The client controls when the open
+    /// Output events keep their permits. The client controls when the open
     /// resolves and the target controls how much it sends until then, so the
-    /// slots are the only bound on this queue
+    /// channel's output budget is what bounds this queue
     Opening {
-        deferred: Vec<DeferredEvent>,
+        deferred: Vec<RCEvent>,
         open: PendingOpen,
     },
     /// Confirmed open on both sides. `pty` marks channels that had a PTY
@@ -68,15 +68,12 @@ impl PendingOpen {
 }
 
 struct ClientOpen {
-    /// Dropping the handle refuses the open, so removing the channel is
+    /// Dropping the request refuses the open, so removing the channel is
     /// enough to refuse the client
-    handle: ChannelOpenHandle,
+    request: ClientOpenRequest,
     /// Set for port forwards. The recording starts when the target accepts
     recording: Option<TrafficRecording>,
 }
-
-/// A deferred target-side event and its outbound slot
-pub type DeferredEvent = (RCEvent, Option<OwnedSemaphorePermit>);
 
 /// All per-channel resources. Living in one struct per channel (rather than
 /// parallel per-resource maps) means they can't fall out of sync as channels
@@ -167,15 +164,10 @@ impl Channel {
 
     /// Queue `event` until the open is confirmed, or hand it back if the
     /// channel is already open and the event should be handled normally.
-    /// `slot` is not called if the event is handed back.
-    pub fn try_defer(
-        &mut self,
-        event: RCEvent,
-        slot: impl FnOnce() -> Option<OwnedSemaphorePermit>,
-    ) -> Result<(), RCEvent> {
+    pub fn try_defer(&mut self, event: RCEvent) -> Result<(), RCEvent> {
         match &mut self.state {
             ChannelState::Opening { deferred, .. } => {
-                deferred.push((event, slot()));
+                deferred.push(event);
                 Ok(())
             }
             ChannelState::Open { .. } => Err(event),
@@ -210,7 +202,7 @@ impl Channel {
     fn open<T>(
         &mut self,
         resolves: impl FnOnce(PendingOpen) -> Result<T, PendingOpen>,
-    ) -> Option<(T, Vec<DeferredEvent>)> {
+    ) -> Option<(T, Vec<RCEvent>)> {
         match std::mem::replace(&mut self.state, ChannelState::Open { pty: false }) {
             ChannelState::Opening { deferred, open } => match resolves(open) {
                 Ok(resolved) => Some((resolved, deferred)),
@@ -245,11 +237,11 @@ impl ChannelRegistry {
         &mut self,
         server_id: ServerChannelId,
         session: bool,
-        handle: ChannelOpenHandle,
+        request: ClientOpenRequest,
         recording: Option<TrafficRecording>,
     ) -> Uuid {
         let uuid = Uuid::new_v4();
-        let open = PendingOpen::Client(Box::new(ClientOpen { handle, recording }));
+        let open = PendingOpen::Client(Box::new(ClientOpen { request, recording }));
         self.channels
             .insert(uuid, Channel::new(uuid, Some(server_id), session, open));
         uuid
@@ -274,9 +266,10 @@ impl ChannelRegistry {
         }
     }
 
-    /// Confirm the open to the client and return the target events deferred
-    /// on the channel. The confirmation is queued before this returns, so
-    /// the replayed events cannot reach the client ahead of it (#2328).
+    /// Confirm the open to the client and return the channel's write half and
+    /// the target events deferred on it. The confirmation is queued before
+    /// this returns, so what is written next cannot reach the client ahead of
+    /// it (#2328).
     ///
     /// `None` means the client got no confirmation. Either the channel was
     /// closed while the open was in flight, or its recording was never taken.
@@ -286,7 +279,7 @@ impl ChannelRegistry {
         &mut self,
         id: Uuid,
         traffic_recorder: Option<ConnectionRecorder>,
-    ) -> Option<Vec<DeferredEvent>> {
+    ) -> Option<(ChannelWriteHalf<Msg>, Vec<RCEvent>)> {
         let channel = self.channels.get_mut(&id)?;
         let (open, deferred) = channel.open(PendingOpen::client)?;
         if open.recording.is_some() {
@@ -294,9 +287,10 @@ impl ChannelRegistry {
             self.channels.remove(&id);
             return None;
         }
-        open.handle.accept().await;
+        let ClientOpenRequest { reply, writer } = open.request;
+        reply.accept().await;
         channel.traffic_recorder = traffic_recorder;
-        Some(deferred)
+        Some((writer, deferred))
     }
 
     /// Does nothing unless the channel is waiting for the target's answer
@@ -309,7 +303,7 @@ impl ChannelRegistry {
             return;
         };
         self.channels.remove(&id);
-        open.handle.reject(reason).await;
+        open.request.reply.reject(reason).await;
     }
 
     /// The client accepted the target's open as channel `server_id`. Returns
@@ -324,7 +318,7 @@ impl ChannelRegistry {
         &mut self,
         id: Uuid,
         server_id: ServerChannelId,
-    ) -> Option<Vec<DeferredEvent>> {
+    ) -> Option<Vec<RCEvent>> {
         let channel = self.channels.get_mut(&id)?;
         let ((), deferred) = channel.open(PendingOpen::server)?;
         channel.server_id = Some(server_id);
@@ -377,6 +371,7 @@ impl ChannelRegistry {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use russh::ChannelId;
     use russh::keys::ssh_encoding::{Decode, Decoder};
     use tokio::sync::Semaphore;
@@ -390,22 +385,23 @@ mod tests {
     }
 
     #[test]
-    fn deferred_events_hold_their_slots_until_the_open_resolves() {
-        let slots = Arc::new(Semaphore::new(2));
-        let take = || slots.clone().try_acquire_owned().ok();
+    fn deferred_output_holds_its_budget_until_the_open_resolves() {
+        let budget = Arc::new(Semaphore::new(2));
+        let output =
+            |id| RCEvent::Output(id, Bytes::new(), budget.clone().try_acquire_owned().ok());
         let mut channels = ChannelRegistry::new();
 
-        // Confirming returns the slots with the events
+        // Confirming returns the events with their permits
         let id = Uuid::new_v4();
         channels.begin_server_open(id);
         let channel = channels.get_mut(&id).unwrap();
-        assert!(channel.try_defer(RCEvent::Eof(id), take).is_ok());
-        assert!(channel.try_defer(RCEvent::Eof(id), take).is_ok());
-        assert_eq!(slots.available_permits(), 0);
+        assert!(channel.try_defer(output(id)).is_ok());
+        assert!(channel.try_defer(output(id)).is_ok());
+        assert_eq!(budget.available_permits(), 0);
         assert_eq!(channels.pending_server_opens(), 1);
         let deferred = channels.confirm_server_open(id, client_id(1)).unwrap();
-        assert!(deferred.iter().all(|(_, slot)| slot.is_some()));
-        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(deferred.len(), 2);
+        assert_eq!(budget.available_permits(), 0);
         assert_eq!(channels.pending_server_opens(), 0);
         assert_eq!(channels.uuid_for(client_id(1)), Some(id));
         drop(deferred);
@@ -414,18 +410,18 @@ mod tests {
         assert!(channels.confirm_server_open(id, client_id(2)).is_none());
         assert_eq!(channels.uuid_for(client_id(1)), Some(id));
 
-        // An open channel takes no slot
+        // An open channel hands the event back
         let channel = channels.get_mut(&id).unwrap();
-        assert!(channel.try_defer(RCEvent::Eof(id), take).is_err());
-        assert_eq!(slots.available_permits(), 2);
+        assert!(channel.try_defer(RCEvent::Eof(id)).is_err());
+        assert_eq!(budget.available_permits(), 2);
 
-        // Closing an unconfirmed channel frees its slots
+        // Closing an unconfirmed channel frees what was held
         let id = Uuid::new_v4();
         channels.begin_server_open(id);
         let channel = channels.get_mut(&id).unwrap();
-        assert!(channel.try_defer(RCEvent::Eof(id), take).is_ok());
-        assert_eq!(slots.available_permits(), 1);
+        assert!(channel.try_defer(output(id)).is_ok());
+        assert_eq!(budget.available_permits(), 1);
         channels.close(id);
-        assert_eq!(slots.available_permits(), 2);
+        assert_eq!(budget.available_permits(), 2);
     }
 }

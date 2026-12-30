@@ -347,7 +347,7 @@ fn relevance(recording: &RecordingSnapshot) -> (bool, u8, u8, OffsetDateTime) {
         RecordingKind::Desktop => 0,
         RecordingKind::Terminal if is_interactive(&recording.metadata) => 1,
         RecordingKind::Terminal => 2,
-        RecordingKind::Kubernetes => 3,
+        RecordingKind::Kubernetes | RecordingKind::Http => 3,
         RecordingKind::Traffic => 4,
     };
     (!replayable, state, kind, recording.started)

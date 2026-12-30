@@ -48,6 +48,9 @@
         modeLabel,
         POLICY_TEMPLATES,
         policyScope,
+        posixShellNeed,
+        targetNames,
+        targetsWithoutPosixShell,
     } from './commandControl'
     import ControlReport from './ControlReport.svelte'
     import ControlTester from './ControlTester.svelte'
@@ -230,6 +233,33 @@
     )
     const canSave = $derived(
         !!name.trim() && !scopeProblem && !rulesProblem && !saving,
+    )
+
+    /**
+     * Targets the rules would shut out for want of a POSIX shell. Saving is not
+     * held back: the target can be marked afterwards.
+     */
+    function lockout(
+        rules: SshControlRules,
+        scope: { targetId?: string; targetGroupId?: string },
+    ) {
+        const need = posixShellNeed(rules)
+        if (!need) {
+            return undefined
+        }
+        const affected = targetsWithoutPosixShell(scope, targets)
+        return affected.length
+            ? {
+                  ...need,
+                  names: targetNames(affected),
+                  only: affected.length === 1 ? affected[0] : undefined,
+              }
+            : undefined
+    }
+    const editorLockout = $derived(
+        isDatabase || scopeProblem
+            ? undefined
+            : lockout(ssh, { targetId, targetGroupId }),
     )
 
     async function save() {
@@ -453,7 +483,22 @@
                                 {/each}
                             </ul>
                         </td>
-                        <td class="rules">{policy.summary}</td>
+                        <td class="rules">
+                            {policy.summary}
+                            {#if policy.enabled && policy.ssh}
+                                {@const shut = lockout(policy.ssh, policy)}
+                                {#if shut}
+                                    <p class="problem">
+                                        {policy.mode ===
+                                        ControlPolicyMode.Monitor
+                                            ? 'Would refuse'
+                                            : 'Refuses'}
+                                        {shut.refused} on {shut.names}: no POSIX
+                                        shell is marked there.
+                                    </p>
+                                {/if}
+                            {/if}
+                        </td>
                         <td>
                             {#if !policy.enabled}
                                 <Badge>Off</Badge>
@@ -662,6 +707,25 @@
             {/key}
             {#if rulesProblem}
                 <p class="problem" role="alert">{rulesProblem}</p>
+            {/if}
+            {#if editorLockout}
+                <Callout
+                    tone="danger"
+                    assertive={false}
+                    title="This would refuse {editorLockout.refused} on {editorLockout.names}"
+                >
+                    {editorLockout.only ? 'The target is' : 'These targets are'}
+                    not marked as having a POSIX shell. If the account there runs
+                    sh, bash or zsh, switch on “POSIX shell” in
+                    {#if editorLockout.only}
+                        <a href="#/config/targets/{editorLockout.only.id}"
+                            >the target’s options</a
+                        >.
+                    {:else}
+                        each target’s options.
+                    {/if}
+                    Otherwise {editorLockout.otherwise}.
+                </Callout>
             {/if}
         </section>
 

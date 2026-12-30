@@ -24,7 +24,7 @@ use warpgate_common::{ListenEndpoint, Protocol, SecretResolver, TargetRdpOptions
 use warpgate_core::rdp_account::{AuthorizedSignIn, stored_logon_identity};
 use warpgate_core::{
     AdmittedTarget, DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles, DesktopEvent,
-    DesktopInput, DesktopState, LogonState, ProtocolServer, Services,
+    DesktopInput, DesktopState, DesktopViewport, LogonState, ProtocolServer, Services,
 };
 use warpgate_tls::TlsCertificateAndPrivateKey;
 
@@ -89,11 +89,11 @@ impl std::fmt::Debug for RdpProtocolServer {
 /// Only accounts Access Control authorized for the user on this target get that far.
 pub fn connect(
     admitted: AdmittedTarget<TargetRdpOptions>,
-    size: (u16, u16),
+    viewport: DesktopViewport,
     secrets: Arc<dyn SecretResolver>,
     sign_in: AuthorizedSignIn,
 ) -> Result<DesktopClientHandles, WarpgateError> {
-    connect_with_keyboard_layout(admitted, size, secrets, 0, sign_in)
+    connect_with_keyboard_layout(admitted, viewport, secrets, 0, sign_in)
 }
 
 /// [`connect`], telling the target the viewer's keyboard layout: a Windows KLID such as
@@ -102,7 +102,7 @@ pub fn connect(
 /// layout the target is told types what its keycaps say, as over a direct connection.
 pub fn connect_with_keyboard_layout(
     admitted: AdmittedTarget<TargetRdpOptions>,
-    size: (u16, u16),
+    viewport: DesktopViewport,
     secrets: Arc<dyn SecretResolver>,
     keyboard_layout: u32,
     sign_in: AuthorizedSignIn,
@@ -170,7 +170,7 @@ pub fn connect_with_keyboard_layout(
         async move {
             if let Err(error) = client::run(
                 options,
-                size,
+                viewport,
                 keyboard_layout,
                 event_tx.clone(),
                 input_rx,

@@ -375,6 +375,49 @@ class Test:
             assert (client.returncode, stdout) == (126, b"/bin/sh\n"), stderr
             assert policy.name.encode() in stderr, stderr
 
+    def test_the_restricted_shell_moves_only_into_listed_directories(
+        self,
+        processes: ProcessManager,
+        timeout,
+        ssh_server,
+        wg_c_ed25519_pubkey,
+        shared_wg: WarpgateProcess,
+    ):
+        url = f"https://localhost:{shared_wg.http_port}"
+        user, target = _setup(processes, shared_wg, wg_c_ed25519_pubkey, ssh_server)
+        with admin_client(url) as api:
+            rules = _rules(
+                console=True,
+                console_directories=["/usr"],
+                exec=_commands("pwd"),
+            )
+            policy = _policy(api, rules, user_id=user.id)
+
+            client = processes.start_ssh_client(
+                f"{user.username}:{target.name}@localhost",
+                "-p",
+                str(shared_wg.ssh_port),
+                "-T",
+                *common_args,
+                password="123",
+                stderr=subprocess.PIPE,
+            )
+            # `..` and a path outside are refused, and nothing has moved.
+            stdout, stderr = client.communicate(
+                b"cd /usr/share\npwd\ncd /etc\ncd ../..\npwd\ncd\ncd -\npwd\nexit\n",
+                timeout=timeout,
+            )
+            assert (client.returncode, stdout) == (0, b"/usr/share\n" * 3), stderr
+            assert policy.name.encode() in stderr, stderr
+            entries = _audited(
+                api,
+                2,
+                _type="CommandControlRefused1",
+                policy_name=policy.name,
+                request="cd",
+            )
+            assert len(entries) == 2
+
     def test_a_command_has_to_be_allowed_by_every_policy(
         self,
         processes: ProcessManager,

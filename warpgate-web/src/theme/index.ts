@@ -4,6 +4,9 @@ import './fonts.css'
 // block to its component and these classes are used across 25 files.
 // Both entry points import this module, so both bundles get it.
 import '../ui/compat.css'
+// Global for the same reason. Imported screen by screen, a page that forgot
+// it was styled only if another screen had loaded it first.
+import '../ui/layout.css'
 
 import { get, writable } from 'svelte/store'
 

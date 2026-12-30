@@ -268,9 +268,15 @@ pub fn endpoint_auth<E: Endpoint + 'static>(e: E) -> impl Endpoint<Output = E::O
 pub fn page_auth<E: Endpoint + 'static>(e: E) -> impl Endpoint {
     e.around(|ep, req| async move {
         let err_resp = gateway_redirect(&req).into_response();
-        Ok(_inner_auth(ep, req)
-            .await?
-            .map_or(err_resp, IntoResponse::into_response))
+        let method = req.method().clone();
+        let uri = req.original_uri().clone();
+        Ok(_inner_auth(ep, req).await?.map_or_else(
+            || {
+                tracing::debug!(%method, path = %uri.path(), "Not signed in");
+                err_resp
+            },
+            IntoResponse::into_response,
+        ))
     })
 }
 

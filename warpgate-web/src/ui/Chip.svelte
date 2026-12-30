@@ -123,9 +123,9 @@
     }
 
     .wg-chip-selected {
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
-        border-color: var(--wg-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
+        border-color: var(--wg-action);
     }
 
     .wg-chip-selectable:focus-visible,

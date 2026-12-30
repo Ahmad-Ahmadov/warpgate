@@ -244,8 +244,8 @@
                     <StatusMarker kind="live" bare />
                 {/if}
             </td>
-            <td class="wg-mono">{userOf(session)}</td>
-            <td class="wg-mono">{targetsOf(session)}</td>
+            <td class="wg-mono who">{userOf(session)}</td>
+            <td class="wg-mono what">{targetsOf(session)}</td>
             <td><ProtocolLabel protocol={session.protocol} /></td>
             <td class="wg-mono">{session.remoteAddress ?? '—'}</td>
             <td><RelativeDate date={session.started} /></td>
@@ -330,6 +330,15 @@
 
     .num {
         text-align: right;
+    }
+
+    /* A name does not break at its hyphen; a list of targets may still wrap. */
+    .who {
+        white-space: nowrap;
+    }
+
+    .what {
+        min-width: 11rem;
     }
 
     @media (max-width: 640px) {

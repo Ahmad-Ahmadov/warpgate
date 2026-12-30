@@ -1,6 +1,10 @@
 import { api } from 'gateway/lib/api'
 import { mount } from 'svelte'
 import EmbeddedUI from './EmbeddedUI.svelte'
+import { keepOnWarpgate } from './keepOnWarpgate'
+
+// First, so that nothing below can keep it from being set up
+keepOnWarpgate()
 
 // When proxying a non-secure HTTP target through Warpgate, if
 // its internal JS tries to establish a WebSocket connection

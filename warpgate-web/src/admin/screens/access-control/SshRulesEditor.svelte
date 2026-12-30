@@ -4,6 +4,7 @@
      * listed is refused, so the form reads as a list of permissions.
      */
     import { type SshControlRules, SshExecMode } from 'admin/lib/api'
+    import Button from 'ui/Button.svelte'
     import Callout from 'ui/Callout.svelte'
     import Select from 'ui/Select.svelte'
     import Textarea from 'ui/Textarea.svelte'
@@ -26,6 +27,7 @@
     let denied = $state(listToLines(rules.exec.denied))
     let deniedPrograms = $state(listToLines(rules.exec.deniedPrograms))
     let env = $state(listToLines(rules.env))
+    let directories = $state(listToLines(rules.consoleDirectories))
     let sftpPaths = $state(listToLines(rules.sftpPaths))
     let sftpDenied = $state(listToLines(rules.sftpDeniedPaths))
 
@@ -48,6 +50,8 @@
             rules.exec.sudo = false
         }
         rules.env = linesToList(env)
+        // Only the restricted shell has a `cd` to limit.
+        rules.consoleDirectories = rules.console ? linesToList(directories) : []
     })
 
     // Limits are only saved while there is file transfer to hold to them.
@@ -75,6 +79,28 @@
               ])
             : [],
     )
+    /**
+     * Denied commands of one word. Each refuses the program only when nothing
+     * follows it, which is rarely what was meant.
+     */
+    const bareDenied = $derived(
+        rules.exec.mode === SshExecMode.None
+            ? []
+            : linesToList(denied).filter(entry => !/\s/.test(entry)),
+    )
+    function denyAsPrograms() {
+        const moved = new Set(bareDenied)
+        const programs = bareDenied
+            .map(entry => entry.slice(entry.lastIndexOf('/') + 1))
+            .filter(program => program !== '')
+        deniedPrograms = listToLines([
+            ...new Set([...linesToList(deniedPrograms), ...programs]),
+        ])
+        denied = listToLines(
+            linesToList(denied).filter(entry => !moved.has(entry)),
+        )
+    }
+
     /** Some rule is about words and operators, so commands have to be read. */
     const reads = $derived(
         (rules.exec.mode === SshExecMode.List &&
@@ -155,18 +181,30 @@
             A shell runs anything that is typed into it. The command rules below
             only limit commands run on their own, like
             <code>ssh host command</code>.
+            {#if rules.exec.denied?.length || rules.exec.deniedPrograms?.length}
+                What you deny below can still be typed in the shell. To check
+                what is typed, switch this off and turn on the restricted shell.
+            {/if}
         </Callout>
     {:else}
         <Toggle
-            label="Restricted console"
+            label="Restricted shell"
             checked={rules.console ?? false}
             onchange={value => (rules.console = value)}
-            hint="Offered in place of a shell, also in the web terminal: a prompt that runs the commands allowed below, one at a time."
+            hint="Offered in place of a shell, also in the web terminal. Warpgate shows the prompt, checks each line against the commands below and runs it on its own. help and Tab show people what is allowed, so keep passwords out of the commands listed."
         />
-        {#if !rules.console}
+        {#if rules.console}
+            <Textarea
+                label="Directories cd may move into"
+                rows={2}
+                bind:value={directories}
+                placeholder={'/var/log\n/srv/app'}
+                hint="One absolute path per line, with everything under it; / is anywhere. Leave empty to keep every command in the home directory. Relative paths in allowed commands then apply in these too. Needs “POSIX shell” on the target."
+            />
+        {:else}
             <p class="hint">
-                Without a shell or a console, the people covered cannot use the
-                web terminal.
+                Without a shell of either kind, the people covered cannot use
+                the web terminal.
             </p>
         {/if}
     {/if}
@@ -254,8 +292,22 @@
             label="Denied commands"
             rows={2}
             bind:value={denied}
-            hint="One command per line. On a target with a POSIX shell, writing it differently is refused too."
+            hint="Whole command lines, one per line: “systemctl stop nginx” refuses that line, not “systemctl stop sshd”. On a target with a POSIX shell, writing it differently is refused too."
         />
+        {#if bareDenied.length}
+            <Callout tone="warning">
+                As a denied command, <code>{bareDenied[0]}</code> refuses only
+                that word alone: <code>{bareDenied[0]} -f file</code> still runs.
+                To refuse every use of
+                <code>{bareDenied.join(', ')}</code>, deny
+                {bareDenied.length === 1 ? 'it as a program' : 'them as programs'}.
+                {#snippet actions()}
+                    <Button size="compact" onclick={denyAsPrograms}>
+                        Move to denied programs
+                    </Button>
+                {/snippet}
+            </Callout>
+        {/if}
         <Textarea
             label="Denied programs"
             rows={2}

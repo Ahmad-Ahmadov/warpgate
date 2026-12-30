@@ -246,18 +246,14 @@
             {/if}
 
             <div class="d-flex gap-2 mt-5">
-                <Button
-                    type="button"
-                    class="btn btn-secondary"
-                    click={testConnection}
-                >
+                <Button type="button" click={testConnection}>
                     Test connection
                 </Button>
-                <Button type="button" class="btn btn-info" click={importUsers}>
+                <Button type="button" click={importUsers}>
                     Import users
                 </Button>
                 <div class="me-auto"></div>
-                <Button type="button" class="btn btn-primary" click={save}>
+                <Button type="button" variant="primary" click={save}>
                     Save
                 </Button>
                 <Button

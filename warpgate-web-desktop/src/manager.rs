@@ -15,15 +15,15 @@ use warpgate_core::rdp_account::{
 };
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
-    AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, Services,
-    TargetAuthorization,
+    AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, DesktopViewport,
+    Services, TargetAuthorization,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
     ClientManager, register_provisional_web_client_session, run_web_client_lifecycle,
 };
 
-use crate::dirty::DirtyTracker;
+use crate::dirty::{DirtyTracker, SETTLE};
 use crate::protocol::{ServerMessage, SignInRequest, phase_for};
 use crate::session::{DesktopBackend, WebDesktopSession};
 
@@ -61,7 +61,7 @@ impl WebDesktopClientManager {
         services: &Services,
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
-        size: Option<(u16, u16)>,
+        viewport: Option<DesktopViewport>,
         sign_in: Option<SignInPlan>,
     ) -> Result<UserSessionId, WarpgateError> {
         let user_id = authorization.user_info().id;
@@ -99,7 +99,7 @@ impl WebDesktopClientManager {
                 session,
                 authorization,
                 remote_address,
-                size,
+                viewport,
                 sign_in,
                 self.0.clone(),
                 services.clone(),
@@ -117,7 +117,7 @@ async fn run_session(
     session: Arc<WebDesktopSession>,
     authorization: TargetAuthorization,
     remote_address: Option<SocketAddr>,
-    size: Option<(u16, u16)>,
+    viewport: Option<DesktopViewport>,
     sign_in: Option<SignInPlan>,
     registry: ClientManager<WebDesktopSession>,
     services: Services,
@@ -143,7 +143,7 @@ async fn run_session(
                 }),
             };
             let (handles, recorder, encode_jpeg) =
-                connect(session_ref, services_ref, admitted, size, sign_in)
+                connect(session_ref, services_ref, admitted, viewport, sign_in)
                     .await
                     .map_err(|e| Arc::new(DesktopConnectionError::from(e)))?;
             relay_events(session_ref, handles, recorder, encode_jpeg).await
@@ -244,7 +244,7 @@ async fn connect(
     session: &WebDesktopSession,
     services: &Services,
     admitted: AdmittedTarget,
-    size: Option<(u16, u16)>,
+    viewport: Option<DesktopViewport>,
     sign_in: Option<AuthorizedSignIn>,
 ) -> Result<(DesktopClientHandles, Option<Arc<DesktopRecorder>>, bool), WarpgateError> {
     let target_session_id = admitted.id();
@@ -264,9 +264,10 @@ async fn connect(
         TargetKind::Rdp => {
             // Connect at the viewer's measured size when known, so the desktop fits the
             // browser from the first frame; the DVC resize path handles later changes.
+            let (width, height) = warpgate_protocol_rdp::DEFAULT_SIZE;
             let handles = warpgate_protocol_rdp::connect(
                 admitted.narrow()?,
-                size.unwrap_or(warpgate_protocol_rdp::DEFAULT_SIZE),
+                viewport.unwrap_or(DesktopViewport::unscaled(width, height)),
                 services.secret_backends.clone(),
                 sign_in.ok_or(WarpgateError::InconsistentState(
                     "an RDP session without a decided sign-in".into(),
@@ -321,6 +322,9 @@ async fn emit(
             (DesktopEvent::JpegImage { rect, data }, Some(raw)) => {
                 recorder.write_jpeg_with_raw(*rect, data, raw).await
             }
+            (DesktopEvent::PngImage { rect, data }, Some(raw)) => {
+                recorder.write_png_with_raw(*rect, data, raw).await
+            }
             _ => recorder.write_event(&event).await,
         };
         if let Err(error) = result {
@@ -363,6 +367,14 @@ fn prepare(
     }
 }
 
+/// Sleep until `due`, or for ever when there is nothing to wake up for.
+async fn sleep_until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn relay_events(
     session: &WebDesktopSession,
     handles: DesktopClientHandles,
@@ -375,26 +387,23 @@ async fn relay_events(
         ..
     } = handles;
     session.forward_cancellation(abort_tx);
-    // Only the JPEG path loses detail, so only it has anything to refine.
+    // Only the re-encoding path loses detail, so only it has anything to refine.
     let mut dirty = DirtyTracker::new();
     // Events between receipt and emission. Composited immediately, JPEG-encoded
     // concurrently, emitted strictly in arrival order.
     let mut pipeline: FuturesOrdered<_> = FuturesOrdered::new();
     let mut backend_done = false;
     let mut final_result: Result<(), Arc<DesktopConnectionError>> = Ok(());
+    // Set when a viewer that lost frames is keeping up again and is owed the picture.
+    let mut repair_due = None;
     loop {
         if backend_done && pipeline.is_empty() {
             break;
         }
         // No pending regions means nothing to wake up for; park on the far future
         // rather than spinning, and let an incoming event arm the timer.
-        let next_due = dirty.next_due();
-        let refine = async {
-            match next_due {
-                Some(due) => tokio::time::sleep_until(due.into()).await,
-                None => std::future::pending().await,
-            }
-        };
+        let refine = sleep_until_due(dirty.next_due());
+        let repair = sleep_until_due(repair_due);
 
         tokio::select! {
             event = event_rx.recv(), if !backend_done && pipeline.len() < MAX_PIPELINED_EVENTS => {
@@ -436,6 +445,18 @@ async fn relay_events(
                     } else {
                         debug!(?rect, "Settled region no longer refinable");
                     }
+                }
+            }
+            // Waiting a moment, and keeping the first deadline, sends at most one a second.
+            () = session.wait_caught_up() => {
+                repair_due.get_or_insert_with(|| Instant::now() + SETTLE);
+            }
+            // Gated like a refinement, for the same reason. Sent to the viewer alone, as
+            // the recorder missed nothing, and never shed, so it cannot call for another.
+            () = repair, if pipeline.is_empty() => {
+                repair_due = None;
+                if let Some(keyframe) = session.keyframe().await {
+                    session.push(keyframe).await;
                 }
             }
         }

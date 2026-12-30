@@ -150,7 +150,8 @@ impl SharedSessionStorage {
             .await?;
         for row in rows {
             if let Err(error) = self.remove_stored_row(&row.id, Some((now, max_age))).await {
-                error!(%error, id = %row.id, "Could not remove an expired browser session");
+                // The row's id is the cookie's value, so it isn't logged
+                error!(%error, "Could not remove an expired browser session");
             }
         }
         Ok(())

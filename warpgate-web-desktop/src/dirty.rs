@@ -1,15 +1,17 @@
 //! Dirty rect tracker for progressive encoding in RDP web client
 //!
-//! Protocol: changes go out as JPEG immediately and mark their respective
-//! rects as dirty. Once a dirty rect has settled for a while, it (merged with other
-//! settled neighbours) gets sent as PNG.
+//! Protocol: changes that do not go out losslessly go out as JPEG immediately and mark
+//! their respective rects as dirty. Once a dirty rect has settled for a while, it (merged
+//! with other settled neighbours) gets sent as PNG.
 
 use std::time::{Duration, Instant};
 
 use warpgate_core::DesktopRect;
 
-/// How to wakt until a PNG retransmit
-pub const SETTLE: Duration = Duration::from_secs(5);
+/// How long a region has to be quiet before it is sent again losslessly: long enough that
+/// video and scrolling are not sent twice, short enough that a picture that stopped moving
+/// is exact by the time it is looked at.
+pub const SETTLE: Duration = Duration::from_secs(1);
 
 /// Tile size px
 const TILE: u16 = 64;
@@ -198,9 +200,9 @@ mod tests {
         let (mut t, t0) = tracker();
         t.touch(rect(0, 0, 1280, 768), t0);
 
-        // Clock repaints every second, well inside the settle window.
+        // A clock that repaints well inside the settle window.
         for tick in 1..=4 {
-            t.touch(rect(1200, 730, 60, 20), t0 + Duration::from_secs(tick));
+            t.touch(rect(1200, 730, 60, 20), t0 + SETTLE * tick / 5);
         }
 
         let settled = t.take_settled(t0 + SETTLE);
@@ -220,15 +222,15 @@ mod tests {
     fn an_overlapping_update_resets_only_the_tiles_it_touches() {
         let (mut t, t0) = tracker();
         t.touch(rect(0, 0, 256, 64), t0);
-        t.touch(rect(0, 0, 64, 64), t0 + Duration::from_secs(4));
+        t.touch(rect(0, 0, 64, 64), t0 + SETTLE * 4 / 5);
 
         // The untouched remainder settles on the original schedule...
         let first = t.take_settled(t0 + SETTLE);
         assert!(covers(&first, 128, 0));
         assert!(!covers(&first, 0, 0));
 
-        // ...and the re-touched tile settles 4s later.
-        let second = t.take_settled(t0 + Duration::from_secs(9));
+        // ...and the re-touched tile settles after its own quiet period.
+        let second = t.take_settled(t0 + SETTLE * 9 / 5);
         assert!(covers(&second, 0, 0));
     }
 
@@ -236,11 +238,11 @@ mod tests {
     fn disjoint_areas_settle_independently() {
         let (mut t, t0) = tracker();
         t.touch(rect(0, 0, 64, 64), t0);
-        t.touch(rect(640, 384, 64, 64), t0 + Duration::from_secs(2));
+        t.touch(rect(640, 384, 64, 64), t0 + SETTLE * 2 / 5);
 
         assert_eq!(t.take_settled(t0 + SETTLE), vec![rect(0, 0, 64, 64)]);
         assert_eq!(
-            t.take_settled(t0 + Duration::from_secs(7)),
+            t.take_settled(t0 + SETTLE * 7 / 5),
             vec![rect(640, 384, 64, 64)]
         );
     }
@@ -251,11 +253,11 @@ mod tests {
         assert!(t.next_due().is_none());
 
         t.touch(rect(0, 0, 64, 64), t0);
-        t.touch(rect(640, 0, 64, 64), t0 + Duration::from_secs(3));
+        t.touch(rect(640, 0, 64, 64), t0 + SETTLE * 3 / 5);
         assert_eq!(t.next_due(), Some(t0 + SETTLE));
 
         t.take_settled(t0 + SETTLE);
-        assert_eq!(t.next_due(), Some(t0 + Duration::from_secs(3) + SETTLE));
+        assert_eq!(t.next_due(), Some(t0 + SETTLE * 3 / 5 + SETTLE));
     }
 
     /// A partial edge tile must report only the pixels that exist, or the refinement would

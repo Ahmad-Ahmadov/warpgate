@@ -4,8 +4,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use warpgate_core::rdp_account::{Zeroize as _, Zeroizing};
 use warpgate_core::{
-    DesktopEvent, DesktopInput, DesktopRect, DesktopState, MAX_CLIPBOARD_BYTES, Scancode,
-    truncate_clipboard_contents_in_place,
+    DesktopEvent, DesktopInput, DesktopRect, DesktopState, DesktopViewport, MAX_CLIPBOARD_BYTES,
+    Scancode, truncate_clipboard_contents_in_place,
 };
 use warpgate_web_clients_common::{LiveSessionPhase, SessionPhase};
 
@@ -58,9 +58,13 @@ pub enum ClientMessage {
         text: String,
     },
     Refresh,
+    /// The browser's desktop area in CSS pixels, and the screen pixels per CSS pixel in
+    /// percent.
     Resize {
         width: u16,
         height: u16,
+        #[serde(default)]
+        scale: Option<u16>,
     },
     /// The account to sign in to the target as and its password, answering a
     /// [`ServerMessage::SignIn`]. Never input: it goes to the sign-in waiting for it, never
@@ -145,7 +149,11 @@ impl From<ClientMessage> for Option<DesktopInput> {
                 DesktopInput::Clipboard(text)
             }
             ClientMessage::Refresh => DesktopInput::Refresh,
-            ClientMessage::Resize { width, height } => DesktopInput::Resize { width, height },
+            ClientMessage::Resize {
+                width,
+                height,
+                scale,
+            } => DesktopInput::Resize(DesktopViewport::from_browser(width, height, scale)),
             ClientMessage::SignIn { .. } => return None,
         })
     }

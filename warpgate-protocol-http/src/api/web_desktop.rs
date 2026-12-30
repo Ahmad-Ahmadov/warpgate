@@ -9,6 +9,7 @@ use poem_openapi::{Object, OpenApi};
 use tracing::warn;
 use warpgate_common::{TargetId, TargetOptions, UserSessionId, WarpgateError};
 use warpgate_common_http::logging::get_client_socket_addr;
+use warpgate_core::DesktopViewport;
 use warpgate_core::access_control::ConnectingUser;
 use warpgate_core::rdp_account::plan_sign_in;
 use warpgate_web_desktop::WebDesktopClientManager;
@@ -24,10 +25,13 @@ pub struct Api;
 #[derive(Object)]
 struct CreateWebDesktopSessionBody {
     target_id: TargetId,
-    /// Initial desktop resolution to request from the target, measured by the browser.
-    /// Both must be present to take effect; otherwise a default is used.
+    /// The browser's desktop area in CSS pixels, from which the initial desktop resolution
+    /// requested from the target follows. Both must be present to take effect; otherwise a
+    /// default is used.
     width: Option<u16>,
     height: Option<u16>,
+    /// Screen pixels per CSS pixel, in percent. 100 if not given.
+    scale: Option<u16>,
 }
 
 #[OpenApi]
@@ -49,6 +53,7 @@ impl Api {
             target_id,
             width,
             height,
+            scale,
         }) = body;
         let services = ctx.services();
         let manager = manager.0;
@@ -88,7 +93,9 @@ impl Api {
                     services,
                     authorization,
                     remote_address,
-                    width.zip(height),
+                    width
+                        .zip(height)
+                        .map(|(width, height)| DesktopViewport::from_browser(width, height, scale)),
                     sign_in,
                 )
                 .await

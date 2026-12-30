@@ -137,13 +137,13 @@
     }
 
     .wg-toggle[aria-checked="true"] {
-        background: var(--wg-primary);
-        border-color: var(--wg-primary);
+        background: var(--wg-action);
+        border-color: var(--wg-action);
     }
 
     .wg-toggle[aria-checked="true"] .wg-toggle-thumb {
         left: calc(100% - var(--thumb) - 2px);
-        background: var(--wg-on-primary);
+        background: var(--wg-on-action);
     }
 
     .wg-toggle:focus-visible {

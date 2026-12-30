@@ -3719,3 +3719,269 @@ cd tests && poetry run pytest test_access_policies.py test_access_control.py tes
   a database client, or the browser's SSH and desktop clients is held by the connection that
   asked, and is abandoned when that connection ends; only HTTP polls with its login session, so
   an approval given there can be used later, within its validity.
+
+---
+
+## HTTP target connections: logging and reliability (December 2026)
+
+Scope: HTTP targets, plus shared code where the same leak or line lived there. Everything uses
+the existing `tracing` spans and audit events. **Nothing here has been compiled or run**: it was
+checked by reading, `rustfmt --check` and a Python syntax parse.
+
+### What the log says now
+
+Session, user and client IP come from the request spans; the target from the target span.
+
+| What happened | Line | Level |
+|---|---|---|
+| Access to a target opened / ended | audit `TargetSessionStarted1` / `TargetSessionEnded1` (unchanged) | info |
+| A request that worked | `HTTP request`: method, path, status, duration_ms, bytes | debug |
+| The target answered 5xx | `…answered with a server error`, `stage="target_response"` | warn |
+| The target could not be used | `HTTP target request failed`: `stage`, reason, reference, cause chain | warn |
+| A response broke off mid-way | the same message, `stage="response_body"` | warn |
+| The client left before the answer | `The client gave up before the HTTP target answered` | info |
+| The session was closed mid-request | `HTTP request cut off` / `HTTP response cut off` | info |
+| WebSocket | `WebSocket opened` / `WebSocket closed`: reason, bytes each way, duration | info |
+| Tunnel failed / upgrade refused | `stage="websocket"` warn / `stage="upgrade"` (info for 4xx, else warn) | |
+| Access refused | `HTTP access refused`: `stage` = authorization, access_policy, approval or session | info |
+| SSO sign-in failed | `SSO sign-in failed`, `stage="sso"`, with a hint for a lost sign-in cookie | warn |
+| Warpgate's own pages and API | reads at debug (incl. the pre-sign-in `auth/state` 404); writes and 4xx info; 5xx warn or error | |
+
+Failure stages: `resolve`, `connect`, `tls`, `response`, `configuration`, `request`. The user gets
+a fixed reason and a reference that matches the log line; no host, address or error text.
+
+### Sessions
+
+- A user session opens at sign-in (or on a ticket's first request). Access to a target opens on
+  the first request to it; later and parallel requests reuse it, so there are no duplicate
+  sessions or approval requests.
+- It ends on logout, idle expiry, an administrator's terminate or sign-out, SSO back-channel
+  logout, ticket expiry or deletion, and loss of access.
+- Losing access (role or group removed, account disabled or deleted) is applied at once or by a
+  sweep every 5 s (`close_sessions_without_access`), which closes open WebSockets and streams.
+  Observed, not changed: it ends the whole user session, so the user is signed out, not just cut
+  off from that target. An access policy's time window closing ends nothing (see above).
+
+### Findings
+
+Line numbers are those of `bee5dbb4`, before the change.
+
+| # | Severity | Finding | Where | Now |
+|---|---|---|---|---|
+| 1 | High | Whole `Set-Cookie` values logged at warn | `proxy.rs:241,269` | fixed |
+| 2 | High | Query strings and full URLs logged | `logging.rs:83-99`, `proxy.rs:392,545,642` | fixed |
+| 3 | High | An unparseable SSO token response logged whole, tokens included | `sso.rs:352-356` | fixed |
+| 4 | High | DNS, refused, timeout and TLS failures all one "Bad Gateway", no target name | `proxy.rs:421,636` | fixed |
+| 5 | High | No connect timeout | `client_cache.rs:19-49` | fixed (30 s) |
+| 6 | Medium | Every proxied request at info or warn, no duration or size | `proxy.rs:456` | fixed |
+| 7 | Medium | WebSocket message contents at debug | `proxy.rs:658-666` | fixed |
+| 8 | Medium | Refusals silent | `catchall.rs:286-304`, `session.rs:170` | fixed |
+| 9 | Medium | No end line for WebSockets or broken streams | `proxy.rs:481,705` | fixed |
+| 10 | Medium | Redirects to the target not rewritten if its URL had a default port or password | `proxy.rs:213` | fixed |
+| 11 | Medium | An odd `Location`, or a cookie without `=`, failed the request with 500 | `proxy.rs:210,282` | fixed |
+| 12 | Medium | With `trust_x_forwarded_headers`, any direct client is believed | `request.rs:31` | proposal |
+| 13 | Medium | A header ticket spends a use on every request | `middleware/ticket.rs:118-129` | proposal |
+| – | Low | Normal `auth/state` 404 at warn, other API 4xx at error; SSO user mistakes at error | `logging.rs:154-172`, `sso_provider_list.rs:113` | fixed |
+| – | Low | The stored session id (the cookie value) logged when cleanup failed | `session_storage.rs:153` | fixed |
+| – | Low | Ticket refusals had no client IP; header-ticket requests never reached the database log | `lib.rs:319-330` | fixed |
+| – | Low | HTTP/2 upload without `Content-Length` lost its body (hypothesis that real clients do this) | `proxy.rs:412` | fixed |
+| – | Low | OIDC claim values dumped at debug | `warpgate-sso/request.rs:61-62` | fixed |
+| – | Low | Redirect rewriting dropped the fragment; a `//` path could become another server's address | `proxy.rs:213` | fixed |
+| – | Low | Hop-by-hop headers (`Keep-Alive`, `TE`, `Proxy-Authorization`, …) forwarded | `http_headers.rs` | left |
+| – | Low | Client TLS handshake failures not logged | shared acceptor | left |
+
+Already fine: an `external_host` that does not match the browser's address is logged as
+`Session cookie rejected` with both hosts; upper-case letters in a target URL did not break
+redirect rewriting.
+
+### Behaviour changes to know about
+
+- Connecting to a target gives up after 30 s with 504. For WebSockets this includes waiting for
+  the upgrade response. There is still no limit on an HTTP response, so long polls, event streams
+  and large downloads are not cut off.
+- A target whose settings can't be used now gives 502 with a reason (was 500).
+- A request cookie that can't be read is left out; an unparseable `Location` is passed through.
+- Log field `url`/`uri` is now `path`, without query strings. Gateway 4xx is info (was warn or
+  error). Anything parsing these lines needs updating.
+
+### Shared code that had to change
+
+`warpgate-common-http` (`logging.rs`, `errors.rs`) also serves the admin API and the Kubernetes
+listener, and `warpgate-sso` also serves kubectl token sign-in; the leaks were there, so those
+logs change too. SSH, RDP, VNC and database protocol behaviour is unchanged.
+
+### Deliberately left unchanged
+
+- **No response or idle timeout** (proposal 1).
+- **A refused target still redirects to the target list** without saying why; the log says why.
+  "No such target" and "no access" must keep looking the same to the user.
+- **An API 5xx is still logged twice** (once with session context, once with the reference), and
+  so is a failed SSO code verification.
+- **Hop-by-hop headers**: the list is shared with the cluster proxy and Kubernetes.
+- **Client TLS handshake failures**: shared acceptor, and mostly scanner noise.
+- **Upload size** is not logged; `bytes` counts the response body.
+- `HTTP_PROXY`/`HTTPS_PROXY` in the environment still apply to target connections, and
+  `RUST_LOG` at debug/trace for third-party crates can still print headers.
+
+### Proposals, waiting for a decision
+
+1. Per-target response and idle timeouts (config, API, UI).
+2. A trusted proxy address list for `X-Forwarded-*` (config).
+3. Extra internal hostnames per target for redirect rewriting (config, API). Done on
+   2026-12-29, see "HTTP redirects and activity record".
+4. `auth/state` answering 200 `NotStarted` instead of 404 (API; UPSTREAM-ISSUES #8).
+5. Header tickets not spending a use per request (changes what a use limit means).
+6. A page explaining a refusal instead of the silent redirect (UI).
+
+### Tests (written, not run)
+
+Unit tests in `upstream.rs`, `exchange_log.rs`, `proxy.rs`, `catchall.rs`, `logging.rs` and
+`warpgate-sso`; end to end in `tests/test_http_proxy_logging.py`. The unit tests call new
+functions, so the end-to-end ones are what compare old and new behaviour. Untested: the
+session, approval and cut-off lines, the SSO failure line, the WebSocket connect timeout and the
+cleanup line. CI's `build.yml` does not run unit tests for `warpgate-protocol-http`,
+`warpgate-common-http` or `warpgate-sso`.
+
+```sh
+cargo test --all-features -p warpgate-common-http -p warpgate-protocol-http -p warpgate-sso
+cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_http_proxy_logging.py
+```
+
+## RDP picture quality (2026-12-29)
+
+Asked for: "make highest connection quality as much as you can". Nothing here has been
+compiled as a whole or run against a target.
+
+### Changed
+
+- **Browser viewer, scaled screens.** The desktop is now asked for in screen pixels rather
+  than CSS pixels, with the screen's scaling sent to the target (`scale` in the
+  create-session body and the resize message), and shown one to one. Before, a screen at
+  125% or 150% stretched a smaller picture.
+- **Browser viewer, encoding.** A tile that is mostly flat colour (text, window chrome) goes
+  as PNG, exact at once. Others go as JPEG at quality 95 (was 90) and are sent again
+  losslessly after 1 second of quiet (was 5).
+- **Dropped frames.** A viewer that fell behind is sent the whole picture once it keeps up
+  again (server side, not recorded), or asks for one (browser side).
+- **Target connection.** `lossless` is the default compression for new targets and for
+  configurations that do not set it. Existing targets keep their stored value: change it
+  under the target's Quality setting. Desktop composition is requested.
+- **mstsc.** The scaling it announces in its monitor layout is passed to the target.
+
+### Costs and limits
+
+- More pixels on scaled screens (2.25 times at 150%), so more bandwidth and Warpgate CPU.
+- `lossless` needs a fast link between Warpgate and the RDP server.
+- A target that ignores the scale factor (xrdp) shows a small interface on a scaled screen.
+- mstsc's scaling is known only once it sends a monitor layout; until then the target runs
+  at 100%. Reading it from the handshake needs `ironrdp-acceptor` vendored.
+- Still not done: H.264 and audio.
+
+### To run on the build server
+
+```sh
+cargo test -p warpgate-core -p warpgate-common -p warpgate-web-desktop
+cargo test -p warpgate-web-clients-common -p warpgate-protocol-rdp
+cargo cranky -p warpgate-core -p warpgate-web-desktop -p warpgate-protocol-rdp --all-features
+```
+
+Then by hand: open an RDP target in the browser on a screen at 150% and check that text is
+sharp and normal in size, that resizing the window and moving it between screens follows,
+and that a video still plays; then the same target with mstsc.
+
+## HTTP redirects and activity record, RDP pointer (2026-12-29)
+
+Asked for: the mouse pointer is missing from RDP recordings; a second redirect in an HTTP
+session goes to the main domain; better HTTP session logging so an administrator can audit
+the user. The Rust here has not been compiled. The web viewer was checked in a browser with
+made-up data, not against a server.
+
+### Changed
+
+- **RDP recordings.** The target's pointer shapes are now recorded and the player draws them.
+  For older recordings the player draws a plain arrow where the user's input put the pointer.
+- **HTTP redirects.** A redirect stays on Warpgate when it points to the target's address, its
+  configured `Host` header, an address listed under the target's "Other addresses of this
+  application" (`redirect_hosts`), or the host name the browser used. Any other redirect still
+  leaves, and is now logged and recorded.
+- **HTTP log lines.** Pages the user opens, and requests other than GET, HEAD and OPTIONS, are
+  info lines. The rest stay debug.
+- **HTTP activity record.** A new recording kind `http` (`activity.rs`): one line per request
+  with time, method, path, status, duration, sizes, redirect and a note. It is on the session
+  page with the other recordings, and can be watched live.
+
+### Costs and limits
+
+- The record needs session recording switched on. The log lines do not.
+- One record per node and target session. It is finished when the session ends on that node
+  or is terminated.
+- Bodies, query strings and headers are not recorded. Paths are kept as sent, so an
+  application that puts a token in the path will show it.
+- Page bodies are not rewritten. A script, link or form that heads for the application's own
+  address is caught in the browser instead (2026-12-30, `embed/keepOnWarpgate.ts`): the
+  gateway writes the addresses listed under "Other addresses of this application" into each
+  HTML page, and the embedded script sends the browser to the same path on Warpgate.
+  - **The target's own hostname has to be listed too** for this. The target's URL and `Host`
+    header are not written into pages: they can be internal addresses, which a user of the
+    target should not learn from Warpgate (found by a security review of the first version).
+  - A target that lists addresses gets the embedded script also when the session menu and
+    the banner are off.
+  - Seen on a real target: a portal whose tiles do `window.location.href = <URL from its
+    database>`. No redirect reaches Warpgate, so there is nothing to see in the log.
+  - A script is only caught where the browser has the Navigation API (tried in Chromium).
+  - `form.submit()` called by a script, to a POST, is not caught. Neither is another host
+    that is not listed under "Other addresses of this application".
+  - It is a convenience, not a control: the user can type the real address. For a complete
+    record the application must be reachable only through Warpgate.
+- A page that sends a POST on a timer adds an info line each time.
+- If requests arrive faster than the record can be written, what pages load by themselves is
+  left out first, and the record gets a line saying how many are missing. Nothing is held up
+  to wait for the record.
+
+### To run on the build server
+
+```sh
+cargo test -p warpgate-core
+cargo test --all-features -p warpgate-common-http -p warpgate-protocol-http
+cargo cranky --workspace --all-features
+just gitops-schema && git diff --exit-code gitops-schema.json
+cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_http_proxy_logging.py test_http_redirects.py
+```
+
+Then by hand: record an RDP session and check the pointer in playback; open an HTTP target
+that redirects twice and check that the browser stays on Warpgate; watch its activity record
+while clicking through it.
+
+## SSH restricted shell (2026-12-30)
+
+The restricted console that a control policy can offer instead of a shell is now a usable
+interactive shell. It is still Warpgate's own prompt: the target never gets a PTY or a shell
+that reads what is typed, each line is checked as a command and run on a channel of its own,
+and commands get no input. Filtering a real shell cannot be guaranteed, so that was not tried.
+
+- Line editing (arrows, Home, End, Delete, Ctrl-A/E/K/U/W/L), history on up and down, Tab
+  completion from the allowed commands and patterns, `help` listing them.
+- `cd`, only into the directories a policy lists (`console_directories`, new in the SSH
+  rules; no migration, rules without it read as before). Warpgate asks the target where a
+  path leads (`cd -P && pwd -P`), checks that place against every policy that refuses a full
+  shell, and starts each later command there only if it still resolves to the same place.
+  Refusals are audited as `cd` with the path. Needs the target marked "POSIX shell".
+- The UI calls it "Restricted shell"; the rule field is still `console`.
+
+Things to know:
+
+- `help` and Tab show the allowed commands to the people covered, and they end up in the
+  session recording: keep passwords out of listed commands.
+- A directory opened for `cd` also changes what relative paths in allowed commands mean, and
+  programs that read settings from the current directory (git, make) read them from there.
+- Ctrl-C closes the command's channel and sends INT; without a PTY a silent program may keep
+  running on the target (as before).
+- Wide (CJK) characters misplace the cursor while a line containing them is edited.
+
+Not compiled when written: no Rust build is possible on the workstation. On the build server:
+
+```sh
+cargo test -p warpgate-common -p warpgate-core -p warpgate-protocol-ssh
+cargo cranky --workspace --all-features
+cd tests && TIMEOUT=120 poetry run pytest --timeout 300 test_control_policies.py
+```

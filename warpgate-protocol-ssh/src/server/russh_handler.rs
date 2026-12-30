@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use bytes::Bytes;
 use russh::keys::PublicKey;
 use russh::server::{Auth, ChannelOpenHandle, Handle, Msg, Session};
-use russh::{Channel, ChannelId, Pty, Sig};
+use russh::{Channel, ChannelId, ChannelWriteHalf, Pty, Sig};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tracing::*;
@@ -20,21 +20,27 @@ impl Debug for HandleWrapper {
     }
 }
 
-/// Carries a channel-open reply handle into the session event loop so the
-/// confirmation is sent from the same task that writes channel data, keeping
+/// A channel the client asked to open.
+///
+/// The reply handle goes to the session event loop so the confirmation is sent
+/// from the same task that queues channel data, keeping
 /// `CHANNEL_OPEN_CONFIRMATION` ahead of the target's first bytes (#2328).
-pub struct ChannelOpenHandleWrapper(pub ChannelOpenHandle);
+pub struct ClientOpenRequest {
+    pub reply: ChannelOpenHandle,
+    /// Writes to the channel once it is accepted
+    pub writer: ChannelWriteHalf<Msg>,
+}
 
-impl Debug for ChannelOpenHandleWrapper {
+impl Debug for ClientOpenRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ChannelOpenHandleWrapper")
+        write!(f, "ClientOpenRequest")
     }
 }
 
 #[derive(Debug)]
 pub enum ServerHandlerEvent {
     Authenticated(HandleWrapper),
-    ChannelOpenSession(ServerChannelId, ChannelOpenHandleWrapper),
+    ChannelOpenSession(ServerChannelId, ClientOpenRequest),
     SubsystemRequest(ServerChannelId, String, oneshot::Sender<bool>),
     PtyRequest(ServerChannelId, PtyRequest, oneshot::Sender<()>),
     ShellRequest(ServerChannelId, oneshot::Sender<bool>),
@@ -49,8 +55,8 @@ pub enum ServerHandlerEvent {
     WindowChangeRequest(ServerChannelId, PtyRequest, oneshot::Sender<()>),
     Signal(ServerChannelId, Sig, oneshot::Sender<()>),
     ExecRequest(ServerChannelId, Bytes, oneshot::Sender<bool>),
-    ChannelOpenDirectTcpIp(ServerChannelId, DirectTCPIPParams, ChannelOpenHandleWrapper),
-    ChannelOpenDirectStreamlocal(ServerChannelId, String, ChannelOpenHandleWrapper),
+    ChannelOpenDirectTcpIp(ServerChannelId, DirectTCPIPParams, ClientOpenRequest),
+    ChannelOpenDirectStreamlocal(ServerChannelId, String, ClientOpenRequest),
     EnvRequest(ServerChannelId, String, String, oneshot::Sender<()>),
     X11Request(ServerChannelId, X11Request, oneshot::Sender<()>),
     TcpIpForward(String, u32, oneshot::Sender<bool>),
@@ -139,9 +145,12 @@ impl russh::server::Handler for ServerHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // The read half is dropped: what the client sends arrives through this
+        // handler, and russh returns the window for it as it arrives
+        let (_, writer) = channel.split();
         self.send_event(ServerHandlerEvent::ChannelOpenSession(
-            ServerChannelId(channel.id()),
-            ChannelOpenHandleWrapper(reply),
+            ServerChannelId(writer.id()),
+            ClientOpenRequest { reply, writer },
         ))?;
         Ok(())
     }
@@ -459,15 +468,16 @@ impl russh::server::Handler for ServerHandler {
     ) -> Result<(), Self::Error> {
         let host_to_connect = host_to_connect.to_string();
         let originator_address = originator_address.to_string();
+        let (_, writer) = channel.split();
         self.send_event(ServerHandlerEvent::ChannelOpenDirectTcpIp(
-            ServerChannelId(channel.id()),
+            ServerChannelId(writer.id()),
             DirectTCPIPParams {
                 host_to_connect,
                 port_to_connect,
                 originator_address,
                 originator_port,
             },
-            ChannelOpenHandleWrapper(reply),
+            ClientOpenRequest { reply, writer },
         ))?;
         Ok(())
     }
@@ -480,10 +490,11 @@ impl russh::server::Handler for ServerHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let socket_path = socket_path.to_string();
+        let (_, writer) = channel.split();
         self.send_event(ServerHandlerEvent::ChannelOpenDirectStreamlocal(
-            ServerChannelId(channel.id()),
+            ServerChannelId(writer.id()),
             socket_path,
-            ChannelOpenHandleWrapper(reply),
+            ClientOpenRequest { reply, writer },
         ))?;
         Ok(())
     }

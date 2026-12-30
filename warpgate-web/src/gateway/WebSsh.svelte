@@ -448,7 +448,8 @@
         {/if}
     </div>
 
-    <div class="toolbar d-flex align-items-center gap-2 p-2">
+    <!-- Black in every theme, so it takes the dark palette. -->
+    <div class="toolbar wg-ink d-flex align-items-center gap-2 p-2">
         <div class="tab-bar d-flex align-items-stretch gap-2 flex-grow-1">
             {#each channelOrder as id (id)}
                 {@const ch = channels.get(id)}

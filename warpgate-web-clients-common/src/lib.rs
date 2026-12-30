@@ -112,6 +112,10 @@ struct Outbox<M> {
     phase: SessionPhase,
     /// The latest phase is still in `buffer`, not yet delivered
     phase_queued: bool,
+    /// A message has been shed since the buffer was last drained.
+    shed: bool,
+    /// Something drained lacked shed messages, and the client has not caught up since.
+    behind: bool,
 }
 
 impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
@@ -121,6 +125,8 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
             shed_cap,
             phase: SessionPhase::Connecting,
             phase_queued: false,
+            shed: false,
+            behind: false,
         }
     }
 
@@ -135,8 +141,16 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
                     break;
                 };
                 self.buffer.remove(idx);
+                self.shed = true;
             }
         }
+    }
+
+    /// Whether a client that lost messages has caught up: nothing more was shed while the
+    /// last drain was on its way to it. Said once, and only asked after a delivery, so a
+    /// client that stalled or left is owed nothing until it reads again.
+    fn caught_up(&mut self) -> bool {
+        !self.shed && std::mem::take(&mut self.behind)
     }
 
     fn transition(&mut self, phase: SessionPhase) {
@@ -155,6 +169,7 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
 
     fn drain(&mut self) -> Vec<M> {
         self.phase_queued = false;
+        self.behind |= std::mem::take(&mut self.shed);
         self.buffer.drain(..).collect()
     }
 }
@@ -176,6 +191,8 @@ pub struct WebSession<M> {
 
     outbox: Mutex<Outbox<M>>,
     output_notify: Notify,
+    /// Signalled when a client that lost messages has caught up.
+    caught_up: Notify,
 
     is_dead: AtomicBool,
     disconnect_timer: Mutex<Option<JoinHandle<()>>>,
@@ -202,6 +219,7 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             cancel,
             outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap)),
             output_notify: Notify::new(),
+            caught_up: Notify::new(),
             is_dead: AtomicBool::new(false),
             disconnect_timer: Mutex::new(None),
         }
@@ -211,6 +229,19 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     pub async fn push(&self, msg: M) {
         self.outbox.lock().await.enqueue(msg);
         self.output_notify.notify_waiters();
+    }
+
+    /// Report that what [`Self::drain_buffer`] returned has been written to the client.
+    pub async fn delivered(&self) {
+        if self.outbox.lock().await.caught_up() {
+            self.caught_up.notify_one();
+        }
+    }
+
+    /// Resolves once a client that lost messages is keeping up again, for whoever can send
+    /// it what it missed.
+    pub async fn wait_caught_up(&self) {
+        self.caught_up.notified().await;
     }
 
     pub async fn set_phase(&self, phase: LiveSessionPhase) {
@@ -513,6 +544,9 @@ pub async fn run_stream_loop<S, M, Fut>(
         if closed || session.is_dead() {
             break;
         }
+        if had_messages {
+            session.delivered().await;
+        }
 
         tokio::select! {
             () = notified.as_mut() => {}
@@ -557,6 +591,44 @@ mod tests {
 
     fn outbox() -> Outbox<TestMessage> {
         Outbox::new(0, 16)
+    }
+
+    struct Droppable;
+
+    impl From<SessionPhase> for Droppable {
+        fn from(_: SessionPhase) -> Self {
+            Self
+        }
+    }
+
+    impl Sheddable for Droppable {
+        fn is_droppable(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_repair_is_owed_only_once_the_client_keeps_up() {
+        let mut outbox = Outbox::<Droppable>::new(0, 1);
+        outbox.enqueue(Droppable);
+        outbox.enqueue(Droppable);
+        // nothing is owed to a client that has not read since
+        assert!(!outbox.caught_up());
+
+        // more is lost while that is on its way: still behind
+        outbox.drain();
+        outbox.enqueue(Droppable);
+        outbox.enqueue(Droppable);
+        assert!(!outbox.caught_up());
+
+        // nothing lost during the next delivery: said, and only once
+        outbox.drain();
+        assert!(outbox.caught_up());
+        assert!(!outbox.caught_up());
+
+        outbox.enqueue(Droppable);
+        outbox.drain();
+        assert!(!outbox.caught_up());
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub enum RecordingKind {
     Kubernetes,
     #[sea_orm(string_value = "desktop")]
     Desktop,
+    /// The requests made to an HTTP target
+    #[sea_orm(string_value = "http")]
+    Http,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Object)]

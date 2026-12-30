@@ -2,8 +2,8 @@
     /**
      * A recording, in the viewer for its kind: a terminal session or a desktop
      * plays back (live, while it is still being made), a Kubernetes API session
-     * reads as a log, and a forwarded connection's traffic downloads as a
-     * packet capture.
+     * and an HTTP session read as logs (the latter also live), and a forwarded
+     * connection's traffic downloads as a packet capture.
      *
      * Before any of that, the page asks for the recording's first byte. A file
      * that is gone (removed with its session once the retention period passed,
@@ -41,6 +41,7 @@
     import RelativeDate from 'ui/RelativeDate.svelte'
     import StatusMarker from 'ui/StatusMarker.svelte'
     import { adminPermissions } from '../lib/store'
+    import HttpRecording from './HttpRecording.svelte'
     import KubernetesRecording from './KubernetesRecording.svelte'
 
     interface Props {
@@ -291,6 +292,8 @@
         <DesktopRecordingPlayer {recording} />
     {:else if recording.kind === RecordingKind.Kubernetes}
         <KubernetesRecording {recording} />
+    {:else if recording.kind === RecordingKind.Http}
+        <HttpRecording {recording} />
     {/if}
 {/if}
 
@@ -392,16 +395,15 @@
         height: var(--wg-control-height);
         padding: 0 var(--wg-control-padding-x);
         border-radius: var(--wg-radius-control);
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
         font: var(--wg-text-label-md);
         font-weight: 600;
         text-decoration: none;
     }
 
     .download:hover {
-        background: var(--wg-primary-container);
-        color: var(--wg-on-primary-container);
+        background: var(--wg-action-hover);
     }
 
     .download:focus-visible {

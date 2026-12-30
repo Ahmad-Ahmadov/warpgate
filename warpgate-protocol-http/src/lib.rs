@@ -1,15 +1,19 @@
 #![recursion_limit = "256"]
+mod activity;
 pub mod api;
 mod approval_gate;
 mod catchall;
 mod client_cache;
 mod common;
+mod exchange_log;
 mod middleware;
 mod path_matcher;
 pub mod proxy;
 mod session;
 mod session_handle;
 mod session_storage;
+#[cfg(test)]
+mod test_log;
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -30,14 +34,12 @@ use tokio::sync::Mutex;
 use tracing::{Instrument, warn};
 use warpgate_admin::admin_api_app;
 use warpgate_common::version::warpgate_version;
-use warpgate_common::{ListenEndpoint, Protocol};
+use warpgate_common::{ListenEndpoint, Protocol, UserFacingReason, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::cluster_tls::{ClusterAwareTlsConfigs, cluster_aware_tls_acceptor};
 use warpgate_common_http::errors::render_errors;
 use warpgate_common_http::ext::construct_external_url;
-use warpgate_common_http::logging::{
-    get_client_ip, log_request_error, log_request_result, span_for_request,
-};
+use warpgate_common_http::logging::{get_client_ip, log_request_error, span_for_request};
 use warpgate_common_http::{
     HTTP2_MAX_CONCURRENT_STREAMS_PER_CONN, WARPGATE_PLAYGROUND_CSP, cluster_peer_extension,
     tls_connection_info_extension, warpgate_csp_with_connect_src,
@@ -279,14 +281,30 @@ impl ProtocolServer for HTTPProtocolServer {
                             let client_ip = get_client_ip(&req, &services).await;
 
                             let response = ep.call(req).await.inspect_err(|e| {
-                                log_request_error(&method, &url, client_ip.as_deref(), e);
+                                if e.status().is_client_error() {
+                                    // Not the error's text, which can quote the
+                                    // request's body
+                                    let reason = e
+                                        .downcast_ref::<WarpgateError>()
+                                        .map(UserFacingReason::user_facing_reason);
+                                    exchange_log::gateway_request(
+                                        &method,
+                                        &url,
+                                        client_ip.as_deref(),
+                                        e.status(),
+                                        reason.as_deref(),
+                                    );
+                                } else {
+                                    log_request_error(&method, &url, client_ip.as_deref(), e);
+                                }
                             })?;
 
-                            log_request_result(
+                            exchange_log::gateway_request(
                                 &method,
                                 &url,
                                 client_ip.as_deref(),
                                 response.status(),
+                                None,
                             );
                             Ok(response)
                         }

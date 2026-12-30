@@ -4,7 +4,6 @@
     import { stringifyError } from 'common/errors'
     import { downloadBlob } from 'common/helpers'
     import { onDestroy, onMount, untrack } from 'svelte'
-    import IntersectionObserver from 'svelte-intersection-observer'
     import { link } from 'svelte-spa-router'
     import { firstBy } from 'thenby'
     import Button from 'ui/Button.svelte'
@@ -42,7 +41,6 @@
     let visibleItems: LogEntry[] | undefined = $state()
     let loading = $state(true)
     let endReached = $state(false)
-    let loadOlderButton: HTMLButtonElement | undefined = $state()
     let reloadInterval: ReturnType<typeof setInterval>
     let searchQuery = $state('')
     // Bumped by every new search, so that the answer to an older one, arriving
@@ -161,6 +159,22 @@
         } finally {
             loading = false
         }
+    }
+
+    /** Loads older entries when the end of the list comes into view. */
+    function loadWhenSeen(node: HTMLElement) {
+        const observer = new IntersectionObserver(entries => {
+            const seen = entries.some(entry => entry.isIntersecting)
+            if (!seen || loading || error || endReached) {
+                return
+            }
+            // A failure is shown, and stops this from asking again.
+            loadOlder().catch(async e => {
+                error = await stringifyError(e)
+            })
+        })
+        observer.observe(node)
+        return { destroy: () => observer.disconnect() }
     }
 
     async function clearAndReload() {
@@ -1139,29 +1153,15 @@
             {#if !endReached}
                 {#if !loading}
                     <div class="load-older-footer">
-                        <IntersectionObserver
-                            element={loadOlderButton}
-                            onobserve={entry => {
-                                if (
-                                    !loading &&
-                                    !error &&
-                                    entry.isIntersecting &&
-                                    !endReached
-                                ) {
-                                    loadOlder()
-                                }
-                            }}
+                        <button
+                            type="button"
+                            use:loadWhenSeen
+                            class="btn btn-secondary"
+                            onclick={() => loadOlder()}
+                            disabled={loading}
                         >
-                            <button
-                                type="button"
-                                bind:this={loadOlderButton}
-                                class="btn btn-secondary"
-                                onclick={() => loadOlder()}
-                                disabled={loading}
-                            >
-                                Load older
-                            </button>
-                        </IntersectionObserver>
+                            Load older
+                        </button>
                     </div>
                 {/if}
             {:else}
@@ -1259,7 +1259,7 @@
         white-space: nowrap;
 
         .timestamp {
-            color: var(--bs-secondary-color);
+            color: var(--wg-text-subtle);
         }
 
         .content {
@@ -1279,12 +1279,7 @@
                 gap: .75rem;
 
                 .key {
-                    color: var(--bs-secondary-color);
-                    font-style: italic;
-                }
-
-                .value {
-                    font-style: italic;
+                    color: var(--wg-text-subtle);
                 }
             }
         }

@@ -118,6 +118,7 @@
     .wg-status {
         display: inline-flex;
         align-items: center;
+        vertical-align: middle;
         gap: var(--wg-space-xs);
         height: var(--wg-badge-height);
         padding: 0 var(--wg-badge-padding-x);

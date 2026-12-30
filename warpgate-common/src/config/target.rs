@@ -277,6 +277,12 @@ pub struct TargetHTTPOptions {
 
     #[serde(default)]
     pub external_host: Option<String>,
+
+    // Other addresses the same application answers to, such as its public
+    // hostname, as `host` or `host:port`. A redirect to one of them stays on
+    // Warpgate
+    #[serde(default)]
+    pub redirect_hosts: Option<Vec<String>>,
 }
 
 // `#[serde(default)]` sits on the container, not on each field, so that
@@ -501,10 +507,12 @@ impl Default for VncTargetAuth {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Enum, Default, JsonSchema)]
 pub enum RdpTargetCompression {
-    #[default]
     #[serde(rename = "remotefx")]
     #[oai(rename = "remotefx")]
     RemoteFX,
+    // The default: the target's picture reaches Warpgate exactly, for more bandwidth
+    // between the two. Not a doc comment, which would reshape the generated schema.
+    #[default]
     #[serde(rename = "lossless")]
     #[oai(rename = "lossless")]
     Lossless,
@@ -1223,7 +1231,7 @@ mod tests {
         assert_eq!(ssh.crypto_level, SshCryptoLevel::Modern);
         assert!(http.headers.is_empty());
         assert_eq!(postgres.protocol_version, PostgresProtocolVersion::V3_2);
-        assert_eq!(rdp.compression, RdpTargetCompression::RemoteFX);
+        assert_eq!(rdp.compression, RdpTargetCompression::Lossless);
         assert_eq!(rdp.tls_security, RdpTlsSecurity::Tls12);
         let empty_password = DatabaseTargetAuth::Password(DatabaseTargetPasswordAuth::default());
         assert_eq!(mysql.auth, empty_password);

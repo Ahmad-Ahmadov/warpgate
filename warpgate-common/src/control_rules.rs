@@ -139,11 +139,25 @@ fn without_privilege(words: &[String]) -> (bool, &[String]) {
 }
 
 /// Whether running `words` is running the `denied` command. One denied on its own is denied
-/// under sudo as well; one denied under sudo stays allowed without it.
+/// under sudo as well; one denied under sudo stays allowed without it. The program is told
+/// apart by its basename, as `denied_programs` and the privileged-program list already are, so
+/// writing it by another path does not get past it.
 fn same_command(denied: &[String], words: &[String]) -> bool {
     let (denied_under_sudo, denied) = without_privilege(denied);
     let (under_sudo, words) = without_privilege(words);
-    denied == words && (under_sudo || !denied_under_sudo)
+    same_program_and_arguments(denied, words) && (under_sudo || !denied_under_sudo)
+}
+
+/// Whether `words` names the same program as `denied`, by its basename, with the same
+/// arguments after it.
+fn same_program_and_arguments(denied: &[String], words: &[String]) -> bool {
+    match (denied.split_first(), words.split_first()) {
+        (Some((denied_program, denied_rest)), Some((program, rest))) => {
+            basename(denied_program) == basename(program) && denied_rest == rest
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Whether what runs as another user cannot be told from `words`: `su`, which is a shell,
@@ -292,6 +306,39 @@ impl CommandPattern {
         }
         arguments.next().is_none()
     }
+}
+
+/// The start of the commands a pattern allows, as one would type it, for completing it from:
+/// its words up to the first `*`. `None` when that could not be typed.
+pub fn pattern_stem(pattern: &str) -> Option<String> {
+    let mut typed = vec![];
+    let mut prefix = None;
+    let mut more = false;
+    for word in parse_pattern_words(pattern).ok()? {
+        match word.stars {
+            Stars::None => typed.push(word.text),
+            Stars::Suffix => {
+                prefix = Some(word.text);
+                break;
+            }
+            Stars::One | Stars::Rest => {
+                more = true;
+                break;
+            }
+        }
+    }
+    typed.extend(prefix);
+    let mut stem = CommandLine {
+        commands: vec![typed],
+        operators: vec![],
+    }
+    .render();
+    // A word with a quote in it is written with a backslash, which is not taken when typed.
+    parse_command_line(&stem).ok()?;
+    if more {
+        stem.push(' ');
+    }
+    Some(stem)
 }
 
 /// Which way an `scp` run on the target moves files.
@@ -590,11 +637,19 @@ pub struct SshControlRules {
     /// An interactive shell.
     #[oai(default)]
     pub shell: bool,
-    /// A restricted console for people without a shell: they type commands one at a time, and
-    /// each is checked and run on its own, like a command sent without a shell.
+    /// A restricted shell for people without a full one: Warpgate shows the prompt, and each
+    /// line is checked and run on its own, like a command sent without a shell. The target's
+    /// shell never sees what is typed.
     #[oai(default)]
     #[serde(skip_serializing_if = "is_false")]
     pub console: bool,
+    /// With `console`: where `cd` may move to, as absolute paths, each with everything under
+    /// it; `/` is anywhere. Empty keeps every command in the home directory. Where `cd` leads is
+    /// judged after links are followed, so write these without links. Needs the target to be
+    /// marked as having a POSIX shell.
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub console_directories: Vec<String>,
     pub exec: SshExecControl,
     /// File transfer over the SFTP subsystem. Other subsystems are always refused. Unless it
     /// is allowed without limits, a shell or command also needs the target to be marked as
@@ -633,6 +688,7 @@ impl Default for SshControlRules {
             version: CONTROL_RULES_VERSION,
             shell: false,
             console: false,
+            console_directories: Vec::new(),
             exec: SshExecControl::default(),
             sftp: false,
             sftp_read_only: false,
@@ -942,7 +998,14 @@ impl SshControlRules {
         if limited && !self.sftp {
             return Err("SFTP limits need SFTP to be allowed.".into());
         }
-        for paths in [&self.sftp_paths, &self.sftp_denied_paths] {
+        if !self.console_directories.is_empty() && !self.console {
+            return Err("Directories for cd need the restricted shell to be on.".into());
+        }
+        for paths in [
+            &self.sftp_paths,
+            &self.sftp_denied_paths,
+            &self.console_directories,
+        ] {
             if paths.len() > MAX_CONTROL_PATHS {
                 return Err(format!("A list holds up to {MAX_CONTROL_PATHS} paths."));
             }
@@ -962,6 +1025,14 @@ impl SshControlRules {
             }
         }
         Ok(())
+    }
+
+    /// Whether the restricted shell may move into `directory`, which is absolute and has no
+    /// links left in it.
+    pub fn allows_console_directory(&self, directory: &str) -> bool {
+        self.console_directories
+            .iter()
+            .any(|allowed| within(directory.as_bytes(), allowed.as_bytes()))
     }
 
     /// Rules as they were stored. `None` if they cannot be read in full.
@@ -1008,10 +1079,13 @@ impl SshControlRules {
             return Err("sudo needs commands to run: change the command mode.".into());
         }
         if self.console && self.shell {
-            return Err("A console is for people without a shell: turn one of the two off.".into());
+            return Err(
+                "A restricted shell is for people without a full one: turn one of the two off."
+                    .into(),
+            );
         }
         if self.console && self.exec.mode == SshExecMode::None {
-            return Err("A console runs commands, so commands have to be allowed.".into());
+            return Err("A restricted shell runs commands, so commands have to be allowed.".into());
         }
         self.validate_patterns()?;
         self.validate_paths()?;
@@ -1164,10 +1238,12 @@ impl SshControlRules {
                 sftp.push_str(&format!(", {count} {what}"));
             }
         }
-        let shell = if self.console {
-            "refused, restricted console instead"
-        } else {
-            allowed(self.shell)
+        let shell = match (self.console, self.console_directories.len()) {
+            (false, _) => allowed(self.shell).to_owned(),
+            (true, 0) => "refused, restricted shell instead".to_owned(),
+            (true, count) => {
+                format!("refused, restricted shell instead (cd into {count} directories)")
+            }
         };
         format!(
             "shell {shell}; commands: {commands}; SFTP {sftp}; forwarding: {forwarding}; \
@@ -1311,6 +1387,11 @@ mod tests {
             "sudo halt",
             "doas reboot",
             "/bin/sudo -n reboot",
+            // The same program by another path is still the denied one.
+            "/sbin/reboot",
+            "/usr/sbin/reboot",
+            "/usr/bin/systemctl stop nginx",
+            "sudo -n /usr/bin/halt",
         ] {
             assert_eq!(
                 exec.decide(command, true),
@@ -1700,7 +1781,7 @@ mod tests {
         let mut rules = listed(&["id"], &[]);
         rules.console = true;
         assert_eq!(rules.validate(), Ok(()));
-        assert!(rules.describe().contains("restricted console"));
+        assert!(rules.describe().contains("restricted shell"));
         // It is not a shell: a request for one is answered elsewhere.
         assert!(!rules.allows(&SshRequest::Shell));
         rules.shell = true;
@@ -1708,6 +1789,46 @@ mod tests {
         rules.shell = false;
         rules.exec = SshExecControl::default();
         assert!(rules.validate().is_err());
+    }
+
+    #[test]
+    fn cd_moves_only_into_listed_directories() {
+        let mut rules = listed(&["id"], &[]);
+        rules.console = true;
+        // Nothing listed: nowhere to move to.
+        assert!(!rules.allows_console_directory("/var/log"));
+        rules.console_directories = owned(&["/var/log", "/srv/app/"]);
+        assert_eq!(rules.validate(), Ok(()));
+        for directory in ["/var/log", "/var/log/nginx", "/srv/app", "//var/log"] {
+            assert!(rules.allows_console_directory(directory), "{directory}");
+        }
+        for directory in ["/", "/var", "/var/logs", "/srv", "var/log"] {
+            assert!(!rules.allows_console_directory(directory), "{directory}");
+        }
+        rules.console_directories = owned(&["/"]);
+        assert!(rules.allows_console_directory("/etc"));
+
+        rules.console_directories = owned(&["logs"]);
+        assert!(rules.validate().is_err());
+        // Only the restricted shell has a `cd` to limit.
+        rules.console_directories = owned(&["/var/log"]);
+        rules.console = false;
+        assert!(rules.validate().is_err());
+    }
+
+    #[test]
+    fn a_pattern_is_completed_up_to_its_first_star() {
+        for (pattern, stem) in [
+            ("uptime", "uptime"),
+            ("systemctl status *", "systemctl status "),
+            ("journalctl -u nginx **", "journalctl -u nginx "),
+            ("cat /var/log/*", "cat /var/log/"),
+            ("grep 'a b' *", "grep 'a b' "),
+        ] {
+            assert_eq!(pattern_stem(pattern).as_deref(), Some(stem), "{pattern}");
+        }
+        assert_eq!(pattern_stem("echo \"it's\""), None);
+        assert_eq!(pattern_stem("ls $HOME"), None);
     }
 
     #[test]

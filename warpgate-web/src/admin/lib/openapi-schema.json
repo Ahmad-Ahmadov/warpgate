@@ -10708,7 +10708,8 @@
           "Terminal",
           "Traffic",
           "Kubernetes",
-          "Desktop"
+          "Desktop",
+          "Http"
         ]
       },
       "RecordingSnapshot": {
@@ -11720,8 +11721,16 @@
           },
           "console": {
             "type": "boolean",
-            "description": "A restricted console for people without a shell: they type commands one at a time, and\neach is checked and run on its own, like a command sent without a shell.",
+            "description": "A restricted shell for people without a full one: Warpgate shows the prompt, and each\nline is checked and run on its own, like a command sent without a shell. The target's\nshell never sees what is typed.",
             "default": false
+          },
+          "console_directories": {
+            "type": "array",
+            "description": "With `console`: where `cd` may move to, as absolute paths, each with everything under\nit; `/` is anywhere. Empty keeps every command in the home directory. Where `cd` leads is\njudged after links are followed, so write these without links. Needs the target to be\nmarked as having a POSIX shell.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
           },
           "exec": {
             "$ref": "#/components/schemas/SshExecControl"
@@ -12498,6 +12507,12 @@
           },
           "external_host": {
             "type": "string"
+          },
+          "redirect_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

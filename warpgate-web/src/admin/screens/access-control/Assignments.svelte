@@ -17,6 +17,7 @@
         api,
         type Target,
         TargetAccountAuthMethod,
+        TargetAccountKind,
         type User,
     } from 'admin/lib/api'
     import { describeRules } from 'common/accessRules'
@@ -429,8 +430,7 @@
                     <th scope="col">User</th>
                     <th scope="col">Target</th>
                     <th scope="col">Protocol</th>
-                    <th scope="col">Remote account</th>
-                    <th scope="col">Authentication</th>
+                    <th scope="col">Signs in as</th>
                     <th scope="col">Source</th>
                     <th scope="col">Status</th>
                     <th scope="col">Expires</th>
@@ -452,12 +452,12 @@
                                 />
                             {/if}
                         </td>
-                        <td>
+                        <td class="nowrap">
                             <a href="#/config/users/{a.userId}">
                                 {a.username || '(deleted user)'}
                             </a>
                         </td>
-                        <td>
+                        <td class="nowrap">
                             <a href="#/config/targets/{a.targetId}">
                                 {a.targetName || '(deleted target)'}
                             </a>
@@ -467,14 +467,21 @@
                                 {protocolName(a.protocol)}
                             </ProtocolLabel>
                         </td>
-                        <td class="wg-mono">{a.account ?? '—'}</td>
-                        <td>
+                        <td class="signin">
+                            <!-- A linked account is described, not named. -->
+                            <span
+                                class="account"
+                                class:wg-mono={a.accountKind !==
+                                    TargetAccountKind.Directory}
+                            >
+                                {a.account ?? '—'}
+                            </span>
                             {#if a.authMethod}
-                                <span title={a.credentialSource}>
+                                <span class="method" title={a.credentialSource}>
                                     {METHOD_LABELS[a.authMethod]}
                                 </span>
                             {:else}
-                                <span class="muted">Target entitlement</span>
+                                <span class="method">Target entitlement</span>
                             {/if}
                         </td>
                         <td>
@@ -506,7 +513,7 @@
                                 {/if}
                             </div>
                         </td>
-                        <td class="muted">
+                        <td class="muted expires">
                             {a.expiresAt ? a.expiresAt.toLocaleString() : 'Never'}
                         </td>
                         <td>
@@ -674,12 +681,45 @@
         font: var(--wg-text-body-md);
     }
 
+    /* Names stay on one line; only the columns that hold sentences wrap. */
+    td.nowrap {
+        white-space: nowrap;
+    }
+
+    td.signin {
+        min-width: 10rem;
+        max-width: 18rem;
+    }
+
+    /* A date and time breaks between the two, not before "PM". */
+    td.expires {
+        text-wrap: balance;
+    }
+
+    .account,
+    .method {
+        display: block;
+    }
+
+    .method {
+        color: var(--wg-text-muted);
+        font: var(--wg-text-label-md);
+    }
+
     th,
     td {
         padding: var(--wg-space-sm) var(--wg-space-md);
         text-align: left;
         vertical-align: middle;
         border-bottom: var(--wg-border-width) solid var(--wg-border);
+    }
+
+    /* Keeps the row actions on screen on a laptop-width window. */
+    @media (max-width: 1400px) {
+        th,
+        td {
+            padding-inline: var(--wg-space-sm);
+        }
     }
 
     th {

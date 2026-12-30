@@ -131,8 +131,8 @@
     }
 
     .wg-seg-active {
-        background: var(--wg-primary);
-        color: var(--wg-on-primary);
+        background: var(--wg-action);
+        color: var(--wg-on-action);
     }
 
     .wg-seg-count {

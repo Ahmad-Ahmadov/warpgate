@@ -27,10 +27,18 @@ const COMPONENT_MAX: usize = u16::MAX as usize;
 pub(crate) struct RfxEncoder {
     entropy_algorithm: rfx::EntropyAlgorithm,
     quant: Quant,
+    /// [2.2.2.2.4] TS_RFX_CONTEXT `flags`: the operational mode the client's capabilities chose.
+    ///
+    /// [2.2.2.2.4]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
+    mode: OperatingMode,
+    /// [3.2.1.1] FrameIndex: in video mode, the index of the next frame since the start of the stream.
+    ///
+    /// [3.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/9a5ff4f0-ac3f-4ed4-a12a-8df52bd5fb81
+    frame_index: u32,
 }
 
 impl RfxEncoder {
-    pub(crate) fn new(entropy_bits: EntropyBits, quant: Quant) -> Self {
+    pub(crate) fn new(entropy_bits: EntropyBits, quant: Quant, mode: OperatingMode) -> Self {
         let entropy_algorithm = match entropy_bits {
             EntropyBits::Rlgr1 => rfx::EntropyAlgorithm::Rlgr1,
             EntropyBits::Rlgr3 => rfx::EntropyAlgorithm::Rlgr3,
@@ -38,10 +46,36 @@ impl RfxEncoder {
         Self {
             entropy_algorithm,
             quant,
+            mode,
+            frame_index: 0,
         }
     }
 
-    /// The RemoteFX message for `bitmap`, in a buffer of exactly its length.
+    /// Whether every frame needs its encode headers: [3.1.8.3.1] has image mode send them before every frame and
+    /// video mode at the start of the stream. The server's video mode also sends them again on the first frame after
+    /// a resize, with the new channel size (see [`UpdateEncoder::set_desktop_size`]).
+    ///
+    /// [`UpdateEncoder::set_desktop_size`]: super::UpdateEncoder::set_desktop_size
+    /// [3.1.8.3.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdprfx/028ed301-385c-4b17-84ec-0a158a22c1b2
+    pub(crate) fn is_image_mode(&self) -> bool {
+        self.mode.contains(OperatingMode::IMAGE_MODE)
+    }
+
+    /// Takes the indices of the next `frames` frames and returns the first. Image mode ignores
+    /// the index (2.2.2.3.1), so it stays 0 there.
+    ///
+    /// Warpgate: the rectangles of an update are encoded side by side, so their indices are
+    /// handed out before encoding rather than counted by it.
+    pub(crate) fn take_frame_indices(&mut self, frames: usize) -> u32 {
+        let first = self.frame_index;
+        if !self.is_image_mode() {
+            self.frame_index = first.wrapping_add(u32::try_from(frames).unwrap_or(u32::MAX));
+        }
+        first
+    }
+
+    /// The RemoteFX message for `bitmap`, in a buffer of exactly its length, as the frame at
+    /// `frame_index`.
     ///
     /// Warpgate: upstream encodes into a buffer the caller sizes and zeroes, and when that was too
     /// small, grows it and encodes every tile again; its tiles share one more zeroed buffer, three
@@ -49,7 +83,12 @@ impl RfxEncoder {
     /// and the message is then written once, into a buffer of exactly the size the tiles add up to.
     /// The message is laid out as upstream lays it out; its tiles differ, as `encode_tile_into`
     /// pads edge tiles with their edges and the quantization rounds (see `rfx_component`).
-    pub(crate) fn encode(&self, bitmap: &BitmapUpdate, desktop_size: Option<DesktopSize>) -> EncodeResult<Vec<u8>> {
+    pub(crate) fn encode(
+        &self,
+        bitmap: &BitmapUpdate,
+        desktop_size: Option<DesktopSize>,
+        frame_index: u32,
+    ) -> EncodeResult<Vec<u8>> {
         let entropy_algorithm = self.entropy_algorithm;
         let quant = self.quant.clone();
         quant.validate()?;
@@ -63,7 +102,7 @@ impl RfxEncoder {
         if let Some(desktop_size) = desktop_size {
             blocks.push(Block::Sync(SyncPdu));
             blocks.push(Block::CodecChannel(CodecChannel::Context(rfx::ContextPdu {
-                flags: OperatingMode::IMAGE_MODE,
+                flags: self.mode,
                 entropy_algorithm,
             })));
             blocks.push(Block::Channels(ChannelsPdu(vec![RfxChannel {
@@ -75,7 +114,7 @@ impl RfxEncoder {
 
         // data messages
         blocks.push(Block::CodecChannel(CodecChannel::FrameBegin(FrameBeginPdu {
-            index: 0,
+            index: frame_index,
             number_of_regions: 1,
         })));
         blocks.push(Block::CodecChannel(CodecChannel::Region(RegionPdu {
@@ -453,8 +492,8 @@ mod tests {
                 // The finest quantization only rounds; the default one, Windows', drops detail.
                 // Rounding down, and padding edge tiles with grey, were off by twice as much.
                 for (quant, bound) in [(FINEST, 12), (Quant::default(), 40)] {
-                    let encoder = RfxEncoder::new(entropy_bits, quant);
-                    let message = encoder.encode(&bitmap, Some(DESKTOP)).unwrap();
+                    let encoder = RfxEncoder::new(entropy_bits, quant, OperatingMode::IMAGE_MODE);
+                    let message = encoder.encode(&bitmap, Some(DESKTOP), 0).unwrap();
                     let worst = worst_error(&bitmap, &message);
                     assert!(
                         worst <= bound,
@@ -462,7 +501,7 @@ mod tests {
                     );
 
                     // Without the header blocks, the same message less them.
-                    let bare = encoder.encode(&bitmap, None).unwrap();
+                    let bare = encoder.encode(&bitmap, None, 0).unwrap();
                     assert!(message.len() > bare.len() && message.ends_with(&bare));
                 }
             }
@@ -478,8 +517,8 @@ mod tests {
             for (width, height) in [(40, 17), (1, 1), (63, 64), (64, 5), (7, 33), (64, 64)] {
                 let bitmap = bitmap(width, height, |_, _| colour);
                 for quant in [FINEST, Quant::default()] {
-                    let message = RfxEncoder::new(EntropyBits::Rlgr3, quant)
-                        .encode(&bitmap, Some(DESKTOP))
+                    let message = RfxEncoder::new(EntropyBits::Rlgr3, quant, OperatingMode::IMAGE_MODE)
+                        .encode(&bitmap, Some(DESKTOP), 0)
                         .unwrap();
                     let worst = worst_error(&bitmap, &message);
                     assert!(worst <= 2, "{colour:?} {width}x{height}: off by {worst}");
@@ -504,8 +543,8 @@ mod tests {
         }
 
         // And the message that carries it decodes.
-        let message = RfxEncoder::new(EntropyBits::Rlgr3, FINEST)
-            .encode(&bitmap, Some(DESKTOP))
+        let message = RfxEncoder::new(EntropyBits::Rlgr3, FINEST, OperatingMode::IMAGE_MODE)
+            .encode(&bitmap, Some(DESKTOP), 0)
             .unwrap();
         let worst = worst_error(&bitmap, &message);
         assert!(worst <= 24, "noise off by {worst}");
@@ -514,13 +553,14 @@ mod tests {
     #[test]
     fn every_tile_is_in_the_message_in_order() {
         let bitmap = bitmap(200, 150, desktop);
-        let message = RfxEncoder::new(EntropyBits::Rlgr3, Quant::default())
+        let message = RfxEncoder::new(EntropyBits::Rlgr3, Quant::default(), OperatingMode::IMAGE_MODE)
             .encode(
                 &bitmap,
                 Some(DesktopSize {
                     width: 800,
                     height: 600,
                 }),
+                0,
             )
             .unwrap();
         let parsed = MessageDecoder::new().parse(&message).unwrap();

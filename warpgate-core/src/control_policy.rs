@@ -28,7 +28,8 @@ use tracing::{error, warn};
 use uuid::Uuid;
 use warpgate_common::{
     ControlPolicyKind, ControlPolicyMode, DatabaseControlRules, RoleId, RuleRefusal, SftpAccess,
-    SshControlRules, SshRequest, TargetGroupId, TargetId, UserId, UserSessionId,
+    SshControlRules, SshExecControl, SshExecMode, SshRequest, TargetGroupId, TargetId, UserId,
+    UserSessionId,
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_db_entities::{
@@ -160,6 +161,28 @@ impl From<ControlPolicy::Model> for AppliedControlPolicy {
 #[error("{0}")]
 pub struct ControlRefusal(pub String);
 
+/// What the restricted shell tells the person using it: what they may run, and where `cd`
+/// takes them. Holds command lines, so it is for that person only and is not logged.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ConsoleGuide {
+    /// Nothing limits which commands run, beyond what is denied.
+    pub any_command: bool,
+    /// Allowed as written.
+    pub commands: Vec<String>,
+    /// Allowed by their words.
+    pub patterns: Vec<String>,
+    /// Allowed commands may be joined with `|`.
+    pub pipes: bool,
+    /// Allowed commands may be joined with `;`, `&&` and `||`.
+    pub sequences: bool,
+    /// Allowed commands may be run as `sudo -n`.
+    pub sudo: bool,
+    /// Where `cd` may move to.
+    pub directories: Vec<String>,
+    /// More than one policy has to allow each command.
+    pub several_policies: bool,
+}
+
 /// The restrictions on one connection.
 #[derive(Clone)]
 pub struct ConnectionControls {
@@ -248,6 +271,116 @@ impl ConnectionControls {
             Some(account) => format!("{account}@{}", self.subject.target_name),
             None => self.subject.target_name.clone(),
         }
+    }
+
+    fn enforced(&self) -> impl Iterator<Item = &AppliedControlPolicy> {
+        self.policies
+            .iter()
+            .filter(|policy| policy.mode == ControlPolicyMode::Enforce)
+    }
+
+    /// The enforced policies that refuse a full shell, and so say where the restricted one may
+    /// move. One that allows a full shell does not limit directories.
+    fn limiting_directories(&self) -> impl Iterator<Item = &AppliedControlPolicy> {
+        self.enforced()
+            .filter(|policy| !policy.rules.as_ref().is_some_and(|rules| rules.shell))
+    }
+
+    /// What the restricted shell tells the person using it. Records nothing.
+    pub fn console_guide(&self) -> ConsoleGuide {
+        let rules = || self.enforced().filter_map(|policy| policy.rules.as_ref());
+        // Without a POSIX shell nothing is read, so nothing that needs reading is offered.
+        let reads = self.subject.posix_shell;
+        let by_words = |allows: fn(&SshExecControl) -> bool| {
+            reads && rules().all(|r| r.exec.mode == SshExecMode::Any || allows(&r.exec))
+        };
+        let listed = || rules().filter(|r| r.exec.mode == SshExecMode::List);
+        let each_once = |mut list: Vec<String>| {
+            list.retain(|entry| !entry.chars().any(char::is_control));
+            list.sort();
+            list.dedup();
+            list
+        };
+        let commands: Vec<String> = listed()
+            .flat_map(|r| r.exec.commands.iter())
+            .filter(|command| self.check(&SshRequest::Exec(command)).is_ok())
+            .cloned()
+            .collect();
+        let patterns: Vec<String> = listed()
+            .filter(|_| reads)
+            .flat_map(|r| r.exec.patterns.iter().cloned())
+            .collect();
+        let directories: Vec<String> = self
+            .limiting_directories()
+            .filter_map(|policy| policy.rules.as_ref())
+            .flat_map(|r| r.console_directories.iter())
+            .filter(|directory| reads && self.every_policy_allows_directory(directory))
+            .cloned()
+            .collect();
+        ConsoleGuide {
+            any_command: rules().all(|r| r.exec.mode == SshExecMode::Any),
+            commands: each_once(commands),
+            patterns: each_once(patterns),
+            pipes: by_words(|exec| exec.pipes),
+            sequences: by_words(|exec| exec.sequences),
+            sudo: by_words(|exec| exec.sudo),
+            directories: each_once(directories),
+            several_policies: self.enforced().count() > 1,
+        }
+    }
+
+    fn every_policy_allows_directory(&self, directory: &str) -> bool {
+        self.limiting_directories().all(|policy| {
+            policy
+                .rules
+                .as_ref()
+                .is_some_and(|rules| rules.allows_console_directory(directory))
+        })
+    }
+
+    /// Whether the restricted shell's `cd` may go to `directory`, which is where the target
+    /// said it leads; without one, whether it may move at all. A refusal is recorded.
+    pub fn admit_directory(
+        &self,
+        session_id: Uuid,
+        channel: Uuid,
+        directory: Option<&str>,
+    ) -> Result<(), ControlRefusal> {
+        let posix_shell = self.subject.posix_shell;
+        let refused_by = self.limiting_directories().find(|policy| {
+            let Some(rules) = &policy.rules else {
+                return true;
+            };
+            !posix_shell
+                || directory.map_or(rules.console_directories.is_empty(), |directory| {
+                    !rules.allows_console_directory(directory)
+                })
+        });
+        let Some(policy) = refused_by else {
+            // There has to be one that allows it.
+            return match self.limiting_directories().next() {
+                Some(_) => Ok(()),
+                None => Err(ControlRefusal("cd: no policy allows it here.".into())),
+            };
+        };
+        self.emit_refusal(
+            session_id,
+            Some(channel),
+            "cd",
+            directory.map(str::to_owned),
+            policy,
+        );
+        let why = if !posix_shell {
+            "this target is not marked as having a POSIX shell"
+        } else if directory.is_some() {
+            "it does not allow that directory"
+        } else {
+            "it keeps every command in the home directory"
+        };
+        Err(ControlRefusal(format!(
+            "cd: the policy \"{}\" does not allow it: {why}.",
+            policy.name
+        )))
     }
 
     /// Whether the enforced policies allow `request`, with the reason if not. Records nothing.
@@ -1126,6 +1259,91 @@ mod combination_tests {
             enforced("a", console()),
             policy("b", ControlPolicyMode::Monitor, Some(listed(&["id"])))
         ]));
+    }
+
+    #[test]
+    fn cd_needs_every_policy_that_refuses_a_shell_to_allow_the_directory() {
+        let console = |directories: &[&str]| SshControlRules {
+            console: true,
+            console_directories: directories.iter().map(|&d| d.to_owned()).collect(),
+            ..listed(&["id"])
+        };
+        let shell = SshControlRules {
+            shell: true,
+            ..Default::default()
+        };
+        let controls = ConnectionControls::new(
+            subject(),
+            vec![
+                policy(
+                    "a",
+                    ControlPolicyMode::Enforce,
+                    Some(console(&["/var/log", "/srv"])),
+                ),
+                policy("b", ControlPolicyMode::Enforce, Some(console(&["/var"]))),
+                policy("c", ControlPolicyMode::Enforce, Some(shell)),
+                policy("d", ControlPolicyMode::Monitor, Some(console(&[]))),
+            ],
+        );
+        let moves = |controls: &ConnectionControls, directory| {
+            controls
+                .admit_directory(Uuid::new_v4(), Uuid::new_v4(), directory)
+                .is_ok()
+        };
+        assert!(moves(&controls, None));
+        assert!(moves(&controls, Some("/var/log/nginx")));
+        assert!(!moves(&controls, Some("/var/lib")));
+        assert!(!moves(&controls, Some("/srv")));
+        assert_eq!(controls.console_guide().directories, ["/var/log"]);
+
+        // Nothing listed, or a shell that is not known to read `cd` as written.
+        let nowhere = ConnectionControls::new(
+            subject(),
+            vec![policy("a", ControlPolicyMode::Enforce, Some(console(&[])))],
+        );
+        assert!(!moves(&nowhere, None));
+        let unknown_shell = ConnectionControls::new(
+            ControlSubject {
+                posix_shell: false,
+                ..subject()
+            },
+            vec![policy(
+                "a",
+                ControlPolicyMode::Enforce,
+                Some(console(&["/"])),
+            )],
+        );
+        assert!(!moves(&unknown_shell, None));
+        assert!(!moves(&unknown_shell, Some("/var")));
+        assert!(unknown_shell.console_guide().directories.is_empty());
+    }
+
+    #[test]
+    fn the_guide_offers_only_what_would_be_allowed() {
+        let rules = |commands: &[&str], pipes| {
+            let mut rules = listed(commands);
+            rules.console = true;
+            rules.exec.pipes = pipes;
+            rules
+        };
+        let controls = ConnectionControls::new(
+            subject(),
+            vec![
+                policy(
+                    "a",
+                    ControlPolicyMode::Enforce,
+                    Some(rules(&["id", "date"], true)),
+                ),
+                policy(
+                    "b",
+                    ControlPolicyMode::Enforce,
+                    Some(rules(&["id", "uptime"], false)),
+                ),
+            ],
+        );
+        let guide = controls.console_guide();
+        assert_eq!(guide.commands, ["id"]);
+        assert!(!guide.any_command && !guide.pipes && guide.several_policies);
     }
 
     #[test]

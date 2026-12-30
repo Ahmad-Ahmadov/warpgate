@@ -16,6 +16,7 @@
     import InfoBox from 'common/InfoBox.svelte'
     import { serverInfo } from 'gateway/lib/store'
     import Input from 'ui/Input.svelte'
+    import TokenInput from 'ui/TokenInput.svelte'
     import TlsConfiguration from '../TlsConfiguration.svelte'
     import HeadersEditor from './HeadersEditor.svelte'
 
@@ -24,6 +25,20 @@
     }
 
     let { options = $bindable() }: Props = $props()
+
+    /** Why `token` is not a host or host:port, or nothing when it is one. */
+    function notAnAddress(token: string): string | undefined {
+        let url: URL
+        try {
+            url = new URL(token.includes('://') ? token : `http://${token}`)
+        } catch {
+            return 'Enter a hostname, or host:port'
+        }
+        if (url.pathname !== '/' || url.search || url.username) {
+            return 'Enter only the address, without a path'
+        }
+        return undefined
+    }
 </script>
 
 <h5>Connection</h5>
@@ -71,6 +86,21 @@
     >. It protects you from untrusted JavaScript sending API requests to
     Warpgate's own API on the same HTTP origin.
 </InfoBox>
+
+<h5>Redirects</h5>
+
+<TokenInput
+    label="Other addresses of this application"
+    placeholder="app.example.com"
+    hint="Redirects, links and buttons that lead to one of these stay on Warpgate. If pages use the target's own hostname, list it too. Users of the target can see this list. Write host or host:port."
+    validate={notAnAddress}
+    bind:tokens={
+        () => options.redirectHosts ?? [],
+        value => {
+            options.redirectHosts = value
+        }
+    }
+/>
 
 <h5>Additional headers</h5>
 

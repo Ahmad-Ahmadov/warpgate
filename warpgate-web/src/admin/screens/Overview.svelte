@@ -477,7 +477,8 @@
     .board {
         padding: var(--wg-space-xl) var(--wg-space-xl) var(--wg-space-md);
         border-radius: 1rem;
-        background: var(--wg-surface);
+        --wg-surface: var(--wg-board);
+        background: var(--wg-board);
     }
 
     .board-head {

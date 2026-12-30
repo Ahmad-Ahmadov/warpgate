@@ -349,10 +349,15 @@ impl SsoClient {
                     response.error(),
                     response.error_description()
                 )),
-                RequestTokenError::Parse(err, path) => SsoError::Verification(format!(
-                    "Parse error: {:?} / {:?}",
-                    err,
-                    String::from_utf8_lossy(&path)
+                // The second field is the token endpoint's whole answer, tokens
+                // included, and a serde message can quote a value from it:
+                // only where the parsing failed is reported
+                RequestTokenError::Parse(err, _body) => SsoError::Verification(format!(
+                    "Parse error at `{}` ({:?} error, line {}, column {})",
+                    err.path(),
+                    err.inner().classify(),
+                    err.inner().line(),
+                    err.inner().column(),
                 )),
                 e => SsoError::Verification(format!("{e}")),
             },
@@ -520,15 +525,109 @@ impl SsoClient {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use warpgate_tls::TlsCryptoLevel;
 
     use super::{
-        AuthType, ClientSecret, GroupClaim, advertises_secret_post, flatten_group_claim,
-        resolve_auth_type, secret_survives_basic_auth,
+        AuthType, ClientSecret, GroupClaim, Nonce, RedirectUrl, SsoClient, advertises_secret_post,
+        flatten_group_claim, resolve_auth_type, secret_survives_basic_auth,
     };
     use crate::metadata::tests::metadata;
 
     fn survives(secret: &str) -> bool {
         secret_survives_basic_auth(&ClientSecret::new(secret.to_owned()))
+    }
+
+    /// A provider whose token endpoint answers with tokens but leaves out
+    /// `token_type`, which fails to parse
+    async fn server_with_a_malformed_token_response() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let document = json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "jwks_uri": format!("{base}/keys"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        })
+        .to_string();
+        let task = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                let mut content_length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                // Closing a socket with unread input resets the connection
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).await.unwrap();
+
+                let body = if request.starts_with("POST /token ") {
+                    r#"{"access_token":"s3cret-access","refresh_token":"s3cret-refresh"}"#
+                } else if request.starts_with("GET /keys ") {
+                    r#"{"keys":[]}"#
+                } else {
+                    &document
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader
+                    .into_inner()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (base, task)
+    }
+
+    #[tokio::test]
+    async fn a_malformed_token_response_is_reported_without_its_tokens() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (issuer, server) = server_with_a_malformed_token_response().await;
+        let config = serde_json::from_value(json!({
+            "type": "custom",
+            "client_id": "test-client",
+            "client_secret": "test-secret",
+            "issuer_url": issuer,
+            "scopes": [],
+        }))
+        .unwrap();
+        let client = SsoClient::new(config, TlsCryptoLevel::default()).unwrap();
+
+        let error = client
+            .finish_login(
+                None,
+                RedirectUrl::new("https://wg.example/return".to_owned()).unwrap(),
+                &Nonce::new("nonce".to_owned()),
+                "code".to_owned(),
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        server.abort();
+
+        let logged = format!("{error:?} {error}");
+        assert!(logged.contains("Parse error"), "{logged}");
+        assert!(!logged.contains("s3cret"), "{logged}");
     }
 
     #[test]

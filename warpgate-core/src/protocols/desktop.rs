@@ -19,6 +19,64 @@ pub const MAX_CLIPBOARD_BYTES: usize = 10 * 1024 * 1024;
 
 pub const MAX_DESKTOP_DIM: u16 = 8192;
 
+/// Largest framebuffer, at four bytes a pixel, a desktop session is sized to.
+pub const MAX_DESKTOP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// The desktop a viewer asks a target for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopViewport {
+    /// Size in the pixels of the viewer's screen.
+    pub width: u16,
+    pub height: u16,
+    /// The screen's UI scaling in percent, 100 for none. The target applies it, so that
+    /// text keeps its expected size while being drawn with all of the screen's pixels.
+    pub scale: u16,
+}
+
+impl DesktopViewport {
+    /// The range RDP takes a desktop scale factor in.
+    pub const MIN_SCALE: u16 = 100;
+    pub const MAX_SCALE: u16 = 500;
+
+    /// A browser zoomed out has fewer screen pixels than CSS pixels, down to this.
+    const MIN_BROWSER_SCALE: u16 = 50;
+
+    pub const fn unscaled(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            height,
+            scale: Self::MIN_SCALE,
+        }
+    }
+
+    /// From what a browser measures: its desktop area in CSS pixels, and the screen pixels
+    /// per CSS pixel in percent (`devicePixelRatio` x 100; `None` from a browser that does
+    /// not say, which is 100). A desktop that would be too large in screen pixels is left
+    /// in CSS pixels, unscaled.
+    pub fn from_browser(width: u16, height: u16, scale: Option<u16>) -> Self {
+        let scale = scale
+            .unwrap_or(Self::MIN_SCALE)
+            .clamp(Self::MIN_BROWSER_SCALE, Self::MAX_SCALE);
+        let pixels = |css: u16| {
+            u16::try_from(u32::from(css) * u32::from(scale) / 100)
+                .ok()
+                .filter(|pixels| *pixels <= MAX_DESKTOP_DIM)
+        };
+        match (pixels(width), pixels(height)) {
+            (Some(w), Some(h))
+                if usize::from(w) * usize::from(h) * 4 <= MAX_DESKTOP_FRAME_BYTES =>
+            {
+                Self {
+                    width: w,
+                    height: h,
+                    scale: scale.max(Self::MIN_SCALE),
+                }
+            }
+            _ => Self::unscaled(width, height),
+        }
+    }
+}
+
 pub const fn check_desktop_size(width: u16, height: u16) -> Result<(), DesktopConnectionError> {
     if width > MAX_DESKTOP_DIM || height > MAX_DESKTOP_DIM {
         return Err(DesktopConnectionError::OversizedDesktop { width, height });
@@ -232,9 +290,9 @@ pub enum DesktopInput {
     Clipboard(String),
     /// Request a full framebuffer refresh.
     Refresh,
-    /// The viewer's available display area changed; request the target resize its
-    /// desktop to `width`×`height`. Backends without dynamic-resize support ignore it.
-    Resize { width: u16, height: u16 },
+    /// The viewer's available display area or screen scaling changed; request the target
+    /// resize its desktop to match. Backends without dynamic-resize support ignore it.
+    Resize(DesktopViewport),
 }
 
 #[cfg(test)]
@@ -258,6 +316,49 @@ mod tests {
     #[test]
     fn a_backend_that_cannot_tell_never_suppresses() {
         assert!(!LogonState::logged_on().still_at_logon_screen());
+    }
+
+    fn viewport(width: u16, height: u16, scale: u16) -> DesktopViewport {
+        DesktopViewport {
+            width,
+            height,
+            scale,
+        }
+    }
+
+    #[test]
+    fn a_browser_viewport_is_sized_in_screen_pixels() {
+        assert_eq!(
+            DesktopViewport::from_browser(1280, 720, Some(150)),
+            viewport(1920, 1080, 150)
+        );
+        assert_eq!(
+            DesktopViewport::from_browser(1920, 1080, None),
+            viewport(1920, 1080, 100)
+        );
+        // Zoomed out: fewer pixels than CSS pixels, and no UI scaling below 100 percent.
+        assert_eq!(
+            DesktopViewport::from_browser(2000, 1000, Some(80)),
+            viewport(1600, 800, 100)
+        );
+        // An absurd ratio is bounded.
+        assert_eq!(
+            DesktopViewport::from_browser(400, 300, Some(u16::MAX)),
+            viewport(2000, 1500, 500)
+        );
+    }
+
+    #[test]
+    fn a_browser_viewport_too_large_in_screen_pixels_is_left_unscaled() {
+        // 6016x3384 is past a frame's size, and 12000 wide past the protocol's.
+        assert_eq!(
+            DesktopViewport::from_browser(3008, 1692, Some(200)),
+            viewport(3008, 1692, 100)
+        );
+        assert_eq!(
+            DesktopViewport::from_browser(6000, 300, Some(200)),
+            viewport(6000, 300, 100)
+        );
     }
 
     #[test]
