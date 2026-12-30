@@ -220,19 +220,16 @@ fn parse_address(address: &str) -> Option<Url> {
     }
 }
 
-/// The addresses the target's application knows itself by, as `host` or
-/// `host:port`, separated by commas. A page that goes to one of them by its own
-/// means (a script, a link, a form) is not a redirect Warpgate sees, so the
-/// embedded script is told them.
-fn own_addresses(options: &TargetHTTPOptions) -> String {
-    let host_header = options
-        .headers
+/// The addresses listed for the target, as `host` or `host:port`, separated by
+/// commas. A page that goes to one of them by its own means (a script, a link, a
+/// form) is not a redirect Warpgate sees, so the embedded script is told them.
+/// Only listed ones: the target's URL and `Host` header say where it runs, which
+/// its users are not to learn from a page.
+fn listed_addresses(options: &TargetHTTPOptions) -> String {
+    options
+        .redirect_hosts
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
-        .map(|(_, value)| value);
-    std::iter::once(&options.url)
-        .chain(host_header)
-        .chain(options.redirect_hosts.iter().flatten())
+        .flatten()
         .filter_map(|address| {
             let url = parse_address(address)?;
             let host = url.host_str()?;
@@ -676,22 +673,27 @@ pub async fn proxy_normal_request(
     log.record_into(line);
 
     // The embedded script goes in if the response is a usable HTML page - we for
-    // example don't want to embed into a 404 page or a JS file. An encoded body
-    // can't be edited. Besides the session menu and the login banner, when those
-    // are on, it keeps the page from taking the browser to the application's own
-    // address.
-    let usable_page = response.status() == StatusCode::OK
+    // example don't want to embed into a 404 page or a JS file - and it has
+    // something to do there: the session menu, the login banner, or keeping the
+    // page from taking the browser to an address listed for the target. An
+    // encoded body can't be edited.
+    let addresses = listed_addresses(&options);
+    let embed_ui = response.status() == StatusCode::OK
         && !response
             .headers()
             .contains_key(http::header::CONTENT_ENCODING)
         && response
             .content_type()
-            .is_some_and(|content_type| content_type.starts_with("text/html"));
-    let embed = usable_page.then(|| own_addresses(&options));
+            .is_some_and(|content_type| content_type.starts_with("text/html"))
+        && (!addresses.is_empty()
+            || ctx
+                .parameters()
+                .await
+                .map_or(true, |p| p.show_session_menu || p.banner_text().is_some()));
     if let Err(error) = copy_client_body(
         client_response,
         &mut response,
-        embed.as_deref(),
+        embed_ui.then_some(addresses.as_str()),
         close_rx,
         keepalive_guard,
         log,
@@ -765,13 +767,13 @@ async fn copy_client_body(
     Ok(())
 }
 
-fn embed_ui_into_page(page: &[u8], own_addresses: &str, response: &mut Response) -> Result<()> {
+fn embed_ui_into_page(page: &[u8], addresses: &str, response: &mut Response) -> Result<()> {
     let content = String::from_utf8_lossy(page);
 
     let script_manifest = lookup_built_file("src/embed/index.ts")?;
 
     let mut inject = format!(
-        r#"<meta name="warpgate-own-addresses" content="{own_addresses}"><script type="module" src="/@warpgate/{}"></script>"#,
+        r#"<meta name="warpgate-own-addresses" content="{addresses}"><script type="module" src="/@warpgate/{}"></script>"#,
         script_manifest.file
     );
     for css_file in script_manifest.css.unwrap_or_default() {
@@ -1468,15 +1470,17 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_told_the_addresses_of_its_application() {
+    fn a_page_is_told_only_the_addresses_listed_for_its_target() {
         let mut options = make_options("https://user:secret@app.corp.local:8443/base");
         options.headers = std::collections::HashMap::from([(
             "Host".to_string(),
             "intranet.corp.local".to_string(),
         )]);
+        assert_eq!(listed_addresses(&options), "");
+
         options.redirect_hosts = Some(
             [
-                "https://public.example.com",
+                "https://public.example.com:8443/path",
                 "10.0.0.5:80",
                 "not a host",
                 "x\"y",
@@ -1484,10 +1488,9 @@ mod tests {
             .map(String::from)
             .to_vec(),
         );
-
         assert_eq!(
-            own_addresses(&options),
-            "app.corp.local:8443,intranet.corp.local,public.example.com,10.0.0.5"
+            listed_addresses(&options),
+            "public.example.com:8443,10.0.0.5"
         );
     }
 

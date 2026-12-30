@@ -3919,9 +3919,13 @@ made-up data, not against a server.
   application that puts a token in the path will show it.
 - Page bodies are not rewritten. A script, link or form that heads for the application's own
   address is caught in the browser instead (2026-12-30, `embed/keepOnWarpgate.ts`): the
-  gateway writes the addresses into each HTML page, and the embedded script sends the browser
-  to the same path on Warpgate. The embedded script is therefore added to every HTML page,
-  also when the session menu and the banner are off.
+  gateway writes the addresses listed under "Other addresses of this application" into each
+  HTML page, and the embedded script sends the browser to the same path on Warpgate.
+  - **The target's own hostname has to be listed too** for this. The target's URL and `Host`
+    header are not written into pages: they can be internal addresses, which a user of the
+    target should not learn from Warpgate (found by a security review of the first version).
+  - A target that lists addresses gets the embedded script also when the session menu and
+    the banner are off.
   - Seen on a real target: a portal whose tiles do `window.location.href = <URL from its
     database>`. No redirect reaches Warpgate, so there is nothing to see in the log.
   - A script is only caught where the browser has the Navigation API (tried in Chromium).
