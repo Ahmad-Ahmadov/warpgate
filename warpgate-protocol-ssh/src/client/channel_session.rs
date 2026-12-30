@@ -306,6 +306,12 @@ impl SessionChannel {
                     }
                 }
             }
+            // Input is taken a step at a time, each once what the last one gave has been
+            // sent: a few keys can draw many bytes.
+            if console.has_more() {
+                actions.extend(console.resume());
+                continue;
+            }
             tokio::select! {
                 operation = self.ops_rx.recv() => match operation {
                     Some(ChannelOperation::Data(data)) => actions.extend(console.input(&data)),

@@ -352,10 +352,9 @@ impl ConnectionControls {
                 return true;
             };
             !posix_shell
-                || directory.map_or_else(
-                    || rules.console_directories.is_empty(),
-                    |directory| !rules.allows_console_directory(directory),
-                )
+                || directory.map_or(rules.console_directories.is_empty(), |directory| {
+                    !rules.allows_console_directory(directory)
+                })
         });
         let Some(policy) = refused_by else {
             // There has to be one that allows it.

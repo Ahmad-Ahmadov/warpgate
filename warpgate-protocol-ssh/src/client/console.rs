@@ -13,8 +13,13 @@ use warpgate_core::control_policy::ConsoleGuide;
 
 /// The longest line taken. A longer one is refused whole, never cut.
 const MAX_LINE: usize = 4096;
-/// What may be typed or piped in ahead of the command that is running.
+/// What may be typed or piped in and still be waiting to be taken.
 const MAX_PENDING: usize = 64 * 1024;
+/// How much input is taken before what it gave has to be sent: a few keys can draw many
+/// bytes, and only what is being sent is held back for a client that is not reading.
+const STEP: usize = 64;
+/// The longest directory shown in the prompt. Of a longer one, the end is shown.
+const MAX_SHOWN_DIRECTORY: usize = 48;
 /// How many lines the arrow keys bring back.
 const MAX_HISTORY: usize = 100;
 /// The longest key sequence read.
@@ -79,6 +84,19 @@ fn section(lines: &mut Vec<String>, title: &str, entries: &[String]) {
         lines.push(title.to_owned());
         lines.extend(entries.iter().map(|entry| format!("  {entry}")));
     }
+}
+
+/// A directory as the prompt shows it.
+fn shortened(directory: &str) -> String {
+    let length = directory.chars().count();
+    if length <= MAX_SHOWN_DIRECTORY {
+        return directory.to_owned();
+    }
+    let end = directory
+        .chars()
+        .skip(length + 3 - MAX_SHOWN_DIRECTORY)
+        .collect::<String>();
+    format!("...{end}")
 }
 
 /// What `help` says.
@@ -226,7 +244,7 @@ impl Console {
     pub fn set_directory(&mut self, directory: Option<&str>) {
         let connected_to = &self.connected_to;
         self.prompt = match directory {
-            Some(directory) => format!("{connected_to}:{directory}> "),
+            Some(directory) => format!("{connected_to}:{}> ", shortened(directory)),
             None => format!("{connected_to}> "),
         };
     }
@@ -238,20 +256,23 @@ impl Console {
         actions
     }
 
-    /// What the client sent.
+    /// What the client sent. Only the first [`STEP`] bytes are taken at once: see
+    /// [`Console::has_more`].
     pub fn input(&mut self, data: &[u8]) -> Vec<Action> {
         let mut actions = Vec::new();
         self.listed = false;
+        let mut taken = 0;
         for &byte in data {
             if self.done {
                 break;
             }
-            if !self.busy {
-                self.take(byte, &mut actions);
-            } else if self.terminal && byte == 0x03 {
+            if self.busy && self.terminal && byte == 0x03 {
                 // Only a terminal has an interrupt key: piped input is all text.
                 self.pending.clear();
                 actions.push(Action::Interrupt);
+            } else if !self.busy && self.pending.is_empty() && taken < STEP {
+                taken += 1;
+                self.take(byte, &mut actions);
             } else if self.pending.len() < MAX_PENDING {
                 self.pending.push_back(byte);
             } else {
@@ -263,6 +284,21 @@ impl Console {
         actions
     }
 
+    /// Input is waiting that can be taken now. Once what the last call gave has been
+    /// sent, [`Console::resume`] takes the next of it.
+    pub const fn has_more(&self) -> bool {
+        !self.busy && !self.done && !self.pending.is_empty()
+    }
+
+    /// Takes the next of what is waiting.
+    pub fn resume(&mut self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.listed = false;
+        self.take_waiting(&mut actions);
+        self.flush(&mut actions);
+        actions
+    }
+
     /// The command handed out has ended.
     pub fn finished(&mut self, status: u32) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -270,15 +306,7 @@ impl Console {
         self.listed = false;
         self.status = status;
         self.show_prompt(&mut actions);
-        while !self.busy && !self.done {
-            let Some(byte) = self.pending.pop_front() else {
-                break;
-            };
-            self.take(byte, &mut actions);
-        }
-        if self.eof {
-            self.end_of_input(&mut actions);
-        }
+        self.take_waiting(&mut actions);
         self.flush(&mut actions);
         actions
     }
@@ -287,8 +315,25 @@ impl Console {
     pub fn eof(&mut self) -> Vec<Action> {
         self.eof = true;
         let mut actions = Vec::new();
-        self.end_of_input(&mut actions);
+        if self.pending.is_empty() {
+            self.end_of_input(&mut actions);
+        }
         actions
+    }
+
+    fn take_waiting(&mut self, actions: &mut Vec<Action>) {
+        for _ in 0..STEP {
+            if self.busy || self.done {
+                break;
+            }
+            let Some(byte) = self.pending.pop_front() else {
+                break;
+            };
+            self.take(byte, actions);
+        }
+        if self.eof && self.pending.is_empty() {
+            self.end_of_input(actions);
+        }
     }
 
     /// With no more input coming, runs what is left and then leaves.
@@ -487,7 +532,7 @@ impl Console {
     }
 
     fn history_back(&mut self) {
-        let shown = self.recalled.unwrap_or_else(|| self.history.len());
+        let shown = self.recalled.unwrap_or(self.history.len());
         let Some(earlier) = shown.checked_sub(1) else {
             return;
         };
@@ -596,14 +641,14 @@ impl Console {
     /// After the last column is written a terminal's cursor waits there. This puts it on the
     /// next line, where it is counted to be.
     fn wrap(&self, actions: &mut Vec<Action>) {
-        if self.drawn > 0 && self.drawn % self.columns == 0 {
+        if self.drawn > 0 && self.drawn.is_multiple_of(self.columns) {
             self.show(b"\r\n", actions);
         }
     }
 
     /// Leaves the cursor at the start of the line after what has been drawn.
     fn end_row(&self, actions: &mut Vec<Action>) {
-        if self.drawn == 0 || self.drawn % self.columns != 0 {
+        if self.drawn == 0 || !self.drawn.is_multiple_of(self.columns) {
             self.show(b"\r\n", actions);
         }
     }
@@ -739,9 +784,18 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// All that `data` gives, step by step.
+    fn all(console: &mut Console, data: &[u8]) -> Vec<Action> {
+        let mut actions = console.input(data);
+        while console.has_more() {
+            actions.extend(console.resume());
+        }
+        actions
+    }
+
     /// The line run by typing `keys` and Enter, after which the command ends.
     fn typed(console: &mut Console, keys: &str) -> String {
-        let actions = console.input(format!("{keys}\r").as_bytes());
+        let actions = all(console, format!("{keys}\r").as_bytes());
         let lines = runs(&actions).join("\n");
         console.finished(0);
         lines
@@ -891,9 +945,53 @@ mod tests {
         let mut console = Console::new("db", false);
         let mut line = vec![b'a'; MAX_LINE + 1];
         line.push(b'\n');
-        let actions = console.input(&line);
+        let actions = all(&mut console, &line);
         assert!(runs(&actions).is_empty());
         assert!(matches!(actions.as_slice(), [Action::Say(_)]));
+    }
+
+    #[test]
+    fn what_keys_draw_is_given_out_a_step_at_a_time() {
+        let mut console = Console::new("db", true);
+        console.start();
+        // Each Enter on an empty line leaves it and draws the prompt again.
+        let one = "\r\ndb> ".len();
+        let mut actions = console.input(&[b'\r'; 1000]);
+        let mut total = 0;
+        loop {
+            let size = shown(&actions).len();
+            assert!(size <= STEP * one, "{size}");
+            total += size;
+            if !console.has_more() {
+                break;
+            }
+            actions = console.resume();
+        }
+        assert_eq!(total, 1000 * one);
+        // The same for what was typed ahead of a command.
+        console.input(b"sleep 9\r");
+        assert!(console.input(&[0x0d; 1000]).is_empty());
+        assert!(shown(&console.finished(0)).len() <= (STEP + 1) * one);
+        assert!(console.has_more());
+        // The end of input waits for all of it to be taken.
+        assert!(console.eof().is_empty());
+        let mut last = Vec::new();
+        while console.has_more() {
+            last = console.resume();
+        }
+        assert!(last.contains(&Action::Exit(0)), "{last:?}");
+    }
+
+    #[test]
+    fn a_long_directory_is_shortened_in_the_prompt() {
+        let mut console = Console::new("db", true);
+        console.set_directory(Some(&format!("/{}/end", "a".repeat(500))));
+        let prompt = shown(&console.finished(0));
+        assert!(
+            prompt.starts_with("db:...aaa") && prompt.ends_with("aaa/end> "),
+            "{prompt}"
+        );
+        assert_eq!(prompt.len(), "db:> ".len() + MAX_SHOWN_DIRECTORY);
     }
 
     #[test]
