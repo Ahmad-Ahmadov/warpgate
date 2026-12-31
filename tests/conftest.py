@@ -327,6 +327,9 @@ class ProcessManager:
                 GatewayPorts yes
                 X11Forwarding yes
                 UseDNS no
+                # Every test connection comes from one address, which sshd
+                # would otherwise block after a few failed sign-ins.
+                PerSourcePenalties no
                 PermitTunnel yes
                 StrictModes no
                 PermitRootLogin yes
@@ -530,7 +533,7 @@ class ProcessManager:
             return self._k3s
         port = alloc_port()
         container_name = f"warpgate-e2e-k3s-{uuid.uuid4()}"
-        image = os.getenv("K3S_IMAGE", "rancher/k3s:v1.35.2-k3s1")
+        image = os.getenv("K3S_IMAGE", "rancher/k3s:v1.37.4-k3s1")
 
         subprocess.Popen(
             [
@@ -886,7 +889,7 @@ class ProcessManager:
                 "CLIENTS_CONFIGURATION_PATH=/tmp/config/clients-config.json",
                 "-v",
                 f"{oidc_data_dir}:/tmp/config:ro",
-                "xdevsoftware/oidc-server-mock:1.2.6",
+                "xdevsoftware/oidc-server-mock:1.3.1",
             ]
         )
 

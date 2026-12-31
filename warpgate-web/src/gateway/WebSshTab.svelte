@@ -39,6 +39,8 @@
     import { FitAddon } from '@xterm/addon-fit'
     import { Unicode11Addon } from '@xterm/addon-unicode11'
     import { Terminal } from '@xterm/xterm'
+    // Imported here, not from the style block: it must not be scoped
+    import '@xterm/xterm/css/xterm.css'
     import { onDestroy } from 'svelte'
     import * as Zmodem from 'zmodem.js'
 
@@ -365,8 +367,6 @@
 </Modal>
 
 <style lang="scss">
-    @import "../../node_modules/@xterm/xterm/css/xterm.css";
-
     :global(.xterm) {
         height: 100%;
         padding: 7px 10px;

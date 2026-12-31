@@ -14,4 +14,4 @@ png = "0.18"
 warpgate-common = { path = "../warpgate-common", default-features = false }
 
 [dev-dependencies]
-minifb = "0.28"
+minifb = "0.29"

@@ -235,10 +235,9 @@ where
 /// A server's TLS config that prefers a post-quantum key exchange and can be
 /// told to accept nothing else.
 ///
-/// rustls negotiates the first group in the client's order that the server
-/// also has. A client that lists a classical group first would get it even
-/// if it also offers a post-quantum one. Such a client gets a second build of
-/// the config that has only post-quantum groups
+/// A client that offers a post-quantum key exchange gets a second build of the
+/// config that has only post-quantum groups and no cipher suite weaker than
+/// 256 bits, whatever order the client lists its groups in
 #[derive(Clone)]
 pub struct PostQuantumPreferringServerConfig {
     normal: Arc<rustls::ServerConfig>,
@@ -503,7 +502,11 @@ impl ClusterPeerVerifier {
         let mut cert_store = RootCertStore::empty();
         add_pem_certificates(&mut cert_store, ca_certificate_pem)?;
         Ok(Self {
-            verifier: WebPkiServerVerifier::builder(Arc::new(cert_store)).build()?,
+            verifier: WebPkiServerVerifier::builder_with_provider(
+                Arc::new(cert_store),
+                TlsCryptoLevel::PostQuantumOnly.crypto_provider(),
+            )
+            .build()?,
             expected_spki_sha256_hex,
         })
     }

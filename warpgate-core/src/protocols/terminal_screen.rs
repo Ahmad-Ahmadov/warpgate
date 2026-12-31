@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 pub const MAX_TERMINAL_COLS: u16 = 1024;
 pub const MAX_TERMINAL_ROWS: u16 = 512;
 
@@ -20,6 +22,22 @@ pub const fn sane_terminal_size(cols: u16, rows: u16) -> (u16, u16) {
     )
 }
 
+/// [`sane_terminal_size`] as the terminal emulator takes it: rows first, and
+/// types that cannot be zero
+pub const fn emulator_size(cols: u16, rows: u16) -> (NonZeroU16, NonZeroU16) {
+    let (cols, rows) = sane_terminal_size(cols, rows);
+    // Neither fallback is reachable: a sane size is at least 2 by 2
+    let rows = match NonZeroU16::new(rows) {
+        Some(rows) => rows,
+        None => NonZeroU16::MIN,
+    };
+    let cols = match NonZeroU16::new(cols) {
+        Some(cols) => cols,
+        None => NonZeroU16::MIN,
+    };
+    (rows, cols)
+}
+
 /// Headless VT that can make snapshots
 pub struct TerminalScreen {
     parser: vt100::Parser,
@@ -33,7 +51,7 @@ impl Default for TerminalScreen {
 
 impl TerminalScreen {
     pub fn new(cols: u16, rows: u16) -> Self {
-        let (cols, rows) = sane_terminal_size(cols, rows);
+        let (rows, cols) = emulator_size(cols, rows);
         Self {
             parser: vt100::Parser::new(rows, cols, 0),
         }
@@ -44,7 +62,7 @@ impl TerminalScreen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let (cols, rows) = sane_terminal_size(cols, rows);
+        let (rows, cols) = emulator_size(cols, rows);
         self.parser.screen_mut().set_size(rows, cols);
     }
 
@@ -55,7 +73,7 @@ impl TerminalScreen {
             // state_formatted() output does not include this alt mode switch
             out.extend_from_slice(b"\x1b[?1049h");
         }
-        out.extend_from_slice(&screen.state_formatted());
+        out.extend_from_slice(screen.state_formatted().as_bytes());
         out
     }
 }

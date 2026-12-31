@@ -13,14 +13,14 @@ path = "src/gitops_schema.rs"
 data-encoding.workspace = true
 # HTTPS comes from the workspace's reqwest (`rustls-no-provider`, provider
 # installed by the binary); gix's own TLS features would add aws-lc-rs
-gix = { version = "0.90", default-features = false, features = [
+gix = { version = "0.91", default-features = false, features = [
     "blocking-http-transport-reqwest",
     "worktree-mutation",
     "sha1",
 ] }
 poem-openapi.workspace = true
-saphyr = { version = "0.2", default-features = false }
-saphyr-parser = { version = "0.2", default-features = false }
+saphyr = { version = "0.4", default-features = false }
+saphyr-parser = { version = "0.4", default-features = false }
 schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }
@@ -29,7 +29,7 @@ sha2 = { workspace = true, features = ["alloc"] }
 tempfile = "3"
 thiserror.workspace = true
 uuid.workspace = true
-walkdir = "2.5"
+walkdir = "3.1"
 warpgate-common = { path = "../warpgate-common" }
 warpgate-db-entities = { path = "../warpgate-db-entities" }
 warpgate-resources = { path = "../warpgate-resources" }

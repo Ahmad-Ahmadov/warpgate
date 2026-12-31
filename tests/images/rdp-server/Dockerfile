@@ -4,7 +4,7 @@
 #
 # xrdp + the Xorg backend module (xorgxrdp). No desktop environment: the tests assert that
 # a session/framebuffer is produced and relayed, not its contents.
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         xrdp xorgxrdp \
