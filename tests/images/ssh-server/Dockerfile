@@ -1,4 +1,6 @@
-FROM alpine:3.14@sha256:0f2d5c38dd7a4f4f733e688e3a6733cb5ab1ac6e3cb4603a5dd564e5bfb80eed
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add openssh curl
-RUN passwd -u root
+# root gets an empty password, which sshd refuses to accept for a login.
+# `passwd -u` fails on current Alpine, where root is not locked to begin with.
+RUN passwd -d root
 ENTRYPOINT ["/usr/sbin/sshd", "-De"]
