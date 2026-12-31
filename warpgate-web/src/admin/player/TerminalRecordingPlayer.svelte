@@ -1,6 +1,8 @@
 <script lang="ts">
     import { faPlay } from '@fortawesome/free-solid-svg-icons'
     import { Terminal } from '@xterm/xterm'
+    // Imported here, not from the style block: it must not be scoped
+    import '@xterm/xterm/css/xterm.css'
     import type { Recording } from 'admin/lib/api'
     import { onDestroy, onMount } from 'svelte'
     import Fa from 'svelte-fa'
@@ -354,8 +356,6 @@
 </div>
 
 <style lang="scss">
-    @import "../../../node_modules/@xterm/xterm/css/xterm.css";
-
     .root {
         border-radius: 5px;
         overflow: hidden;
