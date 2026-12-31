@@ -8,11 +8,11 @@ use rcgen::{
     CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spki::{AlgorithmIdentifier, SubjectPublicKeyInfo};
+use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use uuid::Uuid;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::Validity;
-use x509_cert::{Certificate, TbsCertificate, Version};
+use x509_cert::{Certificate, Version};
 use x509_parser::pem::parse_x509_pem;
 
 mod error;
@@ -56,12 +56,16 @@ pub fn deserialize_certificate(pem: &str) -> Result<Certificate, CaError> {
 }
 
 pub fn serialize_certificate_serial(cert: &Certificate) -> String {
-    BASE64.encode(cert.tbs_certificate.serial_number.as_bytes())
+    BASE64.encode(cert.tbs_certificate().serial_number().as_bytes())
 }
 
-pub fn certificate_sha256_hex_fingerprint(cert: &Certificate) -> Result<String, CaError> {
-    let der = cert.to_der()?;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
+/// Hashes the certificate as it was issued. A parsed certificate is not
+/// hashed after encoding it again: `x509-cert` rewrites the dates of older ones
+pub fn certificate_sha256_hex_fingerprint(pem: &str) -> Result<String, CaError> {
+    let (_, pem_cert) = parse_x509_pem(pem.as_bytes())?;
+    // Parsed only to refuse what is not a certificate
+    Certificate::from_der(&pem_cert.contents)?;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &pem_cert.contents);
     Ok(hex::encode(digest.as_ref()))
 }
 
@@ -162,7 +166,8 @@ pub fn issue_client_certificate(
     user_id: Uuid,
 ) -> Result<Certificate, CaError> {
     use const_oid::db::{rfc4519, rfc5280, rfc5912};
-    use der::asn1::{OctetString, SetOfVec, Utf8StringRef};
+    use der::asn1::{BitString, ContextSpecific, OctetString, Utf8StringRef};
+    use der::{TagMode, TagNumber};
     use x509_cert::attr::AttributeTypeAndValue;
     use x509_cert::ext::Extension;
     use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
@@ -171,89 +176,101 @@ pub fn issue_client_certificate(
     let ca_key_pair =
         EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &ca.private_key_der)?;
 
-    let validity = {
+    let validity: Validity = {
         let validity = Duration::from_hours(8760);
         let now = SystemTime::now();
-        Validity {
-            not_before: now.try_into()?,
-            not_after: (now + validity).try_into()?,
-        }
+        Validity::new(now.try_into()?, (now + validity).try_into()?)
     };
 
     let subject = {
-        let name_attrs = vec![AttributeTypeAndValue {
+        let uid = AttributeTypeAndValue {
             oid: rfc4519::UID,
             value: Utf8StringRef::new(&user_id.to_string())?.into(),
-        }];
+        };
 
-        let rdn = RelativeDistinguishedName::from(SetOfVec::try_from(name_attrs)?);
-        RdnSequence::from(vec![rdn])
+        let mut subject = RdnSequence::default();
+        subject.push(RelativeDistinguishedName::try_from(vec![uid])?);
+        subject
     };
 
     // Get the issuer name from the CA certificate
-    let issuer = ca.certificate.tbs_certificate.issuer.clone();
+    let issuer = ca.certificate.tbs_certificate().issuer();
 
     let serial_number = generate_serial_number(subject_name)?;
 
-    let public_key = SubjectPublicKeyInfo::from_pem(public_key_pem)?;
+    let public_key = SubjectPublicKeyInfoOwned::from_pem(public_key_pem)?;
 
-    let tbs_cert = TbsCertificate {
-        version: Version::V3,
-        serial_number,
-        signature: AlgorithmIdentifier {
-            oid: rfc5912::ECDSA_WITH_SHA_384,
-            parameters: None,
+    let signature_algorithm = AlgorithmIdentifierOwned {
+        oid: rfc5912::ECDSA_WITH_SHA_384,
+        parameters: None,
+    };
+
+    let extensions = vec![
+        Extension {
+            extn_id: rfc5280::ID_CE_BASIC_CONSTRAINTS,
+            critical: true,
+            extn_value: OctetString::new(
+                BasicConstraints {
+                    ca: false,
+                    path_len_constraint: None,
+                }
+                .to_der()?,
+            )?,
         },
-        issuer,
-        validity,
-        subject,
-        subject_public_key_info: public_key,
-        issuer_unique_id: None,
-        subject_unique_id: None,
-        extensions: Some(vec![
-            Extension {
-                extn_id: rfc5280::ID_CE_BASIC_CONSTRAINTS,
-                critical: true,
-                extn_value: OctetString::new(
-                    BasicConstraints {
-                        ca: false,
-                        path_len_constraint: None,
-                    }
-                    .to_der()?,
-                )?,
-            },
-            Extension {
-                extn_id: rfc5280::ID_CE_KEY_USAGE,
-                critical: true,
-                extn_value: OctetString::new({
-                    (KeyUsage::from(
-                        KeyUsages::DigitalSignature
-                            | KeyUsages::KeyEncipherment
-                            | KeyUsages::DataEncipherment,
-                    ))
-                    .to_der()?
-                })?,
-            },
-        ]),
-    };
-
-    let signature = {
-        // Sign the certificate
-        let rng = aws_lc_rs::rand::SystemRandom::new();
-        let tbs_cert_der = tbs_cert.to_der()?;
-        ca_key_pair.sign(&rng, &tbs_cert_der)?
-    };
-
-    let certificate = Certificate {
-        tbs_certificate: tbs_cert,
-        signature_algorithm: AlgorithmIdentifier {
-            oid: rfc5912::ECDSA_WITH_SHA_384,
-            parameters: None,
+        Extension {
+            extn_id: rfc5280::ID_CE_KEY_USAGE,
+            critical: true,
+            extn_value: OctetString::new(
+                KeyUsage(
+                    KeyUsages::DigitalSignature
+                        | KeyUsages::KeyEncipherment
+                        | KeyUsages::DataEncipherment,
+                )
+                .to_der()?,
+            )?,
         },
-        signature: der::asn1::BitString::from_bytes(signature.as_ref())?,
-    };
+    ];
 
-    Ok(certificate)
+    // `x509-cert` offers no way to fill in a certificate field by field, so
+    // the DER is assembled here and then parsed. The fields are those of
+    // TBSCertificate in RFC 5280, in order.
+    let tbs_cert_der = der_sequence(&[
+        ContextSpecific {
+            tag_number: TagNumber(0),
+            tag_mode: TagMode::Explicit,
+            value: Version::V3,
+        }
+        .to_der()?,
+        serial_number.to_der()?,
+        signature_algorithm.to_der()?,
+        issuer.to_der()?,
+        validity.to_der()?,
+        subject.to_der()?,
+        public_key.to_der()?,
+        ContextSpecific {
+            tag_number: TagNumber(3),
+            tag_mode: TagMode::Explicit,
+            value: extensions,
+        }
+        .to_der()?,
+    ])?;
+
+    // Sign the certificate
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let signature = ca_key_pair.sign(&rng, &tbs_cert_der)?;
+
+    let certificate = der_sequence(&[
+        tbs_cert_der,
+        signature_algorithm.to_der()?,
+        BitString::from_bytes(signature.as_ref())?.to_der()?,
+    ])?;
+
+    Ok(Certificate::from_der(&certificate)?)
+}
+
+/// A DER SEQUENCE of already encoded fields
+fn der_sequence(fields: &[Vec<u8>]) -> Result<Vec<u8>, der::Error> {
+    der::asn1::Any::new(der::Tag::Sequence, fields.concat())?.to_der()
 }
 
 /// Convert a certificate to PEM format
@@ -273,8 +290,8 @@ mod tests {
         let identity = ClusterTlsIdentity::issue(&ca_cert, &ca_key).unwrap();
         let certificate = deserialize_certificate(&identity.certificate_pem).unwrap();
         let key_algorithm = certificate
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .algorithm
             .oid;
         assert_eq!(key_algorithm.to_string(), "2.16.840.1.101.3.4.3.18");
@@ -294,20 +311,36 @@ mod tests {
                 .unwrap();
 
         assert_eq!(
-            cert.signature_algorithm.oid,
+            cert.signature_algorithm().oid,
             const_oid::db::rfc5912::ECDSA_WITH_SHA_384
         );
         let ca_public_key = ca
             .certificate
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .raw_bytes();
         UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, ca_public_key)
             .verify(
-                &cert.tbs_certificate.to_der().unwrap(),
-                cert.signature.raw_bytes(),
+                &cert.tbs_certificate().to_der().unwrap(),
+                cert.signature().raw_bytes(),
             )
             .expect("the signature must verify as ecdsa-with-SHA384");
+
+        // The same certificate comes back from its PEM form
+        let pem = certificate_to_pem(&cert).unwrap();
+        assert_eq!(deserialize_certificate(&pem).unwrap(), cert);
+        assert_eq!(
+            certificate_sha256_hex_fingerprint(&pem).unwrap(),
+            hex::encode(digest::digest(&digest::SHA256, &cert.to_der().unwrap()).as_ref())
+        );
+
+        // A standard parser reads it as issued by the CA to this user
+        let (_, der) = parse_x509_pem(pem.as_bytes()).unwrap();
+        let (_, parsed) = x509_parser::parse_x509_certificate(&der.contents).unwrap();
+        let (_, ca_der) = parse_x509_pem(ca_cert.as_bytes()).unwrap();
+        let (_, parsed_ca) = x509_parser::parse_x509_certificate(&ca_der.contents).unwrap();
+        assert_eq!(parsed.issuer().as_raw(), parsed_ca.subject().as_raw());
+        assert_eq!(parsed.extensions().len(), 2);
     }
 }

@@ -20,8 +20,8 @@ dotenv = "0.15.0"
 dunce = "1.0"
 futures.workspace = true
 humantime = { version = "2.1", default-features = false }
-notify = { version = "8.0", default-features = false, features = [
-    "fsevent-sys",
+notify = { version = "9.0", default-features = false, features = [
+    "macos_fsevent",
 ] }
 rand.workspace = true
 rcgen.workspace = true

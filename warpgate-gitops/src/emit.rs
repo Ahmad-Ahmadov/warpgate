@@ -17,7 +17,7 @@ pub fn to_yaml(resources: &[Resource]) -> String {
         }
         let mut emitter = YamlEmitter::new(&mut out);
         // PEM keys and certificates as `|` blocks
-        emitter.multiline_strings(true);
+        emitter.multiline(true);
         // writing to a String cannot fail
         let _ = emitter.dump(&to_node(&value));
         out.push('\n');

@@ -301,8 +301,8 @@ fn extract_server_public_key(cert: &[u8]) -> Result<Vec<u8>> {
     use x509_cert::der::Decode as _;
     let cert = x509_cert::Certificate::from_der(cert).context("parsing certificate")?;
     let key = cert
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .subject_public_key
         .as_bytes()
         .context("public key not byte-aligned")?

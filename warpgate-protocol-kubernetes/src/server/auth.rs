@@ -662,7 +662,7 @@ pub async fn validate_client_certificate(
     let cert = deserialize_certificate(&cert_pem)?;
 
     // Reject certificates outside their validity period.
-    let validity = &cert.tbs_certificate.validity;
+    let validity = cert.tbs_certificate().validity();
     if !cert_is_currently_valid(
         validity.not_before.to_system_time(),
         validity.not_after.to_system_time(),

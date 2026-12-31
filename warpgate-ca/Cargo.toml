@@ -7,18 +7,15 @@ publish = false
 
 [dependencies]
 aws-lc-rs = { version = "1", default-features = false }
-const-oid = { version = "0.9", default-features = false, features = ["db"] }
+const-oid = { version = "0.10", default-features = false, features = ["db"] }
 data-encoding.workspace = true
-der = { version = "0.7", default-features = false, features = ["pem", "alloc"] }
+der = { version = "0.8", default-features = false, features = ["pem", "alloc"] }
 
 hex = { workspace = true, features = ["alloc"] }
-pem = { version = "3.0", default-features = false, features = ["std"] }
+pem = { version = "4.0", default-features = false, features = ["std"] }
 rcgen.workspace = true
-spki = { version = "0.7", default-features = false, features = ["pem"] }
+spki = { version = "0.8", default-features = false, features = ["alloc", "pem"] }
 thiserror.workspace = true
 uuid.workspace = true
-x509-cert = { version = "0.2", features = [
-    "builder",
-    "signature",
-], default-features = false }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 x509-parser.workspace = true
