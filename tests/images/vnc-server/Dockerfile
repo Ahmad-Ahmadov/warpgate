@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # tigervnc-standalone-server provides Xtigervnc; tigervnc-tools provides the
 # password utility (tigervncpasswd) used for the VncAuth target-auth test.
 RUN apt-get update \
