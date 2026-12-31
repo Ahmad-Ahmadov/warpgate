@@ -19,7 +19,7 @@ jobs:
 
       - name: Install just
         run: |
-          cargo install --locked just@1.4.0
+          cargo install --locked just@1.60.0
 
       - name: Install npm dependencies
         run: |

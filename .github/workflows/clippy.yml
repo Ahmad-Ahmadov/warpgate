@@ -20,7 +20,7 @@ jobs:
       - name: Install deps
         run: |
           rustup component add clippy
-          cargo install --locked just@1.4.0
+          cargo install --locked just@1.60.0
           cargo install --locked cargo-cranky@0.3.0
 
       # Built first so warpgate-protocol-rdp's embedded-helper code paths are linted.

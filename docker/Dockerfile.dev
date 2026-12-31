@@ -21,7 +21,7 @@
 #
 # See docker/docker-compose.dev.yml for the run configuration.
 
-FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -33,7 +33,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends \
         ca-certificates-java nodejs default-jre-headless sqlite3 \
     && rm -rf /var/lib/apt/lists/* \
-    && cargo install --locked just@1.4.0
+    && cargo install --locked just@1.60.0
 
 WORKDIR /opt/warpgate
 
