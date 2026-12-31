@@ -264,7 +264,10 @@ mod tests {
     async fn an_untrusted_certificate_is_named_as_one() {
         let client = client();
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(certified.cert.der().to_vec())],
