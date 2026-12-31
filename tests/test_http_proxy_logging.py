@@ -94,6 +94,8 @@ def app_port():
     from flask_sock import Sock
 
     app = Flask(__name__)
+    # Through the proxy the browser's Origin never matches this server's Host
+    app.config["SOCK_SERVER_OPTIONS"] = {"cors_allowed_origins": ["*"]}
     sock = Sock(app)
     port = alloc_port()
 
